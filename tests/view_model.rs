@@ -7,9 +7,9 @@ use zenpi::{
     render::MarkdownBlock,
     tools::ToolCall,
     view_model::{
-        MAX_VIEW_LIST_ITEMS, MAX_VIEW_TEXT_BYTES, ToolStatus, VIEW_MODEL_VERSION, ViewBlock,
-        ViewEvent, ViewEventBuffer, ViewEventKind, ViewMessage, ViewModelError, ViewRejection,
-        ViewRole, ViewTurnMode,
+        MAX_VIEW_LIST_ITEMS, MAX_VIEW_TEXT_BYTES, StreamingBlock, ToolStatus, VIEW_MODEL_VERSION,
+        ViewBlock, ViewEvent, ViewEventBuffer, ViewEventKind, ViewMessage, ViewModelError,
+        ViewRejection, ViewRole, ViewTurnMode,
     },
 };
 
@@ -48,6 +48,26 @@ fn blocks_and_messages_round_trip_with_bounded_shapes() {
         zenpi::view_model::ViewBlockKind::Paragraph
     );
     decoded.validate().unwrap();
+}
+
+#[test]
+fn block_redaction_preserves_shape_and_hides_credentials() {
+    let block = ViewBlock::Error {
+        code: Some("provider".into()),
+        message: "Authorization: Bearer sk-block-secret".into(),
+        retryable: true,
+    };
+    let redacted = block.redacted();
+    assert!(matches!(
+        redacted,
+        ViewBlock::Error {
+            retryable: true,
+            ..
+        }
+    ));
+    let encoded = serde_json::to_string(&redacted).unwrap();
+    assert!(!encoded.contains("sk-block-secret"));
+    assert!(encoded.contains("<redacted>"));
 }
 
 #[test]
@@ -138,6 +158,31 @@ fn event_envelope_requires_associations_and_flattens_payload() {
     assert_eq!(value["delta"], "chunk");
     let round_trip: ViewEvent = serde_json::from_value(value).unwrap();
     assert_eq!(round_trip, event);
+}
+
+#[test]
+fn streaming_block_merges_deltas_and_freezes_after_completion() {
+    let mut block = StreamingBlock::new("turn-3:assistant").unwrap();
+    block.append("hel").unwrap();
+    block.append("lo").unwrap();
+    assert_eq!(block.text(), "hello");
+    let completed = block.complete(None).unwrap();
+    assert!(block.is_completed());
+    assert!(
+        matches!(completed, zenpi::view_model::ViewBlock::Paragraph { ref text } if text == "hello")
+    );
+    assert!(matches!(
+        block.append("late"),
+        Err(ViewModelError::Invalid {
+            field: "completed streaming block"
+        })
+    ));
+    assert!(matches!(
+        block.complete(Some("replacement")),
+        Err(ViewModelError::Invalid {
+            field: "completed streaming block"
+        })
+    ));
 }
 
 #[test]
@@ -306,4 +351,75 @@ fn buffer_rejects_sequence_discontinuity_without_mutating_state() {
     ));
     assert_eq!(buffer.next_sequence(), 0);
     assert!(buffer.is_empty());
+}
+
+#[test]
+fn buffer_rejects_events_after_terminal_turn_but_allows_next_turn() {
+    let mut buffer = ViewEventBuffer::new(16, 64 * 1024);
+    buffer
+        .push(
+            None,
+            Some("turn-1".into()),
+            None,
+            ViewEventKind::TurnStarted {
+                response_id: None,
+                model: None,
+            },
+        )
+        .unwrap();
+    buffer
+        .push(
+            None,
+            Some("turn-1".into()),
+            None,
+            ViewEventKind::TurnCompleted {
+                response_id: None,
+                model: None,
+            },
+        )
+        .unwrap();
+    let next = ViewEvent::with_context(
+        2,
+        None,
+        Some("turn-1".into()),
+        None,
+        ViewEventKind::Warning {
+            message: "late".into(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        buffer.append(next),
+        Err(ViewModelError::TerminalTurn { .. })
+    ));
+    buffer
+        .push(
+            None,
+            Some("turn-2".into()),
+            None,
+            ViewEventKind::TurnStarted {
+                response_id: None,
+                model: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn buffer_rejects_events_after_stream_closed() {
+    let mut buffer = ViewEventBuffer::new(4, 16 * 1024);
+    buffer
+        .push(None, None, None, ViewEventKind::Closed)
+        .unwrap();
+    assert!(matches!(
+        buffer.push(
+            None,
+            None,
+            None,
+            ViewEventKind::Warning {
+                message: "late".into()
+            }
+        ),
+        Err(ViewModelError::StreamClosed)
+    ));
 }

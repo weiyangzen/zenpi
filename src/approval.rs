@@ -522,6 +522,49 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Rebuild only durable human choices from this session. Configured denies
+    /// remain authoritative; worker/preflight evidence never grants permission.
+    pub fn with_remembered_events(&self, events: &[serde_json::Value]) -> Self {
+        let mut restored = self.clone();
+        for event in events {
+            if event.get("type").and_then(|v| v.as_str()) != Some("approval_resolved")
+                || event.get("remember").and_then(|v| v.as_bool()) != Some(true)
+                || !matches!(
+                    event.get("origin").and_then(|v| v.as_str()),
+                    Some("agent_tool" | "user_shell")
+                )
+            {
+                continue;
+            }
+            let Some(tool) = event.get("tool").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if tool.is_empty()
+                || tool.len() > MAX_APPROVAL_ID_BYTES
+                || tool.chars().any(char::is_control)
+                || self.per_tool.get(tool) == Some(&ApprovalDecision::Deny)
+            {
+                continue;
+            }
+            if ["request_id", "turn_id", "call_id"].iter().any(|key| {
+                event.get(key).and_then(|v| v.as_str()).is_none_or(|id| {
+                    id.is_empty()
+                        || id.len() > MAX_APPROVAL_ID_BYTES
+                        || id.chars().any(char::is_control)
+                })
+            }) {
+                continue;
+            }
+            let decision = match event.get("decision").and_then(|v| v.as_str()) {
+                Some("allow") => ApprovalDecision::Allow,
+                Some("deny") => ApprovalDecision::Deny,
+                _ => continue,
+            };
+            restored.remember(tool, decision);
+        }
+        restored
+    }
+
     pub fn remember(&mut self, tool: impl Into<String>, decision: ApprovalDecision) {
         self.per_tool.insert(tool.into(), decision);
     }

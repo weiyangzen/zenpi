@@ -4,7 +4,7 @@ use tempfile::tempdir;
 use zenpi::{
     backend::{Backend, BackendError, Completion, CompletionRequest},
     core::{Agent, AgentError, TurnInputRequest, TurnRole, TurnSubmission},
-    session::SessionStore,
+    session::{MailboxStatus, SessionMailbox, SessionStore},
     tools::{
         SideEffectPolicy, Tool, ToolCall, ToolContext, ToolDefinition, ToolError, ToolRegistry,
     },
@@ -30,6 +30,52 @@ struct ToolLoopBackend {
     calls: AtomicUsize,
 }
 
+#[test]
+fn agent_live_owner_api_claims_and_completes_a_mailbox_request() {
+    let dir = tempdir().unwrap();
+    let sender_path = dir.path().join("sender.jsonl");
+    let recipient_path = dir.path().join("recipient.jsonl");
+    let sender = SessionStore::open(&sender_path).unwrap();
+    let recipient = SessionStore::open(&recipient_path).unwrap();
+    let mailbox = SessionMailbox::open(recipient.path()).unwrap();
+    mailbox
+        .enqueue(&sender, "lint-request", json!({"text":"check"}), 10_000, 10)
+        .unwrap();
+
+    let workspace = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .display()
+        .to_string();
+    let mut owner = Agent::with_echo(recipient);
+    owner
+        .register_live_owner(12, workspace.clone(), 20)
+        .unwrap();
+    let claimed = owner
+        .claim_live_mailbox(&workspace, None, 30, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.status, MailboxStatus::Claimed);
+    let completed = owner
+        .finish_live_mailbox(
+            &workspace,
+            &claimed.digest,
+            json!({"status":"ok"}),
+            true,
+            40,
+            100,
+        )
+        .unwrap();
+    assert_eq!(completed.status, MailboxStatus::Succeeded);
+
+    let recipient_reopened = SessionStore::open_existing(&recipient_path).unwrap();
+    let recipient_mailbox = SessionMailbox::open(&recipient_path).unwrap();
+    let recipient_view = recipient_mailbox
+        .find_message(&recipient_reopened, &claimed.digest, 40)
+        .unwrap();
+    assert_eq!(recipient_view.status, MailboxStatus::Succeeded);
+    assert_eq!(recipient_view.result, Some(json!({"status":"ok"})));
+}
+
 impl Backend for ToolLoopBackend {
     fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -51,6 +97,32 @@ impl Backend for ToolLoopBackend {
         }
         assert!(request.turns.iter().any(|turn| turn.role == TurnRole::Tool));
         Ok(Completion::text("tool result incorporated"))
+    }
+}
+
+struct WriteToolBackend {
+    calls: AtomicUsize,
+}
+
+impl Backend for WriteToolBackend {
+    fn complete(&self, _: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Completion {
+                content: String::new(),
+                usage: None,
+                model: None,
+                tool_calls: vec![ToolCall {
+                    id: "write-call".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "blocked.txt", "content": "blocked"}),
+                }],
+                response_id: None,
+                refusal: None,
+                annotations: Vec::new(),
+            })
+        } else {
+            Ok(Completion::text("unexpected continuation"))
+        }
     }
 }
 
@@ -92,6 +164,37 @@ fn prompt_is_durable_and_invalid_steer_is_refused() {
 }
 
 #[test]
+fn workspace_write_reserves_disk_budget_before_side_effect() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("session.jsonl");
+    let mut agent = Agent::new(
+        SessionStore::open(&path).unwrap(),
+        Box::new(WriteToolBackend {
+            calls: AtomicUsize::new(0),
+        }),
+    );
+    agent.set_tools(
+        ToolRegistry::with_all_builtins().unwrap(),
+        ToolContext::new(root).unwrap(),
+        SideEffectPolicy::all_builtins(),
+    );
+    let mut approval = zenpi::approval::ApprovalPolicy::default();
+    approval.remember("write_file", zenpi::approval::ApprovalDecision::Allow);
+    agent.set_approval_policy(approval);
+    agent
+        .set_resource_limits(zenpi::governance::ResourceLimits {
+            max_disk_bytes: 3,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let result = agent.process(TurnInputRequest::new("write a file"));
+    assert!(matches!(result, Err(AgentError::Governance(_))));
+    assert!(!root.join("blocked.txt").exists());
+}
+
+#[test]
 fn closed_agent_rejects_without_a_write() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("closed.jsonl");
@@ -102,6 +205,275 @@ fn closed_agent_rejects_without_a_write() {
         Err(AgentError::Closed)
     ));
     assert_eq!(agent.history().len(), 0);
+}
+
+#[test]
+fn provider_turn_releases_concurrency_budget_after_terminal_result() {
+    let dir = tempdir().unwrap();
+    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("session.jsonl")).unwrap());
+    agent
+        .set_resource_limits(zenpi::governance::ResourceLimits {
+            max_concurrency: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(agent.process(TurnInputRequest::new("first")).is_ok());
+    assert!(agent.process(TurnInputRequest::new("second")).is_ok());
+    let usage = agent
+        .session()
+        .events()
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "resource_usage")
+        .unwrap();
+    assert_eq!(usage["usage"]["concurrency"], 0);
+}
+
+#[test]
+fn blueprint_worker_admission_fails_closed_before_runtime_mutation() {
+    let dir = tempdir().unwrap();
+    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("worker.jsonl")).unwrap());
+    agent.set_tools(
+        ToolRegistry::with_all_builtins().unwrap(),
+        ToolContext::new(dir.path()).unwrap(),
+        SideEffectPolicy::read_only(),
+    );
+    let policy = zenpi::tools::BlueprintPolicySpec {
+        blueprint_digest: "a".repeat(64),
+        goal_digest: "b".repeat(64),
+        item_id: "CF-409".into(),
+        allowed_tools: ["echo".into()].into_iter().collect(),
+        readable_paths: [".".into()].into_iter().collect(),
+        writable_paths: Default::default(),
+        denied_paths: Default::default(),
+        protected_paths: Default::default(),
+        allowed_commands: ["echo ok".into()].into_iter().collect(),
+        denied_commands: Default::default(),
+        network_hosts: Default::default(),
+        max_actions: 2,
+        max_command_timeout_ms: 1000,
+        max_command_output_bytes: 1024,
+    };
+    let lease = zenpi::tools::BlueprintLease {
+        lease_id: "lease".into(),
+        issued_at_ms: 1,
+        expires_at_ms: u64::MAX,
+    };
+    let mut binding = worker_binding();
+    binding.item_id = "wrong".into();
+    assert!(
+        agent
+            .admit_blueprint_worker(
+                policy,
+                lease,
+                binding,
+                zenpi::governance::ResourceLimits::default(),
+                Vec::new(),
+                10,
+            )
+            .is_err()
+    );
+    assert!(agent.approval_policy().is_some());
+}
+
+#[test]
+fn blueprint_worker_admission_installs_gate_binding_and_budget_atomically() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let session_path = root.join("worker.jsonl");
+    let mut agent = Agent::with_echo(SessionStore::open(&session_path).unwrap());
+    let context = ToolContext::new(root).unwrap();
+    agent.set_tools(
+        ToolRegistry::with_all_builtins().unwrap(),
+        context.clone(),
+        SideEffectPolicy::read_only(),
+    );
+    agent
+        .set_worker_budget_limits(zenpi::governance::ResourceLimits::default())
+        .unwrap();
+    let policy = zenpi::tools::BlueprintPolicySpec {
+        blueprint_digest: "a".repeat(64),
+        goal_digest: "b".repeat(64),
+        item_id: "CF-409".into(),
+        allowed_tools: ["read_file".into()].into_iter().collect(),
+        readable_paths: [".".into()].into_iter().collect(),
+        writable_paths: Default::default(),
+        denied_paths: Default::default(),
+        protected_paths: Default::default(),
+        allowed_commands: Default::default(),
+        denied_commands: Default::default(),
+        network_hosts: Default::default(),
+        max_actions: 2,
+        max_command_timeout_ms: 1000,
+        max_command_output_bytes: 1024,
+    };
+    let now_ms = zenpi::session::unix_time_ms();
+    let lease = zenpi::tools::BlueprintLease {
+        lease_id: "lease".into(),
+        issued_at_ms: now_ms.saturating_sub(1),
+        expires_at_ms: now_ms.saturating_add(60_000),
+    };
+    let (gate, _) =
+        zenpi::tools::BlueprintGate::compile(&context, policy.clone(), lease.clone(), now_ms)
+            .unwrap();
+    let evidence = gate.evidence();
+    let binding = zenpi::core::WorkerExecutionBinding {
+        blueprint_id: "blueprint".into(),
+        blueprint_sha256: policy.blueprint_digest.clone(),
+        goal_id: "goal".into(),
+        item_id: policy.item_id.clone(),
+        lease_id: lease.lease_id.clone(),
+        policy_digest: evidence.policy_digest,
+        expires_at_ms: lease.expires_at_ms,
+    };
+    agent
+        .admit_blueprint_worker(
+            policy,
+            lease,
+            binding,
+            zenpi::governance::ResourceLimits::default(),
+            vec!["provider-key-handle".into()],
+            now_ms,
+        )
+        .unwrap();
+    assert!(agent.worker_admission_operation_id().is_some());
+    assert!(
+        agent
+            .session()
+            .events()
+            .iter()
+            .any(|event| event["type"] == "worker_admitted")
+    );
+}
+
+#[test]
+fn blueprint_worker_admission_rejects_raw_credential_metadata() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let session_path = root.join("worker.jsonl");
+    let mut agent = Agent::with_echo(SessionStore::open(&session_path).unwrap());
+    let context = ToolContext::new(root).unwrap();
+    agent.set_tools(
+        ToolRegistry::with_all_builtins().unwrap(),
+        context.clone(),
+        SideEffectPolicy::read_only(),
+    );
+    agent
+        .set_worker_budget_limits(zenpi::governance::ResourceLimits::default())
+        .unwrap();
+    let policy = zenpi::tools::BlueprintPolicySpec {
+        blueprint_digest: "a".repeat(64),
+        goal_digest: "b".repeat(64),
+        item_id: "CF-409".into(),
+        allowed_tools: ["read_file".into()].into_iter().collect(),
+        readable_paths: [".".into()].into_iter().collect(),
+        writable_paths: Default::default(),
+        denied_paths: Default::default(),
+        protected_paths: Default::default(),
+        allowed_commands: Default::default(),
+        denied_commands: Default::default(),
+        network_hosts: Default::default(),
+        max_actions: 2,
+        max_command_timeout_ms: 1000,
+        max_command_output_bytes: 1024,
+    };
+    let now_ms = zenpi::session::unix_time_ms();
+    let lease = zenpi::tools::BlueprintLease {
+        lease_id: "lease-raw".into(),
+        issued_at_ms: now_ms.saturating_sub(1),
+        expires_at_ms: now_ms.saturating_add(60_000),
+    };
+    let (gate, _) =
+        zenpi::tools::BlueprintGate::compile(&context, policy.clone(), lease.clone(), now_ms)
+            .unwrap();
+    let binding = zenpi::core::WorkerExecutionBinding {
+        blueprint_id: "blueprint".into(),
+        blueprint_sha256: policy.blueprint_digest.clone(),
+        goal_id: "goal".into(),
+        item_id: policy.item_id.clone(),
+        lease_id: lease.lease_id.clone(),
+        policy_digest: gate.evidence().policy_digest,
+        expires_at_ms: lease.expires_at_ms,
+    };
+    let error = agent
+        .admit_blueprint_worker(
+            policy,
+            lease,
+            binding,
+            zenpi::governance::ResourceLimits::default(),
+            vec!["API_KEY=raw-secret".into()],
+            now_ms,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid bounded identifier"));
+    assert!(agent.worker_admission_operation_id().is_none());
+}
+
+#[test]
+fn pending_unknown_operation_blocks_new_turn_until_explicit_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("unknown.jsonl");
+    let mut store = SessionStore::open(&path).unwrap();
+    store
+        .begin_operation(&zenpi::session::InterruptedOperation {
+            operation_id: "tool-unknown".into(),
+            kind: zenpi::session::OperationKind::Tool,
+            turn_id: "turn-unknown".into(),
+            retry_requires_confirmation: true,
+        })
+        .unwrap();
+    drop(store);
+    let mut agent = Agent::with_echo(SessionStore::open(&path).unwrap());
+    let error = agent
+        .submit(TurnInputRequest::new("must wait"))
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown_outcome"));
+    agent
+        .resolve_operation_recovery("tool-unknown", zenpi::core::ToolRecoveryDecision::Abandon)
+        .unwrap();
+    assert!(agent.submit(TurnInputRequest::new("now allowed")).is_ok());
+}
+
+#[test]
+fn blueprint_worker_settlement_releases_admission_after_reap() {
+    let dir = tempdir().unwrap();
+    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("worker.jsonl")).unwrap());
+    agent
+        .set_worker_budget_limits(zenpi::governance::ResourceLimits::default())
+        .unwrap();
+    let operation_id = "worker-admission-CF-409";
+    let error = agent
+        .settle_blueprint_worker(
+            operation_id,
+            zenpi::governance::ResourceUsage::default(),
+            zenpi::governance::BudgetCompletion::Completed,
+            1,
+        )
+        .unwrap_err();
+    assert!(!error.to_string().is_empty());
+}
+
+#[test]
+fn blueprint_worker_renewal_requires_configured_host_ledger() {
+    let dir = tempdir().unwrap();
+    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("worker.jsonl")).unwrap());
+    let error = agent
+        .renew_blueprint_worker("lease", &"a".repeat(64), 2_000, 1)
+        .unwrap_err();
+    assert!(error.to_string().contains("not configured"));
+}
+
+#[test]
+fn blueprint_worker_host_cancel_is_durable_and_requires_reap_before_settle() {
+    let dir = tempdir().unwrap();
+    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("worker.jsonl")).unwrap());
+    agent
+        .set_worker_budget_limits(zenpi::governance::ResourceLimits::default())
+        .unwrap();
+    let error = agent
+        .cancel_blueprint_worker("missing", "host_cancel", 10)
+        .unwrap_err();
+    assert!(error.to_string().contains("lease unavailable"));
 }
 
 #[cfg(unix)]

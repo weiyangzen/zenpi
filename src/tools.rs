@@ -394,11 +394,22 @@ impl BlueprintGate {
 
 fn builtin_effect(name: &str) -> Option<ToolSideEffect> {
     match name {
-        "read_file" | "list_directory" | "search_text" => Some(ToolSideEffect::ReadOnly),
+        "read_file" | "read_tool_output" | "list_directory" | "search_text" | "find" => {
+            Some(ToolSideEffect::ReadOnly)
+        }
         "write_file" | "edit_file" => Some(ToolSideEffect::WorkspaceWrite),
         "run_command" => Some(ToolSideEffect::CommandExecution),
         _ => None,
     }
+}
+
+pub(crate) fn private_output_path(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".zenpi-output-")
+    })
 }
 
 fn credential_path(path: &Path) -> bool {
@@ -557,6 +568,7 @@ pub enum ToolErrorCode {
     CommandTimeout,
     Cancelled,
     StalePreview,
+    Unsupported,
 }
 
 /// A bounded, renderer-neutral preview attached to an approval request before
@@ -701,6 +713,8 @@ pub enum ToolError {
     Cancelled,
     #[error("workspace changed after the tool preview was approved")]
     StalePreview,
+    #[error("unsupported tool capability: {0}")]
+    Unsupported(String),
 }
 
 impl ToolError {
@@ -723,6 +737,7 @@ impl ToolError {
             Self::CommandTimeout(_) => ToolErrorCode::CommandTimeout,
             Self::Cancelled => ToolErrorCode::Cancelled,
             Self::StalePreview => ToolErrorCode::StalePreview,
+            Self::Unsupported(_) => ToolErrorCode::Unsupported,
         }
     }
 }
@@ -733,6 +748,9 @@ pub struct ToolContext {
     workspace_root: PathBuf,
     origin: ToolOrigin,
     blueprint_gate: Option<Arc<BlueprintGate>>,
+    search_backend: crate::search::SearchBackend,
+    output_capture: Option<Arc<crate::tool_output::CommandOutputCapture>>,
+    output_read: Option<Arc<crate::tool_output::OutputReadAccess>>,
 }
 
 impl ToolContext {
@@ -748,7 +766,49 @@ impl ToolContext {
             workspace_root: root,
             origin: ToolOrigin::AgentTool,
             blueprint_gate: None,
+            search_backend: crate::search::SearchBackend::discover(),
+            output_capture: None,
+            output_read: None,
         })
+    }
+
+    pub fn with_search_backend(mut self, backend: crate::search::SearchBackend) -> Self {
+        self.search_backend = backend;
+        self
+    }
+
+    /// Attach a host-owned, single-call raw capture after its output budget
+    /// has been granted. Current worker gates have no raw artifact grant.
+    pub fn with_output_capture(
+        mut self,
+        capture: crate::tool_output::CommandOutputCapture,
+    ) -> Result<Self, ToolError> {
+        if self.output_capture.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "output capture cannot be replaced".into(),
+            ));
+        }
+        if let Some(gate) = self.checked_gate()? {
+            return Err(gate.deny("worker_raw_artifact_write_not_granted"));
+        }
+        self.output_capture = Some(Arc::new(capture));
+        Ok(self)
+    }
+
+    pub(crate) fn with_output_read(
+        mut self,
+        access: crate::tool_output::OutputReadAccess,
+    ) -> Result<Self, ToolError> {
+        if self.output_read.is_some() {
+            return Err(ToolError::InvalidCall(
+                "output read capability cannot be replaced".into(),
+            ));
+        }
+        if let Some(gate) = self.checked_gate()? {
+            return Err(gate.deny("worker_output_read_not_granted"));
+        }
+        self.output_read = Some(Arc::new(access));
+        Ok(self)
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -767,6 +827,12 @@ impl ToolContext {
     }
 
     pub fn with_blueprint_gate(mut self, gate: BlueprintGate) -> Result<Self, ToolError> {
+        if self.output_capture.is_some() {
+            return Err(gate.deny("worker_raw_artifact_write_not_granted"));
+        }
+        if self.output_read.is_some() {
+            return Err(gate.deny("worker_output_read_not_granted"));
+        }
         if self.blueprint_gate.is_some() || gate.workspace_root != self.workspace_root {
             return Err(gate.deny("gate_replacement_or_workspace_mismatch"));
         }
@@ -851,7 +917,13 @@ impl ToolContext {
                 "attachment exceeds {max_bytes} bytes"
             )));
         }
-        let bytes = fs::read(&resolved.canonical)?;
+        let file = File::open(&resolved.canonical)?;
+        if crate::tool_output::private_output_inode(&file)? {
+            return Err(ToolError::PathDenied(requested.into()));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
         if bytes.len() > max_bytes {
             return Err(ToolError::LimitExceeded(format!(
                 "attachment exceeds {max_bytes} bytes"
@@ -863,13 +935,19 @@ impl ToolContext {
     fn resolve_for_write(&self, requested: &str) -> Result<PathBuf, ToolError> {
         self.check_path_gate(requested, true)?;
         validate_relative_path(requested)?;
+        if private_output_path(Path::new(requested)) {
+            return Err(ToolError::PathDenied(requested.into()));
+        }
         let candidate = self.workspace_root.join(requested);
         if candidate.exists() {
             self.check_path_gate(requested, false)?;
             let canonical = candidate
                 .canonicalize()
                 .map_err(|error| map_path_io(&candidate, error))?;
-            if !canonical.starts_with(&self.workspace_root) {
+            if !canonical.starts_with(&self.workspace_root)
+                || private_output_path(&canonical)
+                || crate::tool_output::private_output_path_inode(&canonical)?
+            {
                 return Err(ToolError::PathDenied(requested.to_owned()));
             }
             return Ok(canonical);
@@ -885,7 +963,9 @@ impl ToolContext {
         let canonical_existing = existing
             .canonicalize()
             .map_err(|error| map_path_io(existing, error))?;
-        if !canonical_existing.starts_with(&self.workspace_root) {
+        if !canonical_existing.starts_with(&self.workspace_root)
+            || private_output_path(&canonical_existing)
+        {
             return Err(ToolError::PathDenied(requested.to_owned()));
         }
         Ok(candidate)
@@ -894,11 +974,17 @@ impl ToolContext {
     fn resolve_existing(&self, requested: &str) -> Result<ResolvedPath, ToolError> {
         self.check_path_gate(requested, false)?;
         validate_relative_path(requested)?;
+        if private_output_path(Path::new(requested)) {
+            return Err(ToolError::PathDenied(requested.into()));
+        }
         let candidate = self.workspace_root.join(requested);
         let canonical = candidate
             .canonicalize()
             .map_err(|error| map_path_io(&candidate, error))?;
-        if !canonical.starts_with(&self.workspace_root) {
+        if !canonical.starts_with(&self.workspace_root)
+            || private_output_path(&canonical)
+            || crate::tool_output::private_output_path_inode(&canonical)?
+        {
             return Err(ToolError::PathDenied(requested.to_owned()));
         }
         let relative = canonical
@@ -917,7 +1003,35 @@ struct ResolvedPath {
     relative: PathBuf,
 }
 
+/// Host-owned scheduling declaration, captured once at registration.
+/// Parallel is honored only for read-only tools; one sequential call is a
+/// barrier for its entire batch. Extensions must explicitly opt in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolExecutionMode {
+    Sequential,
+    Parallel,
+}
+
 pub trait Tool: Send + Sync {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Sequential
+    }
+
+    /// Long-running implementations should poll cancellation and finish all
+    /// owned child work before returning. The default preserves old tools;
+    /// the batch owner still joins them, never detaches unfinished work.
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        self.invoke(context, arguments)
+    }
+
     fn definition(&self) -> ToolDefinition;
     fn invoke(
         &self,
@@ -926,13 +1040,15 @@ pub trait Tool: Send + Sync {
     ) -> Result<Value, ToolError>;
 }
 
+#[derive(Clone)]
 struct RegisteredTool {
     definition: ToolDefinition,
-    handler: Box<dyn Tool>,
+    handler: Arc<dyn Tool>,
     builtin: bool,
+    execution_mode: ToolExecutionMode,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, RegisteredTool>,
 }
@@ -954,8 +1070,10 @@ impl ToolRegistry {
     pub fn with_read_only_builtins() -> Result<Self, ToolError> {
         let mut registry = Self::new();
         registry.register_builtin(ReadFileTool)?;
+        registry.register_builtin(ReadToolOutputTool)?;
         registry.register_builtin(ListDirectoryTool)?;
         registry.register_builtin(SearchTextTool)?;
+        registry.register_builtin(FindFilesTool)?;
         Ok(registry)
     }
 
@@ -993,7 +1111,8 @@ impl ToolRegistry {
             definition.name.clone(),
             RegisteredTool {
                 definition,
-                handler: Box::new(tool),
+                execution_mode: tool.execution_mode(),
+                handler: Arc::new(tool),
                 builtin: false,
             },
         );
@@ -1013,10 +1132,52 @@ impl ToolRegistry {
             definition.name.clone(),
             RegisteredTool {
                 definition,
-                handler: tool,
+                execution_mode: tool.execution_mode(),
+                handler: Arc::from(tool),
                 builtin: false,
             },
         );
+        Ok(())
+    }
+
+    pub(crate) fn remove_extension_tools(&mut self, names: &[String]) {
+        for name in names {
+            self.tools.remove(name);
+        }
+    }
+
+    /// Strict, bounded schema subset for extension rewrites. Unsupported schema
+    /// keywords fail closed instead of pretending the schema was checked.
+    pub(crate) fn validate_hook_call(
+        &self,
+        context: &ToolContext,
+        call: &ToolCall,
+    ) -> Result<(), ToolError> {
+        validate_call(call)?;
+        let registered = self
+            .tools
+            .get(&call.name)
+            .ok_or_else(|| ToolError::UnknownTool(call.name.clone()))?;
+        validate_hook_schema(&registered.definition.input_schema, &call.arguments, 0)?;
+        context.check_call_gate(
+            &call.name,
+            registered.definition.side_effect,
+            call.arguments.as_object().expect("validated object"),
+        )?;
+        if let Some(gate) = context.checked_gate()?
+            && !registered.builtin
+        {
+            return Err(gate.deny("untrusted_tool_implementation"));
+        }
+        if registered.builtin
+            && let Some(path) = call.arguments.get("path").and_then(Value::as_str)
+        {
+            if registered.definition.side_effect == ToolSideEffect::WorkspaceWrite {
+                context.resolve_for_write(path)?;
+            } else {
+                context.resolve_existing(path)?;
+            }
+        }
         Ok(())
     }
 
@@ -1029,6 +1190,15 @@ impl ToolRegistry {
 
     pub fn definition(&self, name: &str) -> Option<&ToolDefinition> {
         self.tools.get(name).map(|tool| &tool.definition)
+    }
+
+    pub fn execution_mode(&self, name: &str) -> ToolExecutionMode {
+        match self.tools.get(name) {
+            Some(tool) if tool.definition.side_effect == ToolSideEffect::ReadOnly => {
+                tool.execution_mode
+            }
+            _ => ToolExecutionMode::Sequential,
+        }
     }
 
     /// Build the human-facing preview for a built-in mutating call without
@@ -1111,9 +1281,21 @@ impl ToolRegistry {
         policy: SideEffectPolicy,
         call: ToolCall,
     ) -> ToolResult {
+        self.execute_cancellable(context, policy, call, &|| false)
+    }
+
+    /// Same registry, immutable gate, validation, redaction and bounds as
+    /// ordinary execution, with cancellation passed through to the handler.
+    pub fn execute_cancellable(
+        &self,
+        context: &ToolContext,
+        policy: SideEffectPolicy,
+        call: ToolCall,
+        cancelled: &dyn Fn() -> bool,
+    ) -> ToolResult {
         let call_id = call.id.clone();
         let tool_name = call.name.clone();
-        let outcome = self.execute_inner(context, policy, &call);
+        let outcome = self.execute_inner(context, policy, &call, cancelled);
         match outcome {
             Ok(output) => ToolResult::Success {
                 call_id,
@@ -1156,8 +1338,21 @@ impl ToolRegistry {
         context: &ToolContext,
         policy: SideEffectPolicy,
         call: &ToolCall,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
         validate_call(call)?;
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if context
+            .output_capture
+            .as_ref()
+            .is_some_and(|capture| capture.call_id() != call.id)
+        {
+            return Err(ToolError::InvalidCall(
+                "output capture belongs to a different call".into(),
+            ));
+        }
         let registered = self
             .tools
             .get(&call.name)
@@ -1177,7 +1372,9 @@ impl ToolRegistry {
         {
             return Err(gate.deny("untrusted_tool_implementation"));
         }
-        let mut output = registered.handler.invoke(context, arguments)?;
+        let mut output = registered
+            .handler
+            .invoke_cancellable(context, arguments, cancelled)?;
         // Tool output may be persisted in a session, handoff, or compact
         // artifact. Redact active host-owned credential handles before it can
         // cross that boundary, even when a third-party tool returns a secret
@@ -1260,9 +1457,64 @@ pub fn compact_tool_result(
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub struct ReadToolOutputTool;
+impl Tool for ReadToolOutputTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition { name:"read_tool_output".into(), description:"Read a bounded redacted range of a recorded output artifact in this session. Use the artifact_id and call_id from its capture result; offsets count original raw bytes.".into(),
+            input_schema:json!({"type":"object","properties":{"artifact_id":{"type":"string","minLength":64,"maxLength":64},"call_id":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":crate::tool_output::MAX_PUBLIC_OUTPUT_READ_BYTES}},"required":["artifact_id","call_id","offset","length"],"additionalProperties":false}), side_effect:ToolSideEffect::ReadOnly }
+    }
+    fn invoke(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        context.admit_builtin("read_tool_output", arguments)?;
+        let request: crate::tool_output::OutputReadRequest =
+            serde_json::from_value(Value::Object(arguments.clone()))
+                .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let access = context.output_read.as_ref().ok_or_else(|| {
+            ToolError::InvalidCall("read_tool_output requires the current session owner".into())
+        })?;
+        let reply = access
+            .read(
+                &request,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+                cancelled,
+            )
+            .map_err(|e| {
+                if matches!(e, crate::tool_output::OutputError::Cancelled) {
+                    ToolError::Cancelled
+                } else {
+                    ToolError::InvalidArguments(format!("{}: {e}", e.code()))
+                }
+            })?;
+        serde_json::to_value(reply).map_err(ToolError::Json)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ReadFileTool;
 
 impl Tool for ReadFileTool {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read_file".into(),
@@ -1285,6 +1537,18 @@ impl Tool for ReadFileTool {
         context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         context.admit_builtin("read_file", arguments)?;
         reject_unknown(arguments, &["path", "max_bytes"])?;
         let requested = required_string(arguments, "path", 4_096)?;
@@ -1302,8 +1566,11 @@ impl Tool for ReadFileTool {
             return Err(ToolError::NotAFile(requested.to_owned()));
         }
         let mut bytes = Vec::with_capacity(max_bytes.min(metadata.len() as usize));
-        File::open(&path.canonical)?
-            .take(max_bytes.saturating_add(1) as u64)
+        let file = File::open(&path.canonical)?;
+        if crate::tool_output::private_output_inode(&file)? {
+            return Err(ToolError::PathDenied(requested.into()));
+        }
+        file.take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut bytes)?;
         let truncated = bytes.len() > max_bytes;
         bytes.truncate(max_bytes);
@@ -1321,6 +1588,10 @@ impl Tool for ReadFileTool {
 pub struct ListDirectoryTool;
 
 impl Tool for ListDirectoryTool {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "list_directory".into(),
@@ -1342,6 +1613,18 @@ impl Tool for ListDirectoryTool {
         context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         context.admit_builtin("list_directory", arguments)?;
         reject_unknown(arguments, &["path", "max_entries"])?;
         let requested = optional_string(arguments, "path", ".", 4_096)?;
@@ -1362,7 +1645,13 @@ impl Tool for ListDirectoryTool {
         let mut entries = BTreeMap::<String, Value>::new();
         let mut truncated = false;
         for entry in fs::read_dir(&path.canonical)? {
+            if cancelled() {
+                return Err(ToolError::Cancelled);
+            }
             let entry = entry?;
+            if private_output_path(&entry.path()) {
+                continue;
+            }
             let file_type = entry.file_type()?;
             // Do not follow a symlink while describing a directory entry. A
             // link may point outside the workspace even though its own name
@@ -1410,18 +1699,26 @@ impl Tool for ListDirectoryTool {
 pub struct SearchTextTool;
 
 impl Tool for SearchTextTool {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "search_text".into(),
-            description: "Search workspace UTF-8 files for literal text with bounded traversal."
-                .into(),
+            description: "Search literal text by default. Explicit regex/glob/ignore/hidden/context options use installed ripgrep with bounded traversal.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "path": { "type": "string", "default": "." },
                     "case_sensitive": { "type": "boolean", "default": true },
-                    "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_MATCHES }
+                    "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_MATCHES },
+                    "regex": { "type": "boolean", "default": false },
+                    "glob": { "type": "string" },
+                    "ignore": { "type": "boolean", "default": true },
+                    "hidden": { "type": "boolean", "default": false },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 10 }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -1435,10 +1732,32 @@ impl Tool for SearchTextTool {
         context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         context.admit_builtin("search_text", arguments)?;
         reject_unknown(
             arguments,
-            &["query", "path", "case_sensitive", "max_matches"],
+            &[
+                "query",
+                "path",
+                "case_sensitive",
+                "max_matches",
+                "regex",
+                "glob",
+                "ignore",
+                "hidden",
+                "context",
+            ],
         )?;
         let query = required_string(arguments, "query", 4_096)?;
         let requested = optional_string(arguments, "path", ".", 4_096)?;
@@ -1451,6 +1770,30 @@ impl Tool for SearchTextTool {
             MAX_SEARCH_MATCHES,
         )?;
         let path = context.resolve_existing(requested)?;
+        if search_requires_subprocess(arguments) {
+            if let Some(gate) = context.checked_gate()? {
+                return Err(gate.deny("advanced_search_requires_confined_traversal"));
+            }
+            let options = crate::search::SearchOptions {
+                query: query.into(),
+                regex: optional_bool(arguments, "regex", false)?,
+                glob: arguments
+                    .get("glob")
+                    .map(|_| required_string(arguments, "glob", 4096).map(str::to_owned))
+                    .transpose()?,
+                ignore: optional_bool(arguments, "ignore", true)?,
+                hidden: optional_bool(arguments, "hidden", false)?,
+                context: bounded_usize(arguments, "context", 0, 0, 10)?,
+                case_sensitive,
+                max_matches,
+            };
+            return context.search_backend.search(
+                context.workspace_root(),
+                &path.canonical,
+                &options,
+                cancelled,
+            );
+        }
         let needle = if case_sensitive {
             query.to_owned()
         } else {
@@ -1465,6 +1808,9 @@ impl Tool for SearchTextTool {
         let mut node_limit_reached = false;
 
         while let Some(current) = queue.pop_front() {
+            if cancelled() {
+                return Err(ToolError::Cancelled);
+            }
             if let Some(gate) = context.checked_gate()? {
                 let relative = current
                     .strip_prefix(context.workspace_root())
@@ -1482,6 +1828,9 @@ impl Tool for SearchTextTool {
                 let remaining = MAX_SEARCH_NODES.saturating_sub(nodes_visited + queue.len());
                 let mut children = Vec::new();
                 for child in fs::read_dir(&current)? {
+                    if cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
                     if children.len() >= remaining {
                         node_limit_reached = true;
                         break;
@@ -1491,7 +1840,10 @@ impl Tool for SearchTextTool {
                 children.sort_by_key(|entry| entry.file_name());
                 for child in children {
                     let file_type = child.file_type()?;
-                    if file_type.is_symlink() || ignored_directory(&child.path(), file_type) {
+                    if file_type.is_symlink()
+                        || private_output_path(&child.path())
+                        || ignored_directory(&child.path(), file_type)
+                    {
                         continue;
                     }
                     queue.push_back(child.path());
@@ -1513,7 +1865,12 @@ impl Tool for SearchTextTool {
             if metadata.len() > MAX_SEARCH_FILE_BYTES as u64 {
                 continue;
             }
-            let bytes = fs::read(&current)?;
+            let mut file = File::open(&current)?;
+            if crate::tool_output::private_output_inode(&file)? {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
             if bytes.contains(&0) {
                 continue;
             }
@@ -1521,6 +1878,9 @@ impl Tool for SearchTextTool {
                 continue;
             };
             for (index, line) in text.lines().enumerate() {
+                if cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
                 let haystack = if case_sensitive {
                     line.to_owned()
                 } else {
@@ -1553,6 +1913,84 @@ impl Tool for SearchTextTool {
             "files_visited": files_visited,
             "truncated": match_limit_reached || file_limit_reached || node_limit_reached
         }))
+    }
+}
+
+/// Whether the call opts into the installed-ripgrep path. Before dispatch the
+/// host must reserve search_process_budget from its cumulative Processes ledger;
+/// sequential child execution is not a reusable process-start allowance.
+pub fn search_requires_subprocess(arguments: &Map<String, Value>) -> bool {
+    ["regex", "glob", "ignore", "hidden", "context"]
+        .iter()
+        .any(|key| arguments.contains_key(*key))
+}
+
+/// Conservative total process starts for one built-in call, including regex
+/// validation, ignore/glob listings and every admitted search-file chunk. The
+/// host reserves this before dispatch; unused starts are not refunded.
+pub fn search_process_budget(name: &str, arguments: &Map<String, Value>) -> u64 {
+    match name {
+        "find" => 2,
+        "search_text" if search_requires_subprocess(arguments) => {
+            crate::search::MAX_SEARCH_CHUNKS as u64
+                + 1
+                + u64::from(arguments.contains_key("glob"))
+                + u64::from(arguments.get("regex").and_then(Value::as_bool) == Some(true))
+        }
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FindFilesTool;
+impl Tool for FindFilesTool {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {name:"find".into(),description:"Find workspace files by glob using installed ripgrep, with explicit ignore/hidden options and bounded results.".into(),
+            input_schema:json!({"type":"object","properties":{
+                "pattern":{"type":"string"},"path":{"type":"string","default":"."},
+                "ignore":{"type":"boolean","default":true},"hidden":{"type":"boolean","default":false},
+                "limit":{"type":"integer","minimum":1,"maximum":256}},"required":["pattern"],"additionalProperties":false}),
+            side_effect:ToolSideEffect::ReadOnly}
+    }
+    fn invoke(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ToolError> {
+        self.invoke_cancellable(context, arguments, &|| false)
+    }
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        if cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        context.admit_builtin("find", arguments)?;
+        reject_unknown(arguments, &["pattern", "path", "ignore", "hidden", "limit"])?;
+        let pattern = required_string(arguments, "pattern", 4096)?;
+        let requested = optional_string(arguments, "path", ".", 4096)?;
+        let path = context.resolve_existing(requested)?;
+        if !path.canonical.is_dir() {
+            return Err(ToolError::NotADirectory(requested.into()));
+        }
+        if let Some(gate) = context.checked_gate()? {
+            return Err(gate.deny("advanced_search_requires_confined_traversal"));
+        }
+        context.search_backend.find(
+            context.workspace_root(),
+            &path.canonical,
+            pattern,
+            optional_bool(arguments, "ignore", true)?,
+            optional_bool(arguments, "hidden", false)?,
+            bounded_usize(arguments, "limit", 100, 1, 256)?,
+            cancelled,
+        )
     }
 }
 
@@ -1776,6 +2214,22 @@ impl Tool for EditFileTool {
 pub struct RunCommandTool;
 
 impl RunCommandTool {
+    fn encode_outcome(context: &ToolContext, outcome: CommandOutcome) -> Result<Value, ToolError> {
+        let mut value = serde_json::to_value(outcome).map_err(ToolError::Json)?;
+        if let Some(capture) = &context.output_capture {
+            let object = value.as_object_mut().expect("command outcome is an object");
+            object.insert(
+                "output_artifacts".into(),
+                serde_json::to_value(capture.artifacts()).map_err(ToolError::Json)?,
+            );
+            object.insert(
+                "output_capture_errors".into(),
+                serde_json::to_value(capture.errors()).map_err(ToolError::Json)?,
+            );
+        }
+        Ok(value)
+    }
+
     /// Execute a command while polling a host cancellation predicate. This is
     /// used by the agent loop so a cancelled turn also reaps its child.
     pub fn invoke_with_cancel(
@@ -1796,7 +2250,7 @@ impl RunCommandTool {
                 outcome.exit_code, outcome.signal, outcome.stderr
             )));
         }
-        serde_json::to_value(outcome).map_err(ToolError::Json)
+        Self::encode_outcome(context, outcome)
     }
 
     /// A user-shell owner can retain nonzero exit, signal and cancellation
@@ -1813,7 +2267,7 @@ impl RunCommandTool {
             ));
         }
         let outcome = Self::run_supervised(context, arguments, cancelled)?;
-        serde_json::to_value(outcome).map_err(ToolError::Json)
+        Self::encode_outcome(context, outcome)
     }
 
     #[cfg(not(unix))]
@@ -1856,8 +2310,46 @@ impl RunCommandTool {
             gate.policy.max_command_output_bytes
         });
         if cancelled() {
-            return Err(ToolError::Cancelled);
+            // Preserve a structured user-shell outcome even when cancellation
+            // wins the race before the child is spawned.  The host owner
+            // journals this evidence and can report a terminal, reaped
+            // operation instead of collapsing it into a transient tool error.
+            return Ok(CommandOutcome {
+                status: "cancelled".into(),
+                origin: context.origin(),
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                cancelled: true,
+                timeout_ms,
+                child_reaped: true,
+                process_group_terminated: false,
+                policy_evidence: context.policy_evidence(),
+            });
         }
+        struct CloseCapture<'a>(Option<&'a crate::tool_output::CommandOutputCapture>);
+        impl Drop for CloseCapture<'_> {
+            fn drop(&mut self) {
+                if let Some(capture) = self.0 {
+                    capture.close();
+                }
+            }
+        }
+        let capture = context.output_capture.as_deref();
+        let _capture_guard = CloseCapture(capture);
+        let (stdout_capture, stderr_capture) = match capture {
+            Some(capture) => {
+                let (stdout, stderr) = capture.begin_streams().map_err(|error| {
+                    ToolError::InvalidArguments(format!("output capture preflight failed: {error}"))
+                })?;
+                (Some(stdout), Some(stderr))
+            }
+            None => (None, None),
+        };
         let mut builder = if gate.is_some() {
             let (program, argv) = confined_command(command)?;
             let mut builder = Command::new(program);
@@ -1897,10 +2389,12 @@ impl RunCommandTool {
         let stop = Arc::new(AtomicBool::new(false));
         let stdout_stop = Arc::clone(&stop);
         let stderr_stop = Arc::clone(&stop);
-        let stdout_thread =
-            std::thread::spawn(move || read_limited_stream(stdout, output_cap, &stdout_stop));
-        let stderr_thread =
-            std::thread::spawn(move || read_limited_stream(stderr, output_cap, &stderr_stop));
+        let stdout_thread = std::thread::spawn(move || {
+            read_limited_stream(stdout, output_cap, &stdout_stop, stdout_capture)
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            read_limited_stream(stderr, output_cap, &stderr_stop, stderr_capture)
+        });
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut was_cancelled = false;
         let mut timed_out = false;
@@ -1930,8 +2424,30 @@ impl RunCommandTool {
         let stderr = stderr_thread
             .join()
             .map_err(|_| ToolError::CommandFailed("stderr reader panicked".into()))?;
-        let (stdout, stdout_truncated) = stdout?;
-        let (stderr, stderr_truncated) = stderr?;
+        let mut stdout = stdout?;
+        let mut stderr = stderr?;
+        let command_complete = !was_cancelled && !timed_out && status.is_ok();
+        if let Some(capture) = capture {
+            for stream in [&mut stdout, &mut stderr] {
+                if let Some(writer) = &mut stream.artifact
+                    && let Err(error) = capture.finish_stream(
+                        writer,
+                        command_complete && stream.eof && stream.error.is_none(),
+                    )
+                {
+                    capture.record_error(error.to_string());
+                }
+            }
+        }
+        // Capture failures remain visible in the outcome while the command's
+        // observed exit evidence remains intact. They never claim full output.
+        if let Some(error) = stdout.error.take().or_else(|| stderr.error.take()) {
+            return Err(ToolError::Io(error));
+        }
+        let stdout_truncated = stdout.truncated;
+        let stderr_truncated = stderr.truncated;
+        let stdout = stdout.bytes;
+        let stderr = stderr.bytes;
         let status = status?;
         Ok(CommandOutcome {
             status: if was_cancelled {
@@ -1979,13 +2495,19 @@ pub struct CommandOutcome {
     pub policy_evidence: Option<PolicyEvidence>,
 }
 
-struct SupervisedChild {
-    child: std::process::Child,
+pub(crate) struct SupervisedChild {
+    pub(crate) child: std::process::Child,
     cleaned: bool,
 }
 
 impl SupervisedChild {
-    fn cleanup(&mut self) {
+    pub(crate) fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            cleaned: false,
+        }
+    }
+    pub(crate) fn cleanup(&mut self) {
         if !self.cleaned {
             terminate_process_tree(&mut self.child);
             let _ = self.child.wait();
@@ -2029,12 +2551,16 @@ fn read_diff_source(path: &Path) -> Result<(String, bool), ToolError> {
         Err(error) => return Err(ToolError::Io(error)),
     }
     let file = File::open(path)?;
+    if crate::tool_output::private_output_inode(&file)? {
+        return Err(ToolError::PathDenied(display_path(path)));
+    }
     let mut bytes = Vec::with_capacity(MAX_WRITE_BYTES.min(64 * 1024));
     file.take(MAX_WRITE_BYTES.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;
     let truncated = bytes.len() > MAX_WRITE_BYTES;
     bytes.truncate(MAX_WRITE_BYTES);
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    let text = String::from_utf8(bytes).map_err(|_| ToolError::InvalidUtf8(display_path(path)))?;
+    Ok((text, truncated))
 }
 
 fn source_digest(path: &Path) -> Result<String, ToolError> {
@@ -2051,6 +2577,9 @@ fn source_digest(path: &Path) -> Result<String, ToolError> {
         Ok(_) => {}
     }
     let mut file = File::open(path)?;
+    if crate::tool_output::private_output_inode(&file)? {
+        return Err(ToolError::PathDenied(display_path(path)));
+    }
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 8192];
     loop {
@@ -2097,9 +2626,8 @@ fn split_diff_text(text: &str) -> DiffText {
     let mut lines: Vec<String> = if text.is_empty() {
         Vec::new()
     } else {
-        text.split('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
-            .collect()
+        // Preserve CR bytes: normalizing CRLF here would hide real file changes.
+        text.split('\n').map(str::to_owned).collect()
     };
     if final_newline {
         // `split` produces an extra empty item after the terminating newline;
@@ -2142,11 +2670,15 @@ fn render_unified_diff(
     {
         suffix += 1;
     }
-    // A final-newline-only edit still needs a real +/- hunk; emitting only a
-    // marker after a context line would not give a patch consumer anything to
-    // apply. Treat the final line as changed in that case.
-    if old.lines == new.lines && old.final_newline != new.final_newline && !old.lines.is_empty() {
-        prefix = old.lines.len() - 1;
+    // The terminating newline is part of the final line's identity. Include
+    // that line in the change even when its text also matches a prefix/suffix.
+    if old.final_newline != new.final_newline {
+        if !old.final_newline && !old.lines.is_empty() {
+            prefix = prefix.min(old.lines.len() - 1);
+        }
+        if !new.final_newline && !new.lines.is_empty() {
+            prefix = prefix.min(new.lines.len() - 1);
+        }
         suffix = 0;
     }
     let content_unchanged = prefix == old.lines.len().min(new.lines.len())
@@ -2182,31 +2714,37 @@ fn render_unified_diff(
         new_count
     ));
 
-    for line in &old.lines[old_start..prefix] {
-        rendered.push(' ');
+    let mut push_line = |prefix: char, line: &str, no_newline: bool| {
+        rendered.push(prefix);
         rendered.push_str(line);
         rendered.push('\n');
+        if !source_truncated && no_newline {
+            rendered.push_str("\\ No newline at end of file\n");
+        }
+    };
+    for index in old_start..prefix {
+        push_line(' ', &old.lines[index], false);
     }
-    for line in &old.lines[prefix..old_change_end] {
-        rendered.push('-');
-        rendered.push_str(line);
-        rendered.push('\n');
+    for index in prefix..old_change_end {
+        push_line(
+            '-',
+            &old.lines[index],
+            !old.final_newline && index + 1 == old.lines.len(),
+        );
     }
-    if !source_truncated && !old.final_newline {
-        rendered.push_str("\\ No newline at end of file\n");
+    for index in prefix..new_change_end {
+        push_line(
+            '+',
+            &new.lines[index],
+            !new.final_newline && index + 1 == new.lines.len(),
+        );
     }
-    for line in &new.lines[prefix..new_change_end] {
-        rendered.push('+');
-        rendered.push_str(line);
-        rendered.push('\n');
-    }
-    if !source_truncated && !new.final_newline {
-        rendered.push_str("\\ No newline at end of file\n");
-    }
-    for line in &old.lines[old_change_end..old_end] {
-        rendered.push(' ');
-        rendered.push_str(line);
-        rendered.push('\n');
+    for index in old_change_end..old_end {
+        push_line(
+            ' ',
+            &old.lines[index],
+            !old.final_newline && index + 1 == old.lines.len(),
+        );
     }
     if source_truncated {
         rendered.push_str(DIFF_TRUNCATION_MARKER);
@@ -2258,6 +2796,15 @@ fn terminate_process_tree(child: &mut std::process::Child) {
 }
 
 impl Tool for RunCommandTool {
+    fn invoke_cancellable(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ToolError> {
+        Self::invoke_with_cancel(context, arguments, cancelled)
+    }
+
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "run_command".into(),
@@ -2298,20 +2845,52 @@ fn atomic_write_text(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         std::process::id(),
         NEXT_TEMP_FILE.fetch_add(1, Ordering::Relaxed)
     ));
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(path) {
+            // Keep ordinary access/execute bits, never propagate set-ID bits
+            // onto replacement content.
+            Ok(metadata) => Some(fs::Permissions::from_mode(
+                metadata.permissions().mode() & 0o777,
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(ToolError::Io(error)),
+        }
+    };
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    let mut file = options.open(&temporary).inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })?;
-    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+    #[cfg(unix)]
+    if let Some(permissions) = &permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o600);
+    }
+    // A failed create_new gives us no ownership of the existing path.
+    let mut file = options.open(&temporary)?;
+    let write_result = (|| {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    })();
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&temporary);
         return Err(ToolError::Io(error));
     }
     drop(file);
-    fs::rename(&temporary, path).map_err(|error| {
+    if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
-        ToolError::Io(error)
-    })
+        return Err(ToolError::Io(error));
+    }
+    // Persist the directory entry after the atomic replacement. On Unix this
+    // closes the rename durability window after the temporary file was synced.
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn truncate_utf8(text: &str, max: usize) -> String {
@@ -2336,7 +2915,7 @@ fn truncate_utf8(text: &str, max: usize) -> String {
 }
 
 #[cfg(unix)]
-fn make_pipe_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<(), ToolError> {
+pub(crate) fn make_pipe_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<(), ToolError> {
     let fd = pipe.as_raw_fd();
     // SAFETY: the borrowed pipe owns an open descriptor for both fcntl calls.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -2346,30 +2925,50 @@ fn make_pipe_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> Result<(), ToolErr
     Ok(())
 }
 
+struct LimitedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+    error: Option<io::Error>,
+    artifact: Option<crate::tool_output::ArtifactWriter>,
+}
+
 fn read_limited_stream<R: Read>(
     mut reader: R,
     max: usize,
     stop: &AtomicBool,
-) -> Result<(Vec<u8>, bool), ToolError> {
+    mut artifact: Option<crate::tool_output::ArtifactWriter>,
+) -> Result<LimitedStream, ToolError> {
     let mut bytes = Vec::with_capacity(max.min(64 * 1024));
     let mut buffer = [0_u8; 8192];
     let mut truncated = false;
+    let mut eof = false;
+    let mut error = None;
     loop {
-        if stop.load(Ordering::SeqCst) {
-            truncated = true;
-            break;
-        }
         let count = match reader.read(&mut buffer) {
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::SeqCst) {
+                    truncated = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(ToolError::Io(error)),
+            Err(read_error) => {
+                error = Some(read_error);
+                break;
+            }
         };
         if count == 0 {
+            eof = true;
             break;
+        }
+        if let Some(writer) = &mut artifact {
+            // Continue draining after a spill failure. The writer permanently
+            // records the failure and marks its terminal artifact incomplete.
+            let _ = writer.append(&buffer[..count]);
         }
         let remaining = max.saturating_sub(bytes.len());
         if remaining > 0 {
@@ -2379,10 +2978,16 @@ fn read_limited_stream<R: Read>(
             truncated = true;
         }
     }
-    Ok((bytes, truncated))
+    Ok(LimitedStream {
+        bytes,
+        truncated,
+        eof,
+        error,
+        artifact,
+    })
 }
 
-fn validate_call(call: &ToolCall) -> Result<(), ToolError> {
+pub(crate) fn validate_call(call: &ToolCall) -> Result<(), ToolError> {
     validate_identifier(&call.id, "tool call id", MAX_TOOL_ID_BYTES)
         .map_err(|error| ToolError::InvalidCall(error.to_string()))?;
     validate_identifier(&call.name, "tool name", MAX_TOOL_NAME_BYTES)
@@ -2584,4 +3189,133 @@ fn truncate_line(line: &str, max_bytes: usize) -> &str {
         boundary -= 1;
     }
     &line[..boundary]
+}
+
+// Only used at the hook rewrite boundary; existing tool handlers remain the
+// authoritative validators for their ordinary discovery-only schemas.
+fn validate_hook_schema(schema: &Value, value: &Value, depth: usize) -> Result<(), ToolError> {
+    let invalid =
+        || ToolError::InvalidArguments("extension rewrite does not satisfy the tool schema".into());
+    if depth > 16 {
+        return Err(invalid());
+    }
+    let object = schema.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "type"
+                | "description"
+                | "title"
+                | "default"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "items"
+                | "enum"
+                | "minimum"
+                | "maximum"
+                | "minLength"
+                | "maxLength"
+                | "minItems"
+                | "maxItems"
+        )
+    }) {
+        return Err(ToolError::Unsupported(
+            "extension rewrite schema keyword".into(),
+        ));
+    }
+    if let Some(kind) = object.get("type") {
+        let valid = match kind.as_str() {
+            Some("object") => value.is_object(),
+            Some("array") => value.is_array(),
+            Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("null") => value.is_null(),
+            Some("number") => value.is_number(),
+            Some("integer") => value.is_i64() || value.is_u64(),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    if let Some(choices) = object.get("enum")
+        && !choices
+            .as_array()
+            .is_some_and(|choices| choices.contains(value))
+    {
+        return Err(invalid());
+    }
+    if let Some(map) = value.as_object() {
+        let properties = object
+            .get("properties")
+            .map(|v| v.as_object().ok_or_else(invalid))
+            .transpose()?;
+        if let Some(required) = object.get("required") {
+            for key in required.as_array().ok_or_else(invalid)? {
+                if !map.contains_key(key.as_str().ok_or_else(invalid)?) {
+                    return Err(invalid());
+                }
+            }
+        }
+        for (key, val) in map {
+            if let Some(child) = properties.and_then(|p| p.get(key)) {
+                validate_hook_schema(child, val, depth + 1)?;
+            } else {
+                match object.get("additionalProperties") {
+                    Some(Value::Bool(false)) => return Err(invalid()),
+                    Some(Value::Object(_)) => {
+                        validate_hook_schema(&object["additionalProperties"], val, depth + 1)?
+                    }
+                    Some(Value::Bool(true)) | None => {}
+                    _ => return Err(invalid()),
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        for (key, too_small) in [("minItems", true), ("maxItems", false)] {
+            if let Some(bound) = object.get(key) {
+                let bound = bound.as_u64().ok_or_else(invalid)?;
+                if if too_small {
+                    (array.len() as u64) < bound
+                } else {
+                    (array.len() as u64) > bound
+                } {
+                    return Err(invalid());
+                }
+            }
+        }
+        if let Some(items) = object.get("items") {
+            for val in array {
+                validate_hook_schema(items, val, depth + 1)?;
+            }
+        }
+    }
+    if let Some(string) = value.as_str() {
+        for (key, too_small) in [("minLength", true), ("maxLength", false)] {
+            if let Some(bound) = object.get(key) {
+                let bound = bound.as_u64().ok_or_else(invalid)?;
+                let len = string.chars().count() as u64;
+                if if too_small { len < bound } else { len > bound } {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        for (key, lower) in [("minimum", true), ("maximum", false)] {
+            if let Some(bound) = object.get(key) {
+                let bound = bound.as_f64().ok_or_else(invalid)?;
+                if if lower {
+                    number < bound
+                } else {
+                    number > bound
+                } {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -72,6 +72,8 @@ pub struct ProviderProfile {
     pub requires_openai_auth: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_websockets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_overrides: Vec<crate::providers::registry::ModelOverride>,
 }
 
 impl ProviderProfile {
@@ -89,6 +91,7 @@ impl ProviderProfile {
             max_retries: config.max_retries,
             requires_openai_auth: config.requires_openai_auth,
             supports_websockets: config.supports_websockets,
+            model_overrides: config.model_overrides.clone(),
         }
     }
 
@@ -106,6 +109,7 @@ impl ProviderProfile {
             max_retries: self.max_retries,
             requires_openai_auth: self.requires_openai_auth,
             supports_websockets: self.supports_websockets,
+            model_overrides: self.model_overrides,
             default_profile: None,
             profiles: BTreeMap::new(),
         }
@@ -248,6 +252,8 @@ pub struct ConfigFile {
     pub requires_openai_auth: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_websockets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_overrides: Vec<crate::providers::registry::ModelOverride>,
 }
 
 impl ConfigFile {
@@ -269,6 +275,8 @@ impl ConfigFile {
     }
 
     fn validate_flat(&self) -> Result<(), ConfigError> {
+        crate::providers::registry::ModelRegistry::with_overrides(&self.model_overrides)
+            .map_err(|error| ConfigError::Invalid(error.to_string()))?;
         validate_optional("backend", self.backend.as_deref(), 64)?;
         validate_optional("provider", self.provider.as_deref(), 128)?;
         validate_optional("model", self.model.as_deref(), 256)?;
@@ -297,10 +305,10 @@ impl ConfigFile {
         if self
             .backend
             .as_deref()
-            .is_some_and(|backend| !matches!(backend, "echo" | "openai"))
+            .is_some_and(|backend| !matches!(backend, "echo" | "openai" | "anthropic" | "google"))
         {
             return Err(ConfigError::Invalid(
-                "backend must be `echo` or `openai`".into(),
+                "backend must be `echo`, `openai`, `anthropic` or `google`".into(),
             ));
         }
         if let Some(base_url) = self.base_url.as_deref()
@@ -473,6 +481,7 @@ pub struct EffectiveConfig {
     pub max_retries: Option<u32>,
     pub requires_openai_auth: bool,
     pub supports_websockets: bool,
+    pub model_overrides: Vec<crate::providers::registry::ModelOverride>,
 }
 
 impl EffectiveConfig {
@@ -541,11 +550,42 @@ pub fn resolve(
         environment.get("ZENPI_PROVIDER").map(String::as_str),
         config.provider.as_deref(),
     );
+    let wire_api = choose_optional(
+        overrides.wire_api.as_deref(),
+        environment.get("ZENPI_WIRE_API").map(String::as_str),
+        config.wire_api.as_deref(),
+    );
+    let anthropic = backend == "anthropic"
+        || wire_api
+            .as_deref()
+            .is_some_and(|v| matches!(v, "anthropic_messages" | "anthropic-messages"));
+    let google = backend == "google"
+        || wire_api
+            .as_deref()
+            .is_some_and(|v| matches!(v, "google_generative_ai" | "google-generative-ai"));
+    let native = anthropic || google;
+    let provider = provider.or_else(|| {
+        if anthropic {
+            Some("anthropic".into())
+        } else if google {
+            Some("google".into())
+        } else {
+            None
+        }
+    });
     let model = choose_optional(
         overrides.model.as_deref(),
         environment
             .get("ZENPI_MODEL")
-            .or_else(|| environment.get("OPENAI_MODEL"))
+            .or_else(|| {
+                environment.get(if google {
+                    "GEMINI_MODEL"
+                } else if anthropic {
+                    "ANTHROPIC_MODEL"
+                } else {
+                    "OPENAI_MODEL"
+                })
+            })
             .map(String::as_str),
         config.model.as_deref(),
     );
@@ -553,15 +593,19 @@ pub fn resolve(
         overrides.base_url.as_deref(),
         environment
             .get("ZENPI_BASE_URL")
-            .or_else(|| environment.get("OPENAI_BASE_URL"))
+            .or_else(|| {
+                environment.get(if google {
+                    "GEMINI_BASE_URL"
+                } else if anthropic {
+                    "ANTHROPIC_BASE_URL"
+                } else {
+                    "OPENAI_BASE_URL"
+                })
+            })
             .map(String::as_str),
         config.base_url.as_deref(),
-    );
-    let wire_api = choose_optional(
-        overrides.wire_api.as_deref(),
-        environment.get("ZENPI_WIRE_API").map(String::as_str),
-        config.wire_api.as_deref(),
-    );
+    )
+    .or_else(|| google.then(|| "https://generativelanguage.googleapis.com/v1beta".into()));
     let model_reasoning_effort = choose_optional(
         overrides.model_reasoning_effort.as_deref(),
         environment
@@ -596,7 +640,15 @@ pub fn resolve(
         (Some(key), CredentialSource::CommandLine)
     } else if let Some(key) = environment
         .get("ZENPI_API_KEY")
-        .or_else(|| environment.get("OPENAI_API_KEY"))
+        .or_else(|| {
+            environment.get(if google {
+                "GEMINI_API_KEY"
+            } else if anthropic {
+                "ANTHROPIC_API_KEY"
+            } else {
+                "OPENAI_API_KEY"
+            })
+        })
         .or_else(|| {
             config
                 .auth_env
@@ -607,9 +659,15 @@ pub fn resolve(
         (Some(key.clone()), CredentialSource::Environment)
     } else {
         (
-            auth.api_key_for_profile(profile.as_deref())
-                .map(str::to_owned),
-            if auth.api_key_for_profile(profile.as_deref()).is_some() {
+            if native && profile.is_none() {
+                None
+            } else {
+                auth.api_key_for_profile(profile.as_deref())
+                    .map(str::to_owned)
+            },
+            if (!native || profile.is_some())
+                && auth.api_key_for_profile(profile.as_deref()).is_some()
+            {
                 CredentialSource::AuthFile
             } else {
                 CredentialSource::None
@@ -639,14 +697,89 @@ pub fn resolve(
         max_retries,
         requires_openai_auth,
         supports_websockets,
+        model_overrides: config.model_overrides.clone(),
     })
 }
 
 /// Resolve the files in the default `~/.zenpi` directory using the current
 /// process environment.
 pub fn resolve_default(overrides: &ConfigOverrides) -> Result<EffectiveConfig, ConfigError> {
+    resolve_workspace(overrides, None)
+}
+
+/// Read a bounded project overlay over user settings without changing process
+/// environment or files. Validation follows merging so project selection can
+/// refer to an inherited profile. Unknown TOML fields remain errors.
+pub fn load_workspace_config(
+    paths: &ConfigPaths,
+    workspace: Option<&Path>,
+) -> Result<ConfigFile, ConfigError> {
+    let mut config = load_config(paths)?;
+    if let Some(workspace) = workspace {
+        let path = workspace.join(ZENPI_DIR).join(CONFIG_FILE);
+        if path.try_exists()? {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW);
+            let file = options.open(&path)?;
+            if !file.metadata()?.is_file() {
+                return Err(ConfigError::Invalid(
+                    "project config must be a regular file".into(),
+                ));
+            }
+            let mut text = String::new();
+            file.take(262145).read_to_string(&mut text)?;
+            if text.len() > 262144 {
+                return Err(ConfigError::Invalid(
+                    "project config exceeds 256 KiB".into(),
+                ));
+            }
+            let project: ConfigFile = toml::from_str(&text)?;
+            let mut merged =
+                serde_json::to_value(&config).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            let overlay =
+                serde_json::to_value(project).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            for (key, value) in overlay.as_object().expect("config object") {
+                if !value.is_null() && !value.as_object().is_some_and(|map| map.is_empty()) {
+                    if key == "profiles" {
+                        // Profiles inherit by name, then by explicitly present field.
+                        // An empty table is an overlay with no changes, not deletion.
+                        if merged["profiles"].is_null() {
+                            merged["profiles"] = serde_json::json!({});
+                        }
+                        for (name, fields) in value.as_object().expect("profiles object") {
+                            if merged["profiles"][name].is_null() {
+                                merged["profiles"][name] = fields.clone();
+                            } else {
+                                for (field, setting) in fields.as_object().expect("profile object")
+                                {
+                                    merged["profiles"][name][field] = setting.clone();
+                                }
+                            }
+                        }
+                    } else {
+                        merged[key] = value.clone();
+                    }
+                }
+            }
+            config =
+                serde_json::from_value(merged).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+/// Resolve user defaults plus <workspace>/.zenpi/config.toml, then environment
+/// and CLI overrides. Auth always remains in the user credential store.
+/// A malformed project config fails preparation before any owner is switched.
+pub fn resolve_workspace(
+    overrides: &ConfigOverrides,
+    workspace: Option<&Path>,
+) -> Result<EffectiveConfig, ConfigError> {
     let paths = ConfigPaths::discover()?;
-    let mut config = load_config(&paths)?;
+    let mut config = load_workspace_config(&paths, workspace)?;
     let mut auth = load_auth(&paths)?;
     // A fresh zenpi install should work with the provider the user already
     // configured for Codex. This fallback is read-only; `config import-codex`
@@ -656,12 +789,21 @@ pub fn resolve_default(overrides: &ConfigOverrides) -> Result<EffectiveConfig, C
         .profile
         .as_deref()
         .or(environment_profile.as_deref());
-    let (_, effective_file) = config.selected_profile(requested_profile)?;
-    if (effective_file.base_url.is_none()
-        || effective_file.model.is_none()
-        || auth
-            .api_key_for_profile(requested_profile.or(config.default_profile.as_deref()))
-            .is_none())
+    let environment = text_environment();
+    let initial = resolve(overrides, &config, &auth, &environment)?;
+    if initial.backend == "openai"
+        && !initial.wire_api.as_deref().is_some_and(|v| {
+            matches!(
+                v,
+                "anthropic_messages"
+                    | "anthropic-messages"
+                    | "google_generative_ai"
+                    | "google-generative-ai"
+            )
+        })
+        && (initial.base_url.is_none()
+            || initial.model.is_none()
+            || (initial.requires_openai_auth && initial.api_key.is_none()))
         && let Ok(import) = import_codex_from_root(codex_root()?)
     {
         if config.provider.is_none() {
@@ -699,7 +841,6 @@ pub fn resolve_default(overrides: &ConfigOverrides) -> Result<EffectiveConfig, C
             auth.set_openai_api_key(key)?;
         }
     }
-    let environment = env::vars().collect::<BTreeMap<_, _>>();
     resolve(overrides, &config, &auth, &environment)
 }
 
@@ -816,6 +957,7 @@ fn import_codex_from_root(codex_root: impl AsRef<Path>) -> Result<CodexImport, C
         max_retries,
         requires_openai_auth,
         supports_websockets,
+        model_overrides: Vec::new(),
     };
     config.validate()?;
     let api_key = match fs::read_to_string(&source_auth) {
@@ -1136,6 +1278,7 @@ pub struct ModelCatalogEntry {
     pub model: Option<String>,
     pub backend: String,
     pub configured: bool,
+    pub metadata: Option<crate::providers::registry::ModelDescriptor>,
 }
 
 /// Return the bounded, redacted model/profile catalogue used by `/models`.
@@ -1143,16 +1286,40 @@ pub struct ModelCatalogEntry {
 /// flat config is represented by one `default` entry; named profiles remain
 /// independently selectable in the output.
 pub fn model_catalog(profile: Option<&str>) -> Result<Vec<ModelCatalogEntry>, ConfigError> {
+    model_catalog_in_workspace(profile, None)
+}
+
+pub fn model_catalog_in_workspace(
+    profile: Option<&str>,
+    workspace: Option<&Path>,
+) -> Result<Vec<ModelCatalogEntry>, ConfigError> {
     let paths = ConfigPaths::discover()?;
-    let config = load_config(&paths)?;
+    let config = load_workspace_config(&paths, workspace)?;
+    let metadata = |provider: Option<&str>,
+                    id: Option<&str>,
+                    overrides: &[crate::providers::registry::ModelOverride]| {
+        let registry = crate::providers::registry::ModelRegistry::with_overrides(overrides)
+            .map_err(|error| ConfigError::Invalid(error.to_string()))?;
+        id.map(|id| registry.resolve(provider.unwrap_or("openai"), id))
+            .transpose()
+            .map_err(|error| ConfigError::Invalid(error.to_string()))
+    };
     if config.profiles.is_empty() {
-        let resolved = resolve_default(&ConfigOverrides {
-            profile: profile.map(str::to_owned),
-            ..ConfigOverrides::default()
-        })?;
+        let resolved = resolve_workspace(
+            &ConfigOverrides {
+                profile: profile.map(str::to_owned),
+                ..ConfigOverrides::default()
+            },
+            workspace,
+        )?;
         let configured = resolved.model.is_some()
             && resolved.base_url.is_some()
             && (!resolved.requires_openai_auth || resolved.api_key.is_some());
+        let descriptor = metadata(
+            resolved.provider.as_deref(),
+            resolved.model.as_deref(),
+            &resolved.model_overrides,
+        )?;
         return Ok(vec![ModelCatalogEntry {
             profile: resolved.profile,
             active: true,
@@ -1160,15 +1327,15 @@ pub fn model_catalog(profile: Option<&str>) -> Result<Vec<ModelCatalogEntry>, Co
             model: resolved.model,
             backend: resolved.backend,
             configured,
+            metadata: descriptor,
         }]);
     }
-
     let active = profile
         .map(str::to_owned)
         .or_else(|| env::var("ZENPI_PROFILE").ok())
         .or_else(|| config.default_profile.clone());
     let auth = load_auth(&paths)?;
-    Ok(config
+    config
         .profiles
         .iter()
         .map(|(name, profile_config)| {
@@ -1177,19 +1344,39 @@ pub fn model_catalog(profile: Option<&str>) -> Result<Vec<ModelCatalogEntry>, Co
                 .backend
                 .clone()
                 .unwrap_or_else(|| "openai".into());
+            let provider = profile_config.provider.clone().or_else(|| {
+                if backend == "google"
+                    || profile_config.wire_api.as_deref().is_some_and(|v| {
+                        matches!(v, "google_generative_ai" | "google-generative-ai")
+                    })
+                {
+                    return Some("google".into());
+                }
+                (backend == "anthropic"
+                    || profile_config
+                        .wire_api
+                        .as_deref()
+                        .is_some_and(|v| matches!(v, "anthropic_messages" | "anthropic-messages")))
+                .then(|| "anthropic".into())
+            });
             let configured = profile_config.model.is_some()
                 && profile_config.base_url.is_some()
                 && (!profile_config.requires_openai_auth.unwrap_or(true) || api_key_present);
-            ModelCatalogEntry {
+            Ok(ModelCatalogEntry {
                 profile: Some(name.clone()),
                 active: active.as_deref() == Some(name.as_str()),
-                provider: profile_config.provider.clone(),
+                provider: provider.clone(),
                 model: profile_config.model.clone(),
                 backend,
                 configured,
-            }
+                metadata: metadata(
+                    provider.as_deref(),
+                    profile_config.model.as_deref(),
+                    &profile_config.model_overrides,
+                )?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Build the structured `/doctor` response. Endpoint values are reduced to
@@ -1247,7 +1434,7 @@ pub fn status_for_profile(
     } else {
         let config = load_config(paths)?;
         let auth = load_auth(paths)?;
-        let environment = env::vars().collect::<BTreeMap<_, _>>();
+        let environment = text_environment();
         resolve(
             &ConfigOverrides {
                 profile: profile.map(str::to_owned),
@@ -1670,7 +1857,7 @@ fn restrict_permissions(path: &Path, mode: u32) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn atomic_write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, ConfigError> {
+pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool, ConfigError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
             secure_regular_file(path)?;
@@ -1716,4 +1903,211 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+/// A user-selected interactive editor, separate from provider configuration.
+/// Deliberately has no Debug implementation: argv/environment may be private.
+#[derive(Clone)]
+pub struct EditorCommand {
+    pub source: &'static str,
+    pub argv: Vec<String>,
+    pub environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    pub timeout: std::time::Duration,
+}
+
+/// The complete allowlist for the explicitly requested local editor process.
+const EDITOR_ENVIRONMENT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "TMPDIR",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_COLLATE",
+    "LC_MONETARY",
+    "LC_MESSAGES",
+    "LC_PAPER",
+    "LC_NAME",
+    "LC_ADDRESS",
+    "LC_TELEPHONE",
+    "LC_MEASUREMENT",
+    "LC_IDENTIFICATION",
+];
+
+/// Resolve only the startup environment, never a workspace/provider setting.
+/// Error strings describe the boundary without echoing user command arguments.
+pub fn resolve_editor_command(
+    environment: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Result<EditorCommand, String> {
+    use std::ffi::OsStr;
+    let (source, raw) = environment
+        .get(OsStr::new("VISUAL"))
+        .map(|value| ("VISUAL", value))
+        .or_else(|| environment.get(OsStr::new("EDITOR")).map(|v| ("EDITOR", v)))
+        .ok_or("External editor unavailable: set VISUAL or EDITOR before starting Zenpi")?;
+    let raw = raw.to_str().ok_or("Editor command must be UTF-8")?;
+    if raw.len() > 4096 || raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err("Editor command exceeds 4096 bytes or contains a forbidden control".into());
+    }
+    let argv = parse_editor_argv(raw)?;
+    let timeout = match environment.get(OsStr::new("ZENPI_EDITOR_TIMEOUT_SECONDS")) {
+        None => 1800,
+        Some(value) => {
+            let value = value
+                .to_str()
+                .ok_or("Editor timeout must be UTF-8 decimal seconds")?;
+            if value.is_empty() || value.len() > 20 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Editor timeout must be an integer from 1 to 7200 seconds".into());
+            }
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=7200).contains(n))
+                .ok_or("Editor timeout must be an integer from 1 to 7200 seconds")?
+        }
+    };
+    let mut child_environment = BTreeMap::new();
+    let mut total = 0usize;
+    for key in EDITOR_ENVIRONMENT {
+        if let Some(value) = environment.get(OsStr::new(key)) {
+            let bytes = value.as_encoded_bytes();
+            total += key.len() + bytes.len() + 2;
+            if bytes.len() > 4096 || bytes.contains(&0) || total > 64 * 1024 {
+                return Err(
+                    "Editor environment exceeds its private allowlist budget or contains NUL"
+                        .into(),
+                );
+            }
+            child_environment.insert((*key).into(), value.clone());
+        }
+    }
+    Ok(EditorCommand {
+        source,
+        argv,
+        environment: child_environment,
+        timeout: std::time::Duration::from_secs(timeout),
+    })
+}
+
+fn parse_editor_argv(raw: &str) -> Result<Vec<String>, String> {
+    let mut chars = raw.chars().peekable();
+    let mut args = Vec::new();
+    let mut argument = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let finish = |argument: &mut String, args: &mut Vec<String>| -> Result<(), String> {
+        if argument.len() > 2048 || args.len() >= 32 {
+            return Err("Editor command exceeds 32 arguments or 2048 bytes per argument".into());
+        }
+        args.push(std::mem::take(argument));
+        Ok(())
+    };
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => argument.push(ch),
+            (Some('"'), '\\') => match chars.peek() {
+                Some('"' | '\\' | '$' | '`') => argument.push(chars.next().unwrap()),
+                _ => argument.push('\\'),
+            },
+            (Some(_), _) => argument.push(ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                started = true;
+            }
+            (None, '\\') => {
+                argument.push(chars.next().ok_or("Editor command has a trailing escape")?);
+                started = true;
+            }
+            (None, ' ' | '\t') => {
+                if started {
+                    finish(&mut argument, &mut args)?;
+                    started = false;
+                }
+            }
+            (None, _) => {
+                argument.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Editor command has an unterminated quote".into());
+    }
+    if started {
+        finish(&mut argument, &mut args)?;
+    }
+    if args.first().is_none_or(String::is_empty) {
+        return Err("Editor command is empty".into());
+    }
+    Ok(args)
+}
+
+// Provider resolution consumes textual variables only. An unrelated non-UTF8
+// VISUAL/EDITOR must reach the separate OsString editor validator, not panic
+// while an earlier provider configuration snapshot iterates the environment.
+fn text_environment() -> BTreeMap<String, String> {
+    text_environment_values(env::vars_os())
+}
+
+fn text_environment_values(
+    values: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> BTreeMap<String, String> {
+    values
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod environment_snapshot_tests {
+    use super::*;
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    #[test]
+    fn valid_text_values_are_unchanged_and_editor_bytes_reach_separate_validator() {
+        let original: BTreeMap<OsString, OsString> = [
+            ("OPENAI_API_KEY".into(), "fixture token  ".into()),
+            ("ZENPI_MODEL".into(), "unicode-界".into()),
+            ("EDITOR".into(), "fallback --wait".into()),
+            ("VISUAL".into(), OsString::from_vec(vec![0xff])),
+            (
+                OsString::from_vec(vec![0xfe]),
+                "unrelated invalid key".into(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            text_environment_values(original.clone()),
+            BTreeMap::from([
+                ("OPENAI_API_KEY".into(), "fixture token  ".into()),
+                ("ZENPI_MODEL".into(), "unicode-界".into()),
+                ("EDITOR".into(), "fallback --wait".into()),
+            ])
+        );
+        assert!(resolve_editor_command(&original).is_err());
+        assert_eq!(
+            original.get(std::ffi::OsStr::new("VISUAL")).unwrap(),
+            &OsString::from_vec(vec![0xff])
+        );
+    }
 }

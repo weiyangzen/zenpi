@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import platform
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +26,11 @@ def main() -> int:
         print("mode check: forbidden RunMode variant", file=sys.stderr)
         return 1
     binary = ROOT / "target/debug/zenpi"
+    command = ["cargo", "build", "--quiet", "--manifest-path", str(ROOT / "Cargo.toml")]
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        command.insert(1, "+stable-aarch64-apple-darwin")
     subprocess.run(
-        ["cargo", "build", "--quiet", "--manifest-path", str(ROOT / "Cargo.toml")],
+        command,
         check=True,
     )
     help_text = subprocess.run([str(binary), "--help"], text=True, capture_output=True, check=False).stdout.lower()
