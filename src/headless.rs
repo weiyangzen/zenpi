@@ -25,6 +25,7 @@ use crate::{
     backend::ProviderEvent,
     core::{Agent, AgentError, AgentEvent, ProcessResult, TurnInputRequest},
     domain_store::{self, DomainStore},
+    project_workspace::{ProjectContext, ProjectOwnerPool},
     protocol::{Command, StdioEvent, StdioRequest, StdioResponse, encode_line, parse_line},
     session::{ReconnectJournal, SessionStore, SessionSummary, unix_time_ms},
 };
@@ -130,6 +131,8 @@ struct ReplayReport {
 
 #[derive(Default)]
 struct ReplayState {
+    emission_project: Option<ProjectContext>,
+    request_projects: HashMap<String, ProjectContext>,
     events: std::collections::VecDeque<(u64, String)>,
     terminals: HashMap<String, TerminalRecord>,
     terminal_order: VecDeque<String>,
@@ -150,7 +153,49 @@ struct ReplayState {
 }
 
 impl ReplayState {
+    fn project_response(&self, mut response: StdioResponse) -> StdioResponse {
+        if response.schema_version == 2 {
+            response.project = response
+                .id
+                .as_ref()
+                .and_then(|id| self.request_projects.get(id).cloned())
+                .or_else(|| self.emission_project.clone());
+        }
+        response
+    }
     fn open(session: &SessionStore) -> Result<Self, HeadlessError> {
+        let mut state = Self::open_unseeded(session)?;
+        for event in session
+            .events()
+            .iter()
+            .filter(|event| event["type"] == "session_new_transition")
+        {
+            let Some(id) = event["request_id"].as_str() else {
+                continue;
+            };
+            let Some(fingerprint) = event["fingerprint"].as_str() else {
+                continue;
+            };
+            if state.completed.contains_key(id) {
+                continue;
+            }
+            let version = event["version"].as_u64().unwrap_or(1) as u16;
+            let mut response =
+                StdioResponse::success(Some(id.to_owned()), "new", Some(event["data"].clone()))
+                    .for_version(version);
+            if version == 2 {
+                response.project = Some(serde_json::from_value(event["project"].clone())?);
+            }
+            state.unknown.remove(id);
+            state
+                .in_flight
+                .insert(id.to_owned(), fingerprint.to_owned());
+            state.remember_terminal(id.to_owned(), encode_line(&response)?)?;
+        }
+        Ok(state)
+    }
+
+    fn open_unseeded(session: &SessionStore) -> Result<Self, HeadlessError> {
         let (journal, entries) = ReconnectJournal::open(session)?;
         let mut state = Self::default();
         for entry in entries {
@@ -174,7 +219,7 @@ impl ReplayState {
                 ReconnectEntry::Acknowledged { next_sequence } => {
                     state.acknowledged = next_sequence
                 }
-            }
+            };
         }
         state.unknown = std::mem::take(&mut state.in_flight);
         state.owner_epoch = state
@@ -192,6 +237,16 @@ impl ReplayState {
         if let Some(journal) = &mut self.journal {
             journal.append(serde_json::to_value(entry)?)?;
         }
+        Ok(())
+    }
+
+    /// Release the file lock for a clean transport owner. The WAL remains
+    /// durable so a later reconnect can replay terminal events.
+    fn close(&mut self) -> Result<(), HeadlessError> {
+        let Some(journal) = self.journal.take() else {
+            return Ok(());
+        };
+        drop(journal);
         Ok(())
     }
 
@@ -219,7 +274,7 @@ impl ReplayState {
                 );
             } else {
                 break;
-            }
+            };
         }
     }
 
@@ -314,6 +369,7 @@ impl ReplayState {
                 id: request_id.into(),
             })?;
             self.in_flight.remove(request_id);
+            self.request_projects.remove(request_id);
         }
         Ok(())
     }
@@ -321,8 +377,10 @@ impl ReplayState {
     /// Isolate replay and request-ID state when a host switches to a
     /// different session journal. Sequence numbers remain process-global so
     /// reconnecting clients can still detect that the old prefix is gone.
-    /// The request currently performing the switch stays reserved until its
-    /// new-session terminal response is cached.
+    /// Every admitted request stays reserved until its terminal response is
+    /// cached. A different project can still have queued work when `/new`
+    /// commits; dropping its reservation would let a retry overwrite both
+    /// the original fingerprint and the project attached to its response.
     fn reset_for_session(
         &mut self,
         session: &SessionStore,
@@ -334,15 +392,13 @@ impl ReplayState {
         }) {
             return Ok(());
         }
-        let current = request_id.and_then(|id| {
-            self.in_flight
-                .get(id)
-                .cloned()
-                .map(|fingerprint| (id.to_owned(), fingerprint))
-        });
-        let mut next = Self::open(session)?;
-        if let Some((id, fingerprint)) = current {
-            match next.admit(Some(&id), &fingerprint)? {
+        let mut pending: Vec<_> = self.in_flight.iter().collect();
+        // Reserve the transition itself first, then use a stable order for
+        // the remaining bounded transport ledger.
+        pending.sort_by_key(|(id, _)| (Some(id.as_str()) != request_id, id.as_str()));
+        let mut next = Self::open_unseeded(session)?;
+        for (id, fingerprint) in pending {
+            match next.admit(Some(id), fingerprint)? {
                 RequestIdAdmission::New => {}
                 _ => {
                     return Err(io::Error::other(
@@ -351,8 +407,12 @@ impl ReplayState {
                     .into());
                 }
             }
+            if let Some(project) = self.request_projects.get(id) {
+                next.request_projects.insert(id.clone(), project.clone());
+            }
         }
         next.replay_floor = Some(next.replay_floor.unwrap_or(0).max(sequence_floor));
+        next.emission_project = self.emission_project.clone();
         *self = next;
         Ok(())
     }
@@ -463,6 +523,8 @@ pub enum HeadlessError {
     Agent(#[from] AgentError),
     #[error("headless persistence: {0}")]
     Session(#[from] crate::session::SessionError),
+    #[error("headless view model: {0}")]
+    View(#[from] crate::view_model::ViewModelError),
 }
 
 /// Run the headless loop over arbitrary buffered input/output.  This generic
@@ -474,6 +536,12 @@ pub fn run_headless<R: BufRead, W: Write>(
     mut output: W,
 ) -> Result<(), HeadlessError> {
     let mut replay = ReplayState::open(agent.session())?;
+    let workspace = fs::canonicalize(&agent.session().header().cwd)?;
+    agent.register_live_owner(
+        replay.owner_epoch,
+        workspace.display().to_string(),
+        unix_time_ms(),
+    )?;
     let mut event_sequence = replay.next_sequence;
     // Keep at most one bounded frame in memory. `BufRead::read_line` grows its
     // destination until LF, which lets an untrusted peer force an arbitrarily
@@ -484,6 +552,8 @@ pub fn run_headless<R: BufRead, W: Write>(
     loop {
         match read_frame(&mut input, &mut frame)? {
             Frame::Eof => {
+                agent.unregister_live_owner(replay.owner_epoch);
+                replay.close()?;
                 agent.close();
                 return Ok(());
             }
@@ -623,6 +693,9 @@ pub fn run_headless<R: BufRead, W: Write>(
             request_version,
         )?;
         if should_stop {
+            agent.unregister_live_owner(replay.owner_epoch);
+            replay.close()?;
+            agent.close();
             return Ok(());
         }
     }
@@ -716,6 +789,7 @@ pub fn run_async_streams<R: io::Read + Send + 'static, W: Write>(
 }
 
 struct AsyncWork {
+    project: ProjectContext,
     id: Option<String>,
     command: &'static str,
     version: u16,
@@ -727,8 +801,10 @@ struct AsyncWork {
 /// operations. Shell output is kept as JSON so the headless wire can expose
 /// the complete supervised outcome without manufacturing a provider turn.
 enum AsyncProcessResult {
+    NewSession(crate::project_workspace::NewSessionCommit),
     Turn(ProcessResult),
     UserShell(serde_json::Value),
+    ResourceControl(serde_json::Value),
 }
 
 /// Events produced by one background request are kept with that request.
@@ -812,6 +888,14 @@ fn is_admission_event(event: &AgentEvent) -> bool {
     )
 }
 
+fn is_priority_agent_event(event: &AgentEvent) -> bool {
+    is_admission_event(event)
+        || matches!(
+            event,
+            AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+        )
+}
+
 fn buffered_admission_prefix_len(events: &[BufferedEvent<AgentEvent>]) -> Option<usize> {
     // A request normally publishes one marker, but a recovery/reissue path
     // may append more than one lifecycle event before the host polls. Drain
@@ -849,7 +933,10 @@ impl AsyncEventBuffer {
 
     fn push_agent(&mut self, event: AgentEvent) {
         let serialized_bytes = serialized_event_len(&event);
-        if is_admission_event(&event) {
+        if is_priority_agent_event(&event) {
+            // Admission and tool lifecycle boundaries take priority over
+            // replaceable progress. A slow consumer must not leave a tool
+            // visibly running after its terminal event was discarded.
             // Admission is a correctness boundary, not best-effort progress.
             // If a flood has consumed the mailbox, evict ordinary lifecycle
             // events until this small, bounded marker fits. Never evict an
@@ -876,11 +963,13 @@ impl AsyncEventBuffer {
                     return;
                 }
 
-                let Some(eviction_index) = self
-                    .agent
-                    .iter()
-                    .position(|buffered| !is_admission_event(&buffered.event))
-                else {
+                let Some(eviction_index) = self.agent.iter().position(|buffered| {
+                    if is_admission_event(&event) {
+                        !is_admission_event(&buffered.event)
+                    } else {
+                        !is_priority_agent_event(&buffered.event)
+                    }
+                }) else {
                     // Valid core admission markers are tiny and bounded. This
                     // branch is only reachable after a pathological sequence
                     // of markers; report the loss rather than violating the
@@ -955,6 +1044,8 @@ impl AsyncEventBuffer {
 /// the session lock.  Keeping the request here avoids converting that small
 /// race window into a spurious `no_active_turn` response.
 struct PendingSteer {
+    owner: Arc<Mutex<Agent>>,
+    project: ProjectContext,
     id: Option<String>,
     version: u16,
     text: String,
@@ -993,15 +1084,31 @@ fn enqueue_pending_steer<W: Write>(
 pub fn collect_resource_snapshot(
     path: Option<&str>,
 ) -> Result<crate::resources::ResourceSnapshot, crate::resources::ResourceError> {
+    let cwd = std::env::current_dir().map_err(crate::resources::ResourceError::Io)?;
+    collect_resource_snapshot_at(path, &cwd)
+}
+pub fn collect_resource_snapshot_at(
+    path: Option<&str>,
+    workspace: &Path,
+) -> Result<crate::resources::ResourceSnapshot, crate::resources::ResourceError> {
     let root = match path {
-        Some(path) => resolve_workspace_path(path)
+        Some(path) => resolve_workspace_path_at(path, workspace)
             .map_err(|_| crate::resources::ResourceError::PathDenied(PathBuf::from(path)))?,
-        None => std::env::current_dir()
-            .map_err(crate::resources::ResourceError::Io)?
+        None => workspace
             .canonicalize()
             .map_err(crate::resources::ResourceError::Io)?,
     };
     crate::resources::ResourceCollector::new(root)?.collect()
+}
+fn owner_workspace(agent: Option<&Agent>) -> Result<PathBuf, SlashDispatchError> {
+    let agent = agent.ok_or_else(|| SlashDispatchError {
+        code: "agent_busy",
+        message: "workspace inspection requires its project owner".into(),
+    })?;
+    Ok(agent
+        .attachment_workspace_root()
+        .unwrap_or_else(|| Path::new(&agent.session().header().cwd))
+        .to_path_buf())
 }
 
 /// Resolve an explicit host inspection path beneath the process workspace.
@@ -1009,7 +1116,7 @@ pub fn collect_resource_snapshot(
 /// paths, parent traversal, and symlink components are rejected before any
 /// file is opened. The returned path is canonical so a later collector can
 /// enforce the same boundary even if the caller supplied `.` components.
-fn resolve_workspace_path(raw: &str) -> Result<PathBuf, String> {
+fn resolve_workspace_path_at(raw: &str, workspace: &Path) -> Result<PathBuf, String> {
     if raw.trim().is_empty()
         || raw.len() > MAX_WORKSPACE_PATH_BYTES
         || raw.chars().any(char::is_control)
@@ -1027,8 +1134,7 @@ fn resolve_workspace_path(raw: &str) -> Result<PathBuf, String> {
     {
         return Err("workspace path must be relative and stay inside the current workspace".into());
     }
-    let workspace = std::env::current_dir()
-        .map_err(|error| error.to_string())?
+    let workspace = workspace
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let candidate = workspace.join(relative);
@@ -1292,11 +1398,15 @@ fn first_json_kind(bytes: &[u8]) -> Option<String> {
         })
 }
 
-fn validate_blueprint_target(path: &str) -> Result<serde_json::Value, SlashDispatchError> {
-    let path = resolve_workspace_path(path).map_err(|message| SlashDispatchError {
-        code: "blueprint_path_denied",
-        message,
-    })?;
+fn validate_blueprint_target(
+    path: &str,
+    workspace: &Path,
+) -> Result<serde_json::Value, SlashDispatchError> {
+    let path =
+        resolve_workspace_path_at(path, workspace).map_err(|message| SlashDispatchError {
+            code: "blueprint_path_denied",
+            message,
+        })?;
     let bytes = read_bounded_blueprint_bytes(&path)?;
     // Inspect the envelope without opening it first. Calling `DomainStore::open`
     // on every candidate would create missing parents and tighten permissions
@@ -1333,7 +1443,14 @@ pub fn domain_store_view(agent: Option<&Agent>) -> Result<serde_json::Value, Str
 /// Validate a plain Blueprint JSON file or an existing domain-store snapshot
 /// for use by non-JSONL hosts (notably the interactive TUI).
 pub fn blueprint_validation_view(path: &str) -> Result<serde_json::Value, String> {
-    validate_blueprint_target(path).map_err(|error| error.message)
+    validate_blueprint_target(path, &std::env::current_dir().map_err(|e| e.to_string())?)
+        .map_err(|error| error.message)
+}
+pub fn blueprint_validation_view_at(
+    path: &str,
+    workspace: &Path,
+) -> Result<serde_json::Value, String> {
+    validate_blueprint_target(path, workspace).map_err(|error| error.message)
 }
 
 /// Return the sessions owned by the configured zenpi home. This is a
@@ -1363,14 +1480,50 @@ pub fn session_list_view() -> Result<serde_json::Value, String> {
     }))
 }
 
+pub fn session_search_view(query: &str) -> Result<serde_json::Value, String> {
+    let paths = crate::config::ConfigPaths::discover().map_err(|error| error.to_string())?;
+    session_search_view_in(&paths.sessions, query)
+}
+
+/// Search the owner-selected session directory. Hosts with a custom session
+/// path must not silently fall back to the process-global config directory.
+pub fn session_search_view_in(
+    directory: &std::path::Path,
+    query: &str,
+) -> Result<serde_json::Value, String> {
+    let hits =
+        crate::session::search_sessions(directory, query, 32).map_err(|error| error.to_string())?;
+    Ok(json!({
+        "command": "session",
+        "route": "local",
+        "accepted": true,
+        "action": "search",
+        "query": query,
+        "count": hits.len(),
+        "matches": hits.iter().map(|hit| json!({
+            "session": serialized_session_summary(&hit.summary),
+            "matches": hit.matches,
+            "snippets": hit.snippets,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 /// Open an existing session for an idle agent. Unlike `Agent::resume_session`
 /// this host-facing helper validates the target first, so a typo cannot create
 /// a new journal and a symbolic-link target cannot redirect the final open
 /// outside the caller's intended path.
 pub fn open_session_path(agent: &mut Agent, raw_path: &str) -> Result<serde_json::Value, String> {
+    open_session_path_with_commit(agent, raw_path, |_| Ok(()))
+}
+
+pub(crate) fn open_session_path_with_commit(
+    agent: &mut Agent,
+    raw_path: &str,
+    commit: impl FnOnce(&crate::session::SessionStore) -> Result<(), crate::core::AgentError>,
+) -> Result<serde_json::Value, String> {
     let path = validate_existing_session_path(raw_path)?;
     agent
-        .resume_session(path)
+        .resume_session_with_commit(path, commit)
         .map_err(|error| error.to_string())?;
     let summary = agent.snapshot().session;
     Ok(json!({
@@ -1468,7 +1621,10 @@ pub fn session_lifecycle_view(
     if active_session.is_none()
         && !matches!(
             action,
-            SessionAction::List | SessionAction::Agents | SessionAction::Inspect { .. }
+            SessionAction::List
+                | SessionAction::Search { .. }
+                | SessionAction::Agents
+                | SessionAction::Inspect { .. }
         )
     {
         return Err("session lifecycle mutation requires the active session owner".into());
@@ -1479,6 +1635,7 @@ pub fn session_lifecycle_view(
             directory: paths.sessions,
             include_archived: false,
         },
+        SessionAction::Search { query } => return session_search_view(query),
         SessionAction::Agents => Request::Agents {
             directory: paths.sessions,
         },
@@ -1557,16 +1714,30 @@ pub fn session_lifecycle_view(
             older_than_ms: policy.older_than_seconds.saturating_mul(1_000),
             confirmed: policy.confirm,
         },
-        SessionAction::Open { .. } => {
-            return Err("session open must use the active session owner".into());
+        SessionAction::New | SessionAction::Open { .. } => {
+            return Err("session switch must use the active project session owner".into());
         }
     };
     let receipt = execute_session_lifecycle(request, active_session, unix_time_ms())
         .map_err(|error| error.to_string())?;
     let data = match receipt {
-        Receipt::Catalog { sessions } => json!({
-            "sessions": sessions.iter().map(serialized_catalog_entry).collect::<Vec<_>>()
-        }),
+        Receipt::Catalog { sessions } => {
+            let entries = sessions
+                .iter()
+                .map(|entry| {
+                    let mut value = serialized_catalog_entry(entry);
+                    if matches!(action, SessionAction::Agents) {
+                        // A journal catalog is not live-owner evidence. Keep
+                        // this explicit until a cross-process owner registry
+                        // supplies a verified liveness projection.
+                        value["owner_status"] = json!("unknown");
+                        value["live_owner_verified"] = json!(false);
+                    }
+                    value
+                })
+                .collect::<Vec<_>>();
+            json!({ "sessions": entries })
+        }
         Receipt::Inspection { inspection } => json!({
             "session": serialized_session_summary(&inspection.summary),
             "turn_count": inspection.turns.len(),
@@ -1640,7 +1811,9 @@ fn same_path(left: &Path, right: &Path) -> bool {
 fn session_action_name(action: &crate::slash::SessionAction) -> &'static str {
     use crate::slash::SessionAction;
     match action {
+        SessionAction::New => "new",
         SessionAction::List => "list",
+        SessionAction::Search { .. } => "search",
         SessionAction::Agents => "agents",
         SessionAction::Inspect { .. } => "inspect",
         SessionAction::Open { .. } => "open",
@@ -1662,6 +1835,13 @@ fn session_action_name(action: &crate::slash::SessionAction) -> &'static str {
 /// drop a temporary store. This helper is intentionally separate from the
 /// immutable lifecycle receipt adapter above.
 pub fn resume_last_session_view(agent: &mut Agent) -> Result<serde_json::Value, String> {
+    resume_last_session_view_with_commit(agent, |_| Ok(()))
+}
+
+pub(crate) fn resume_last_session_view_with_commit(
+    agent: &mut Agent,
+    commit: impl FnOnce(&crate::session::SessionStore) -> Result<(), crate::core::AgentError>,
+) -> Result<serde_json::Value, String> {
     if agent.phase() != crate::core::AgentPhase::Idle {
         return Err("session resume-last is available only while the agent is idle".into());
     }
@@ -1670,7 +1850,7 @@ pub fn resume_last_session_view(agent: &mut Agent) -> Result<serde_json::Value, 
         crate::session::resume_last_session(&paths.sessions).map_err(|error| error.to_string())?;
     let path = store.path().to_owned();
     agent
-        .resume_session(path)
+        .resume_session_with_commit(path, commit)
         .map_err(|error| error.to_string())?;
     Ok(json!({
         "command": "session",
@@ -1750,7 +1930,7 @@ pub fn recovery_view(
 
 /// Map the protocol mailbox request onto the shared session mailbox owner.
 pub fn mailbox_slash_view(
-    agent: &Agent,
+    agent: &mut Agent,
     action: &crate::slash::MailboxAction,
 ) -> Result<serde_json::Value, String> {
     let request = match action {
@@ -1792,7 +1972,7 @@ pub fn mailbox_slash_view(
             result: result.clone(),
         },
     };
-    execute_mailbox(agent.session(), &request)
+    execute_mailbox(agent, &request)
         .map(|mut value| {
             if let Some(object) = value.as_object_mut() {
                 object.insert("command".into(), json!("mailbox"));
@@ -2255,10 +2435,12 @@ fn persist_blueprint_from_path(
     agent: Option<&mut Agent>,
     path: &str,
 ) -> Result<serde_json::Value, SlashDispatchError> {
-    let path = resolve_workspace_path(path).map_err(|message| SlashDispatchError {
-        code: "domain_input_path_denied",
-        message,
-    })?;
+    let path = resolve_workspace_path_at(path, &owner_workspace(agent.as_deref())?).map_err(
+        |message| SlashDispatchError {
+            code: "domain_input_path_denied",
+            message,
+        },
+    )?;
     let blueprint: crate::domains::Blueprint = read_domain_json(&path, "blueprint")?;
     blueprint.validate().map_err(|error| SlashDispatchError {
         code: "blueprint_invalid",
@@ -2289,14 +2471,138 @@ fn persist_blueprint_from_path(
     }))
 }
 
+fn create_blueprint_from_plan(
+    agent: &mut Agent,
+    instruction: &str,
+) -> Result<serde_json::Value, SlashDispatchError> {
+    let (raw_id, raw_steps) = instruction
+        .split_once("::")
+        .ok_or_else(|| SlashDispatchError {
+            code: "plan_syntax",
+            message: "use `/plan <blueprint-id> :: <step 1>; <step 2>`".into(),
+        })?;
+    let id = raw_id.trim();
+    if id.is_empty()
+        || id.len() > crate::domains::MAX_ID_BYTES
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+    {
+        return Err(SlashDispatchError {
+            code: "plan_invalid_id",
+            message: "plan id is invalid".into(),
+        });
+    }
+    let steps = raw_steps
+        .split(';')
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .collect::<Vec<_>>();
+    if steps.is_empty() || steps.len() > 32 {
+        return Err(SlashDispatchError {
+            code: "plan_invalid_steps",
+            message: "plan requires 1..32 non-empty steps".into(),
+        });
+    }
+    let mut items = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        if step.len() > 4096 || step.chars().any(char::is_control) {
+            return Err(SlashDispatchError {
+                code: "plan_invalid_step",
+                message: "plan step is invalid or too large".into(),
+            });
+        }
+        let item_id = format!("step-{}", index + 1);
+        let task = crate::domains::BlueprintTask::new(
+            (*step).to_owned(),
+            vec!["external-owner:acceptance-required".into()],
+        )
+        .map_err(|error| SlashDispatchError {
+            code: "plan_invalid_step",
+            message: error.to_string(),
+        })?;
+        let mut item = crate::domains::BlueprintItem::new(item_id, 1).with_task(task);
+        if index > 0 {
+            item.depends_on.push(format!("step-{}", index));
+        }
+        items.push(item);
+    }
+    let blueprint = crate::domains::Blueprint::new(id.to_owned(), "1", items).map_err(|error| {
+        SlashDispatchError {
+            code: "plan_invalid",
+            message: error.to_string(),
+        }
+    })?;
+    let mut store = domain_store_for_agent(Some(agent), false)?;
+    let change = store
+        .put_blueprint(blueprint.clone())
+        .map_err(|error| SlashDispatchError {
+            code: "domain_store_error",
+            message: error.to_string(),
+        })?;
+    Ok(
+        json!({"command":"plan","route":"local","accepted":true,"action":"create","change":change,"blueprint":blueprint,"steps":steps,"zenpi_started":false,"store":serialized_store_summary(&store)?}),
+    )
+}
+
+pub fn create_blueprint_from_plan_for_tui(
+    agent: &mut Agent,
+    instruction: &str,
+) -> Result<serde_json::Value, String> {
+    create_blueprint_from_plan(agent, instruction).map_err(|error| error.message)
+}
+
+pub fn blueprint_handoffs_view(agent: &Agent) -> Result<serde_json::Value, String> {
+    let path = crate::domain_execution::handoff_path_for_session(agent.session().path());
+    let store = crate::domain_execution::HandoffStore::open_read_only(path)
+        .map_err(|error| error.to_string())?;
+    let execution_path = crate::domain_execution::path_for_session(agent.session().path());
+    let execution = crate::domain_execution::ExecutionStore::open_read_only(execution_path).ok();
+    let handoffs = store
+        .requests()
+        .iter()
+        .map(|claim| {
+            let receipt = execution.as_ref().and_then(|records| {
+                records.receipts().iter().find(|record| {
+                    record.goal_id == claim.goal_id
+                        && record.blueprint_digest == claim.blueprint_digest
+                        && record.item_id == claim.item_id
+                        && record.attempt == claim.attempt
+                })
+            });
+            json!({
+                "claim": claim,
+                "receipt_status": receipt.map(|value| value.status),
+                "external_work_executed": receipt.map(|value| value.external_work_executed).unwrap_or(false),
+                "master_accepted": receipt.is_some_and(|value|execution.as_ref().is_some_and(|store|store.is_master_accepted(value))),
+                "evidence_status": receipt.and_then(|value|execution.as_ref().and_then(|store|store.external_evidence(&value.execution_id))).map(|e|e.status),
+                "manifest_imported": receipt.and_then(|value| value.manifest_checksum.as_ref()).is_some(),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "command": "blueprint",
+        "route": "external_owner",
+        "accepted": true,
+        "action": "handoffs",
+        "delivery": "read_only_claims",
+        "handoffs": handoffs,
+        "count": store.requests().len(),
+        "generation": store.generation(),
+        "zenpi_started": false,
+    }))
+}
+
 fn persist_goal_from_path(
     agent: Option<&mut Agent>,
     path: &str,
 ) -> Result<serde_json::Value, SlashDispatchError> {
-    let path = resolve_workspace_path(path).map_err(|message| SlashDispatchError {
-        code: "domain_input_path_denied",
-        message,
-    })?;
+    let path = resolve_workspace_path_at(path, &owner_workspace(agent.as_deref())?).map_err(
+        |message| SlashDispatchError {
+            code: "domain_input_path_denied",
+            message,
+        },
+    )?;
     let goal: crate::domains::Goal = read_domain_json(&path, "goal")?;
     goal.validate().map_err(|error| SlashDispatchError {
         code: "goal_invalid",
@@ -2327,14 +2633,87 @@ fn persist_goal_from_path(
     }))
 }
 
+fn create_goal_from_blueprint(
+    agent: &mut Agent,
+    id: &str,
+    target: &str,
+) -> Result<serde_json::Value, SlashDispatchError> {
+    let (blueprint_id, version) = target
+        .split_once('@')
+        .map_or((target, None), |(id, version)| (id, Some(version)));
+    if blueprint_id.is_empty()
+        || blueprint_id.len() > crate::domains::MAX_ID_BYTES
+        || blueprint_id.chars().any(char::is_control)
+        || version.is_some_and(|value| {
+            value.is_empty()
+                || value.len() > crate::domains::MAX_VERSION_BYTES
+                || value.chars().any(char::is_control)
+        })
+    {
+        return Err(SlashDispatchError {
+            code: "goal_invalid_blueprint",
+            message: "blueprint target is invalid".into(),
+        });
+    }
+    let mut store = domain_store_for_agent(Some(agent), false)?;
+    let blueprint = if let Some(version) = version {
+        store.blueprint(blueprint_id, version).cloned()
+    } else {
+        let versions = store.blueprint_versions(blueprint_id);
+        (versions.len() == 1).then(|| versions[0].clone())
+    }
+    .ok_or_else(|| SlashDispatchError {
+        code: "blueprint_not_found",
+        message: format!("blueprint `{target}` is not found or needs an explicit version"),
+    })?;
+    let goal = crate::domains::Goal::new(
+        id.to_owned(),
+        &blueprint,
+        crate::domains::GoalBudget::default(),
+        None,
+    )
+    .map_err(|error| SlashDispatchError {
+        code: "goal_invalid",
+        message: error.to_string(),
+    })?;
+    let change = store
+        .put_goal(goal.clone())
+        .map_err(|error| SlashDispatchError {
+            code: "domain_store_error",
+            message: error.to_string(),
+        })?;
+    Ok(json!({
+        "command": "goal",
+        "route": "local",
+        "accepted": true,
+        "action": "create",
+        "change": change,
+        "goal": goal,
+        "execution_state": "queued",
+        "zenpi_started": false,
+        "store": serialized_store_summary(&store)?,
+    }))
+}
+
+/// Shared host adapter for creating a queued Goal from a persisted Blueprint.
+pub fn create_goal_from_blueprint_for_tui(
+    agent: &mut Agent,
+    id: &str,
+    target: &str,
+) -> Result<serde_json::Value, String> {
+    create_goal_from_blueprint(agent, id, target).map_err(|error| error.message)
+}
+
 fn persist_learn_from_path(
     agent: Option<&mut Agent>,
     path: &str,
 ) -> Result<serde_json::Value, SlashDispatchError> {
-    let path = resolve_workspace_path(path).map_err(|message| SlashDispatchError {
-        code: "domain_input_path_denied",
-        message,
-    })?;
+    let path = resolve_workspace_path_at(path, &owner_workspace(agent.as_deref())?).map_err(
+        |message| SlashDispatchError {
+            code: "domain_input_path_denied",
+            message,
+        },
+    )?;
     let learn: crate::domains::Learn = read_domain_json(&path, "learn")?;
     learn.validate().map_err(|error| SlashDispatchError {
         code: "learn_invalid",
@@ -2376,10 +2755,11 @@ fn add_learn_evidence_from_ref(
     raw_reference: &str,
 ) -> Result<serde_json::Value, SlashDispatchError> {
     validate_domain_id(id, "learn_id")?;
-    let path = resolve_workspace_path(raw_reference).map_err(|message| SlashDispatchError {
-        code: "learn_evidence_path_denied",
-        message,
-    })?;
+    let path = resolve_workspace_path_at(raw_reference, &owner_workspace(agent.as_deref())?)
+        .map_err(|message| SlashDispatchError {
+            code: "learn_evidence_path_denied",
+            message,
+        })?;
     let receipt = learn_evidence_receipt(&path, raw_reference)?;
     let Some(agent) = agent else {
         return Err(SlashDispatchError {
@@ -2417,6 +2797,18 @@ fn add_learn_evidence_from_ref(
                 message: other.to_string(),
             },
         })?;
+    agent
+        .session_mut()
+        .append_event(json!({
+            "type": "learn_evidence_recorded",
+            "learn_id": id,
+            "reference": raw_reference,
+            "change": format!("{change:?}"),
+        }))
+        .map_err(|error| SlashDispatchError {
+            code: "learn_evidence_event",
+            message: error.to_string(),
+        })?;
     let learn = store.learn(id).ok_or_else(|| SlashDispatchError {
         code: "learn_not_found",
         message: format!("learn `{id}` is not found"),
@@ -2449,6 +2841,11 @@ fn resume_learn_view(
         code: "learn_not_found",
         message: format!("learn `{id}` is not found"),
     })?;
+    let checkpoint_bytes = serde_json::to_vec(learn).map_err(|error| SlashDispatchError {
+        code: "learn_checkpoint_error",
+        message: error.to_string(),
+    })?;
+    let checkpoint_digest = format!("{:x}", Sha256::digest(&checkpoint_bytes));
     let summary = serialized_store_summary(&store)?;
     Ok(json!({
         "command": "learn",
@@ -2458,6 +2855,7 @@ fn resume_learn_view(
         "learn_id": id,
         "checkpoint": {
             "validated": true,
+            "checkpoint_digest": checkpoint_digest,
             "evidence_count": learn.evidence.len(),
             "execution_state": "untracked",
             "delivery": "external_owner_required",
@@ -2466,6 +2864,174 @@ fn resume_learn_view(
         "learn": learn,
         "store": summary,
     }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LearnResultManifest {
+    checkpoint_digest: String,
+    source: String,
+    target: String,
+    status: String,
+    acceptance_passed: bool,
+    acceptance_evidence: Vec<String>,
+}
+
+fn import_learn_manifest(
+    agent: &mut Agent,
+    id: &str,
+    raw_path: &str,
+) -> Result<serde_json::Value, SlashDispatchError> {
+    validate_domain_id(id, "learn_id")?;
+    let path =
+        resolve_workspace_path_at(raw_path, &owner_workspace(Some(agent))?).map_err(|message| {
+            SlashDispatchError {
+                code: "learn_manifest_path_denied",
+                message,
+            }
+        })?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| SlashDispatchError {
+        code: "learn_manifest_io",
+        message: error.to_string(),
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(SlashDispatchError {
+            code: "learn_manifest_path_denied",
+            message: "learn manifest must be a regular non-symlink file".into(),
+        });
+    }
+    if metadata.len() > crate::domains::MAX_DOMAIN_RECORD_BYTES as u64 {
+        return Err(SlashDispatchError {
+            code: "learn_manifest_too_large",
+            message: "learn manifest exceeds the bounded record size".into(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    File::open(&path)
+        .map_err(|error| SlashDispatchError {
+            code: "learn_manifest_io",
+            message: error.to_string(),
+        })?
+        .take((crate::domains::MAX_DOMAIN_RECORD_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| SlashDispatchError {
+            code: "learn_manifest_io",
+            message: error.to_string(),
+        })?;
+    if bytes.len() > crate::domains::MAX_DOMAIN_RECORD_BYTES {
+        return Err(SlashDispatchError {
+            code: "learn_manifest_too_large",
+            message: "learn manifest exceeds the bounded record size".into(),
+        });
+    }
+    let manifest: LearnResultManifest =
+        serde_json::from_slice(&bytes).map_err(|error| SlashDispatchError {
+            code: "learn_manifest_invalid",
+            message: error.to_string(),
+        })?;
+    let store = domain_store_for_agent(Some(agent), false)?;
+    let learn = store.learn(id).ok_or_else(|| SlashDispatchError {
+        code: "learn_not_found",
+        message: format!("learn `{id}` is not found"),
+    })?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let reference = format!("external:{digest}");
+    if learn.evidence.iter().any(|entry| entry == &reference) {
+        return Ok(json!({
+            "command": "learn",
+            "route": "external_owner",
+            "accepted": true,
+            "action": "import",
+            "learn_id": id,
+            "manifest": path,
+            "manifest_sha256": digest,
+            "evidence_reference": reference,
+            "change": "unchanged",
+            "execution_state": "externally_succeeded",
+            "zenpi_started": false,
+            "learn": learn,
+        }));
+    }
+    let checkpoint = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(learn).map_err(|error| SlashDispatchError {
+                code: "learn_checkpoint_error",
+                message: error.to_string(),
+            })?
+        )
+    );
+    if manifest.checkpoint_digest != checkpoint
+        || manifest.source != learn.source
+        || manifest.target != learn.target
+        || manifest.status != "succeeded"
+        || !manifest.acceptance_passed
+        || manifest.acceptance_evidence.is_empty()
+        || manifest.acceptance_evidence.len() > 8
+        || manifest.acceptance_evidence.iter().any(|entry| {
+            entry.is_empty() || entry.len() > 4_096 || entry.chars().any(char::is_control)
+        })
+    {
+        return Err(SlashDispatchError {
+            code: "learn_manifest_mismatch",
+            message: "manifest does not match the validated Learn checkpoint".into(),
+        });
+    }
+    let mut writable = DomainStore::open(domain_store::path_for_session(agent.session().path()))
+        .map_err(|error| SlashDispatchError {
+            code: "learn_manifest_store",
+            message: error.to_string(),
+        })?;
+    let change = writable
+        .add_learn_evidence(id, reference.clone())
+        .map_err(|error| SlashDispatchError {
+            code: "learn_manifest_store",
+            message: error.to_string(),
+        })?;
+    agent
+        .session_mut()
+        .append_event(json!({
+            "type": "learn_manifest_imported",
+            "learn_id": id,
+            "manifest_sha256": digest,
+            "evidence_reference": reference,
+            "change": format!("{change:?}"),
+        }))
+        .map_err(|error| SlashDispatchError {
+            code: "learn_manifest_event",
+            message: error.to_string(),
+        })?;
+    let learn = writable
+        .learn(id)
+        .cloned()
+        .ok_or_else(|| SlashDispatchError {
+            code: "learn_not_found",
+            message: format!("learn `{id}` disappeared during manifest import"),
+        })?;
+    Ok(json!({
+        "command": "learn",
+        "route": "external_owner",
+        "accepted": true,
+        "action": "import",
+        "learn_id": id,
+        "manifest": path,
+        "manifest_sha256": digest,
+        "evidence_reference": reference,
+        "acceptance_evidence": manifest.acceptance_evidence,
+        "change": change,
+        "execution_state": "externally_succeeded",
+        "zenpi_started": false,
+        "learn": learn,
+    }))
+}
+
+/// Import an external Learn result for the interactive TUI owner.
+pub fn import_learn_manifest_for_tui(
+    agent: &mut Agent,
+    id: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    import_learn_manifest(agent, id, path).map_err(|error| error.message)
 }
 
 /// Execute one deterministic, dependency-aware Blueprint item through the
@@ -2613,6 +3179,47 @@ pub fn run_blueprint_next(agent: &mut Agent, target: &str) -> Result<serde_json:
     Ok(value)
 }
 
+pub fn run_goal_steps_for_tui(
+    agent: &mut Agent,
+    target: &str,
+    steps: usize,
+) -> Result<serde_json::Value, String> {
+    let mut receipts = Vec::new();
+    let mut last = serde_json::json!({"status":"queued"});
+    for _ in 0..steps {
+        let value = run_blueprint_next(agent, target)?;
+        let status = value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Some(receipt) = value.get("receipt") {
+            receipts.push(receipt.clone());
+        }
+        last = value;
+        if matches!(status.as_str(), "blocked" | "cancelled" | "complete") {
+            break;
+        }
+    }
+    if let Some(object) = last.as_object_mut() {
+        object.insert("steps_requested".into(), serde_json::json!(steps));
+        object.insert("steps_recorded".into(), serde_json::json!(receipts.len()));
+        object.insert("receipts".into(), serde_json::Value::Array(receipts));
+    }
+    Ok(last)
+}
+
+fn run_goal_steps(
+    agent: &mut Agent,
+    target: &str,
+    steps: usize,
+) -> Result<serde_json::Value, SlashDispatchError> {
+    run_goal_steps_for_tui(agent, target, steps).map_err(|message| SlashDispatchError {
+        code: "goal_execution_failed",
+        message,
+    })
+}
+
 /// Queue one declarative Blueprint task for an external b3ehive owner. This
 /// never runs the instruction, shell, provider, or acceptance commands.
 pub fn handoff_blueprint_next(
@@ -2652,9 +3259,21 @@ pub fn handoff_blueprint_next(
         crate::domain_execution::handoff_path_for_session(agent.session().path()),
     )
     .map_err(|error| error.to_string())?;
-    let owner = crate::domain_execution::BlueprintExecutor::new(execution);
+    let mut owner = crate::domain_execution::BlueprintExecutor::new(execution);
     let outcome = owner
-        .handoff_next(&mut handoffs, &goal, &blueprint)
+        .admit_external_handoff(&mut handoffs, &goal, &blueprint)
+        .map_err(|error| error.to_string())?;
+    agent
+        .session_mut()
+        .append_event(json!({
+            "type": "blueprint_handoff_claimed",
+            "handoff_id": outcome.request.handoff_id,
+            "claim_digest": outcome.request.claim_digest,
+            "goal_id": outcome.request.goal_id,
+            "item_id": outcome.request.item_id,
+            "attempt": outcome.request.attempt,
+            "already_queued": outcome.already_queued,
+        }))
         .map_err(|error| error.to_string())?;
     Ok(json!({
         "command": "blueprint",
@@ -2667,6 +3286,204 @@ pub fn handoff_blueprint_next(
         "execution_scope": "external_owner_required",
         "zenpi_started": false,
         "status": "queued",
+    }))
+}
+
+/// Shared host action, reached by native JSONL command and both TUI adapters.
+pub fn external_evidence_action(
+    agent: &mut Agent,
+    action: &crate::slash::BlueprintAction,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    use crate::slash::BlueprintAction;
+    if agent.phase() != crate::core::AgentPhase::Idle {
+        return Err("external evidence requires an idle owner".into());
+    }
+    let (target, preparation, claim) = match action {
+        BlueprintAction::Prepare { target, path } => {
+            let root = agent
+                .attachment_workspace_root()
+                .ok_or("workspace is unavailable")?;
+            let context = crate::tools::ToolContext::new(root).map_err(|e| e.to_string())?;
+            let (_, bytes) = context
+                .read_attachment(path, crate::domains::MAX_DOMAIN_RECORD_BYTES)
+                .map_err(|e| e.to_string())?;
+            let preparation: crate::domain_execution::ExternalPreparation =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            (
+                target.as_str(),
+                Some(preparation.clone()),
+                preparation.claim_digest,
+            )
+        }
+        BlueprintAction::Accept { target, claim } => (target.as_str(), None, claim.clone()),
+        _ => return Err("not an external evidence action".into()),
+    };
+    let (id, version) = target
+        .split_once('@')
+        .map_or((target, None), |(id, v)| (id, Some(v)));
+    let mut domains = DomainStore::open(domain_store::path_for_session(agent.session().path()))
+        .map_err(|e| e.to_string())?;
+    let blueprint = if let Some(version) = version {
+        domains.blueprint(id, version).cloned()
+    } else {
+        let versions = domains.blueprint_versions(id);
+        (versions.len() == 1).then(|| versions[0].clone())
+    }
+    .ok_or("Blueprint is missing or needs an explicit version")?;
+    let handoffs = crate::domain_execution::HandoffStore::open_read_only(
+        crate::domain_execution::handoff_path_for_session(agent.session().path()),
+    )
+    .map_err(|e| e.to_string())?;
+    let handoff = handoffs
+        .find_claim(&claim)
+        .ok_or("claim is not in the existing handoff owner")?;
+    if handoff.blueprint_digest != blueprint.digest {
+        return Err("claim belongs to another Blueprint".into());
+    }
+    let goal = domains
+        .goal(&handoff.goal_id)
+        .cloned()
+        .ok_or("Goal is missing")?;
+    let mut execution = crate::domain_execution::ExecutionStore::open(
+        crate::domain_execution::path_for_session(agent.session().path()),
+    )
+    .map_err(|e| e.to_string())?;
+    let evidence = agent
+        .external_evidence_control(
+            &mut execution,
+            handoff,
+            &goal,
+            &blueprint,
+            preparation.as_ref(),
+            cancelled,
+        )
+        .map_err(|e| e.to_string())?;
+    let accepted = evidence.status == crate::domain_execution::EvidenceStatus::Accepted;
+    if accepted
+        && blueprint.items.iter().all(|item| {
+            execution
+                .latest_receipt_for(&goal, &blueprint, &item.id)
+                .is_some_and(|r| execution.is_master_accepted(r))
+        })
+    {
+        if goal.status == crate::domains::GoalStatus::Queued {
+            domains
+                .transition_goal(&goal.id, crate::domains::GoalStatus::Running)
+                .map_err(|e| e.to_string())?;
+        }
+        domains
+            .transition_goal(&goal.id, crate::domains::GoalStatus::Done)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(
+        json!({"command":"blueprint","request_accepted":true,"action":if preparation.is_some(){"prepare"}else{"accept"},"accepted":accepted,"master_accepted":accepted,"worker_declared_success":evidence.candidate.is_some(),"evidence":evidence,"goal_status":domains.goal(&goal.id).map(|g|g.status)}),
+    )
+}
+/// Route long verification in the existing cancellable host resource lane.
+pub fn external_evidence_input(
+    agent: &mut Agent,
+    input: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<serde_json::Value>, AgentError> {
+    if !crate::slash::external_evidence_control(input) {
+        return Ok(None);
+    }
+    let action =
+        match crate::slash::parse(input).map_err(|e| AgentError::InvalidTurn(e.to_string()))? {
+            Some(crate::slash::SlashCommand::Blueprint { action }) => action,
+            _ => {
+                return Err(AgentError::InvalidTurn(
+                    "invalid external evidence control".into(),
+                ));
+            }
+        };
+    external_evidence_action(agent, &action, cancelled)
+        .map(Some)
+        .map_err(AgentError::InvalidTurn)
+}
+
+/// Import one external worker result through the same durable receipt owner
+/// used by `/blueprint run`. The manifest path is workspace-relative and its
+/// contents are validated by `ExecutionStore` before any receipt mutation.
+pub fn import_blueprint_manifest(
+    agent: &mut Agent,
+    target: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    if agent.phase() != crate::core::AgentPhase::Idle {
+        return Err("blueprint manifest import is available only while the agent is idle".into());
+    }
+    let root = owner_workspace(Some(agent)).map_err(|e| e.message)?;
+    let context = crate::tools::ToolContext::new(&root).map_err(|e| e.to_string())?;
+    let (manifest_path, manifest_bytes) = context
+        .read_attachment(path, crate::domains::MAX_DOMAIN_RECORD_BYTES)
+        .map_err(|e| e.to_string())?;
+    let candidate = crate::domain_execution::parse_external_candidate(&manifest_bytes)
+        .map_err(|e| e.to_string())?;
+    let manifest = candidate.declaration.clone();
+    let (blueprint_id, version) = target
+        .split_once('@')
+        .map_or((target, None), |(id, version)| (id, Some(version)));
+    let store = DomainStore::open_read_only(domain_store::path_for_session(agent.session().path()))
+        .map_err(|error| error.to_string())?;
+    let blueprint = if let Some(version) = version {
+        store.blueprint(blueprint_id, version).cloned()
+    } else {
+        let versions = store.blueprint_versions(blueprint_id);
+        (versions.len() == 1).then(|| versions[0].clone())
+    }
+    .ok_or_else(|| format!("blueprint `{target}` is not found or needs an explicit version"))?;
+    let handoffs = crate::domain_execution::HandoffStore::open_read_only(
+        crate::domain_execution::handoff_path_for_session(agent.session().path()),
+    )
+    .map_err(|error| error.to_string())?;
+    let handoff = handoffs.find_claim(&manifest.claim_digest).ok_or_else(|| {
+        "external manifest claim is not present in the durable handoff store".to_owned()
+    })?;
+    if handoff.blueprint_digest != blueprint.digest || handoff.item_id != manifest.item_id {
+        return Err("external manifest claim does not match the selected Blueprint".into());
+    }
+    let execution_path = crate::domain_execution::path_for_session(agent.session().path());
+    let mut execution = crate::domain_execution::ExecutionStore::open(execution_path)
+        .map_err(|error| error.to_string())?;
+    let change = execution
+        .import_external_candidate(candidate, &blueprint.digest)
+        .map_err(|error| error.to_string())?;
+    agent
+        .session_mut()
+        .append_event(json!({
+            "type": "blueprint_handoff_manifest_imported",
+            "claim_digest": manifest.claim_digest,
+            "execution_id": manifest.execution_id,
+            "item_id": manifest.item_id,
+            "manifest_path": path,
+            "change": format!("{change:?}"),
+        }))
+        .map_err(|error| error.to_string())?;
+    let receipt = execution
+        .receipts()
+        .iter()
+        .find(|receipt| receipt.execution_id == manifest.execution_id)
+        .ok_or_else(|| {
+            "imported manifest did not produce a matching Blueprint receipt".to_owned()
+        })?;
+    Ok(json!({
+        "command": "blueprint",
+        "route": "external_owner",
+        "accepted": false,
+        "request_accepted": true,
+        "master_accepted": execution.is_master_accepted(receipt),
+        "worker_declared_success": true,
+        "status": execution.external_evidence(&receipt.execution_id).map(|e|e.status),
+        "action": "import",
+        "target": target,
+        "manifest": manifest_path,
+        "execution_id": receipt.execution_id,
+        "receipt_store_generation": execution.generation(),
+        "change": format!("{change:?}"),
+        "external_work_executed": false,
+        "evidence": execution.external_evidence(&receipt.execution_id),
     }))
 }
 
@@ -2697,11 +3514,9 @@ fn sync_goal_status_after_execution(
         .goal(&goal.id)
         .map(|record| record.status)
         .ok_or_else(|| format!("Goal `{}` disappeared during Blueprint execution", goal.id))?;
-    // No external-work evidence importer exists yet. The local receipt owner
-    // is deliberately bookkeeping-only, so it must never close a user-facing
-    // Goal, even when every local receipt says `succeeded`. The unused
-    // reconciliation inputs stay in the signature for the future
-    // result-manifest owner.
+    // Local bookkeeping receipts do not close a user-facing Goal. The external
+    // evidence action separately checks host acceptance for every item before
+    // making that transition.
     Ok(status)
 }
 
@@ -2852,6 +3667,7 @@ fn cancel_pending_steers_for_job<W: Write>(
     let mut cancelled = 0;
     while let Some(pending) = pending_steers.pop_front() {
         if pending.target_job == target_job {
+            replay.emission_project = Some(pending.project.clone());
             write_cached_versioned_response(
                 output,
                 StdioResponse::error_with_code(
@@ -2887,6 +3703,7 @@ fn cancel_pending_steer_by_id<W: Write>(
     let Some(pending) = pending_steers.remove(index) else {
         return Ok(false);
     };
+    replay.emission_project = Some(pending.project.clone());
     write_cached_versioned_response(
         output,
         StdioResponse::error_with_code(
@@ -2928,6 +3745,7 @@ fn write_runtime_rejection<W: Write>(
     if reason == crate::runtime::SubmitError::QueueFull {
         // Queue pressure is retryable. Do not turn a transient admission
         // failure into a cached terminal result for this request ID.
+        let response = replay.project_response(response);
         replay.release(id.as_deref())?;
         write_response(output, response)
     } else {
@@ -2943,6 +3761,7 @@ fn write_retryable_response<W: Write>(
     response: StdioResponse,
     replay: &mut ReplayState,
 ) -> Result<(), HeadlessError> {
+    let response = replay.project_response(response);
     replay.release(response.id.as_deref())?;
     write_response(output, response)
 }
@@ -2957,6 +3776,10 @@ fn write_cached_versioned_response<W: Write>(
 }
 
 enum AsyncTurn {
+    NewSession(crate::project_workspace::NewSessionPlan),
+    ToolOutput(crate::protocol::OutputRequest),
+    Tree(crate::protocol::TreeRequest),
+    ResourceControl(String),
     Standard(TurnInputRequest),
     UserShell(String),
     Reissue {
@@ -2966,6 +3789,8 @@ enum AsyncTurn {
 }
 
 struct AsyncRequest {
+    owner: Option<Arc<Mutex<Agent>>>,
+    expected_session: Option<String>,
     turn: AsyncTurn,
     events: Arc<Mutex<AsyncEventBuffer>>,
     started_turn_id: Arc<Mutex<Option<String>>>,
@@ -2976,11 +3801,19 @@ type StartedTurn = Arc<Mutex<Option<String>>>;
 type AsyncRequestParts = (AsyncRequest, ProviderEventQueue, StartedTurn);
 
 impl AsyncRequest {
+    fn with_owner(mut self, owner: &Arc<Mutex<Agent>>, project: &ProjectContext) -> Self {
+        self.expected_session = Some(project.session_id.clone());
+        self.owner = Some(Arc::clone(owner));
+        self
+    }
+
     fn new(request: TurnInputRequest) -> AsyncRequestParts {
         let events = Arc::new(Mutex::new(AsyncEventBuffer::default()));
         let started_turn_id = Arc::new(Mutex::new(None));
         (
             Self {
+                owner: None,
+                expected_session: None,
                 turn: AsyncTurn::Standard(request),
                 events: Arc::clone(&events),
                 started_turn_id: Arc::clone(&started_turn_id),
@@ -2995,6 +3828,8 @@ impl AsyncRequest {
         let started_turn_id = Arc::new(Mutex::new(None));
         (
             Self {
+                owner: None,
+                expected_session: None,
                 turn: AsyncTurn::Reissue {
                     message,
                     superseded_turn_id,
@@ -3007,11 +3842,30 @@ impl AsyncRequest {
         )
     }
 
+    fn tool_output(request: crate::protocol::OutputRequest) -> AsyncRequestParts {
+        let (mut job, events, started) = Self::new(TurnInputRequest::new(""));
+        job.turn = AsyncTurn::ToolOutput(request);
+        (job, events, started)
+    }
+    fn tree(request: crate::protocol::TreeRequest) -> AsyncRequestParts {
+        let (mut job, events, started) = Self::new(TurnInputRequest::new(""));
+        job.turn = AsyncTurn::Tree(request);
+        (job, events, started)
+    }
+
+    fn resource_control(input: String) -> AsyncRequestParts {
+        let (mut request, events, started) = Self::new(TurnInputRequest::new(""));
+        request.turn = AsyncTurn::ResourceControl(input);
+        (request, events, started)
+    }
+
     fn user_shell(input: String) -> AsyncRequestParts {
         let events = Arc::new(Mutex::new(AsyncEventBuffer::default()));
         let started_turn_id = Arc::new(Mutex::new(None));
         (
             Self {
+                owner: None,
+                expected_session: None,
                 turn: AsyncTurn::UserShell(input),
                 events: Arc::clone(&events),
                 started_turn_id: Arc::clone(&started_turn_id),
@@ -3072,7 +3926,8 @@ fn write_dropped_event<W: Write>(
         "limit_events": stream.max_events(),
         "limit_bytes": stream.max_bytes(),
     });
-    let envelope = StdioEvent::new(*sequence, request_id, turn_id, value);
+    let mut envelope = StdioEvent::new(*sequence, request_id, turn_id, value);
+    envelope.project = replay.emission_project.clone();
     let current = *sequence;
     *sequence = sequence.saturating_add(1);
     let line = encode_line(&envelope)?;
@@ -3088,27 +3943,37 @@ fn drain_provider_events<W: Write>(
     replay: &mut ReplayState,
 ) -> Result<(), HeadlessError> {
     for work in jobs.values() {
+        replay.emission_project = Some(work.project.clone());
         // `ProviderEvent` deliberately contains no turn ID.  The async
         // request owns the correlation captured from `TurnSubmission`, so
         // read it from `AsyncWork` rather than probing the event JSON.
-        let work_turn_id = work
-            .turn_id
-            .lock()
-            .map_err(|_| event_mailbox_headless_error())?
-            .clone();
         // Snapshot the mailbox before doing JSON encoding or writing to the
         // client. A slow stdout consumer must not hold the request lock and
         // stall the provider worker (or a future lifecycle callback).
-        let (agent_events, (provider_events, dropped)) = match work.events.lock() {
-            Ok(mut events) => {
-                // Admission markers must be observed before any provider delta
-                // for the same request. `Agent::submit` publishes them before
-                // it enters the provider, and the per-request buffer preserves
-                // that relationship.
-                (events.take_admission(), events.take_provider())
-            }
-            Err(_) => return Err(event_mailbox_headless_error()),
-        };
+        let (work_turn_id, agent_events, (provider_events, dropped), (live_events, live_dropped)) =
+            match work.events.lock() {
+                Ok(mut events) => {
+                    // Admission markers must be observed before any provider delta
+                    // for the same request. `Agent::submit` publishes them before
+                    // it enters the provider, and the per-request buffer preserves
+                    // that relationship.
+                    // Read correlation after acquiring the publication lock. Reading
+                    // it before the mailbox could capture None, then drain events
+                    // published by a just-admitted turn with missing correlation.
+                    let turn_id = work
+                        .turn_id
+                        .lock()
+                        .map_err(|_| event_mailbox_headless_error())?
+                        .clone();
+                    (
+                        turn_id,
+                        events.take_admission(),
+                        events.take_provider(),
+                        events.take_agent(),
+                    )
+                }
+                Err(_) => return Err(event_mailbox_headless_error()),
+            };
         write_buffered_events(
             output,
             sequence,
@@ -3117,14 +3982,50 @@ fn drain_provider_events<W: Write>(
             Some(replay),
         )?;
         for event in provider_events {
-            let value = serde_json::to_value(event)?;
-            let envelope = StdioEvent::new(*sequence, work.id.clone(), work_turn_id.clone(), value);
+            let mut value = serde_json::to_value(&event)?;
             let current = *sequence;
+            if let Some(block) = provider_event_block(&event)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("block".into(), block);
+            }
+            match crate::view_model::ViewEvent::from_provider_event(
+                current,
+                work.id.clone(),
+                work_turn_id.as_deref(),
+                None,
+                &event,
+            ) {
+                Ok(view) => value
+                    .as_object_mut()
+                    .expect("provider event is an object")
+                    .insert("view".into(), serde_json::to_value(view)?),
+                Err(error) => value
+                    .as_object_mut()
+                    .expect("provider event is an object")
+                    .insert(
+                        "view_error".into(),
+                        json!({"code":"view_model_error","message": error.to_string()}),
+                    ),
+            };
+            let mut envelope =
+                StdioEvent::new(current, work.id.clone(), work_turn_id.clone(), value);
+            envelope.project = replay.emission_project.clone();
             *sequence = sequence.saturating_add(1);
             let line = encode_line(&envelope)?;
             replay.remember_event(current, line.clone())?;
             output.write_all(line.as_bytes())?;
         }
+        write_buffered_events(output, sequence, work.id.clone(), live_events, Some(replay))?;
+        write_dropped_event(
+            output,
+            sequence,
+            replay,
+            work.id.clone(),
+            work_turn_id.clone(),
+            EventMailboxStream::Agent,
+            live_dropped,
+        )?;
         write_dropped_event(
             output,
             sequence,
@@ -3154,10 +4055,12 @@ fn drain_approval_events<W: Write>(
         // corresponding AsyncWork rather than relying on HashMap iteration;
         // queued requests may coexist with the active tool turn.
         let mut request_id = None;
-        for work in jobs
-            .values()
-            .filter(|work| work.command == "prompt" || work.command == "steer")
-        {
+        for work in jobs.values().filter(|work| {
+            replay
+                .emission_project
+                .as_ref()
+                .is_some_and(|project| work.project.project_id == project.project_id)
+        }) {
             let work_turn_id = work
                 .turn_id
                 .lock()
@@ -3168,12 +4071,40 @@ fn drain_approval_events<W: Write>(
             }
         }
         let turn_id = Some(request.turn_id.clone());
+        let arguments = serde_json::to_string(&request.arguments)?;
+        let block = crate::view_model::ViewBlock::Approval {
+            approval_id: request.request_id.clone(),
+            tool: request.tool.clone(),
+            arguments: arguments
+                .chars()
+                .take(crate::view_model::MAX_VIEW_TEXT_BYTES / 4)
+                .collect(),
+            state: crate::view_model::ApprovalState::Pending,
+        };
         let value = serde_json::json!({
             "type": "approval_request",
             "approval": request,
+            "block": block,
         });
-        let envelope = StdioEvent::new(*sequence, request_id, turn_id, value);
         let current = *sequence;
+        let view = crate::view_model::ViewEvent::with_context(
+            current,
+            request_id.clone(),
+            turn_id.clone(),
+            None,
+            crate::view_model::ViewEventKind::ApprovalRequired {
+                approval_id: request.request_id.clone(),
+                tool: request.tool.clone(),
+                arguments: arguments.clone(),
+            },
+        )?;
+        let mut value = value;
+        value
+            .as_object_mut()
+            .expect("approval event is an object")
+            .insert("view".into(), serde_json::to_value(view)?);
+        let mut envelope = StdioEvent::new(current, request_id, turn_id, value);
+        envelope.project = replay.emission_project.clone();
         *sequence = sequence.saturating_add(1);
         let line = encode_line(&envelope)?;
         replay.remember_event(current, line.clone())?;
@@ -3189,6 +4120,7 @@ fn drain_provider_events_for_job<W: Write>(
     sequence: &mut u64,
     replay: &mut ReplayState,
 ) -> Result<(), HeadlessError> {
+    replay.emission_project = Some(work.project.clone());
     // Raw provider events have no turn_id field; correlation is carried by
     // the request metadata captured when the submission was accepted.
     let work_turn_id = work
@@ -3198,10 +4130,15 @@ fn drain_provider_events_for_job<W: Write>(
         .clone();
     // Detach all buffered data before serializing or writing. Holding this
     // mutex across client I/O would let a slow consumer pause the worker.
-    let (admission_events, (provider_events, dropped)) = match work.events.lock() {
-        Ok(mut events) => (events.take_admission(), events.take_provider()),
-        Err(_) => return Err(event_mailbox_headless_error()),
-    };
+    let (admission_events, (provider_events, dropped), (live_events, live_dropped)) =
+        match work.events.lock() {
+            Ok(mut events) => (
+                events.take_admission(),
+                events.take_provider(),
+                events.take_agent(),
+            ),
+            Err(_) => return Err(event_mailbox_headless_error()),
+        };
     write_buffered_events(
         output,
         sequence,
@@ -3210,14 +4147,49 @@ fn drain_provider_events_for_job<W: Write>(
         Some(replay),
     )?;
     for event in provider_events {
-        let value = serde_json::to_value(event)?;
-        let envelope = StdioEvent::new(*sequence, work.id.clone(), work_turn_id.clone(), value);
+        let mut value = serde_json::to_value(&event)?;
+        if let Some(block) = provider_event_block(&event)
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("block".into(), block);
+        }
         let current = *sequence;
+        match crate::view_model::ViewEvent::from_provider_event(
+            current,
+            work.id.clone(),
+            work_turn_id.as_deref(),
+            None,
+            &event,
+        ) {
+            Ok(view) => value
+                .as_object_mut()
+                .expect("provider event is an object")
+                .insert("view".into(), serde_json::to_value(view)?),
+            Err(error) => value
+                .as_object_mut()
+                .expect("provider event is an object")
+                .insert(
+                    "view_error".into(),
+                    json!({"code":"view_model_error","message": error.to_string()}),
+                ),
+        };
+        let mut envelope = StdioEvent::new(current, work.id.clone(), work_turn_id.clone(), value);
+        envelope.project = replay.emission_project.clone();
         *sequence = sequence.saturating_add(1);
         let line = encode_line(&envelope)?;
         replay.remember_event(current, line.clone())?;
         output.write_all(line.as_bytes())?;
     }
+    write_buffered_events(output, sequence, work.id.clone(), live_events, Some(replay))?;
+    write_dropped_event(
+        output,
+        sequence,
+        replay,
+        work.id.clone(),
+        work_turn_id.clone(),
+        EventMailboxStream::Agent,
+        live_dropped,
+    )?;
     write_dropped_event(
         output,
         sequence,
@@ -3228,6 +4200,34 @@ fn drain_provider_events_for_job<W: Write>(
         dropped,
     )?;
     Ok(())
+}
+
+fn provider_event_block(event: &crate::backend::ProviderEvent) -> Option<serde_json::Value> {
+    let block = match event {
+        crate::backend::ProviderEvent::TextDone { text } => {
+            crate::view_model::ViewBlock::Paragraph { text: text.clone() }
+        }
+        crate::backend::ProviderEvent::Refusal { text } => crate::view_model::ViewBlock::Error {
+            code: Some("refusal".into()),
+            message: text.clone(),
+            retryable: false,
+        },
+        crate::backend::ProviderEvent::Failed { message } => crate::view_model::ViewBlock::Error {
+            code: Some("provider_failed".into()),
+            message: message.clone(),
+            retryable: true,
+        },
+        crate::backend::ProviderEvent::ToolCallDone { call } => {
+            crate::view_model::ViewBlock::ToolStatus {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                status: crate::view_model::ToolStatus::Queued,
+                output: None,
+            }
+        }
+        _ => return None,
+    };
+    serde_json::to_value(block.redacted()).ok()
 }
 
 /// Project one scheduler transition onto the public JSONL event stream.
@@ -3244,12 +4244,14 @@ fn write_runtime_lifecycle_event<W: Write>(
     work: &AsyncWork,
     event: serde_json::Value,
 ) -> Result<(), HeadlessError> {
+    replay.emission_project = Some(work.project.clone());
     let turn_id = work
         .turn_id
         .lock()
         .map_err(|_| event_mailbox_headless_error())?
         .clone();
-    let envelope = StdioEvent::new(*sequence, work.id.clone(), turn_id, event);
+    let mut envelope = StdioEvent::new(*sequence, work.id.clone(), turn_id, event);
+    envelope.project = replay.emission_project.clone();
     let current = *sequence;
     *sequence = sequence.saturating_add(1);
     let line = encode_line(&envelope)?;
@@ -3272,7 +4274,21 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     input: R,
     mut output: W,
 ) -> Result<(), HeadlessError> {
-    let mut replay = ReplayState::open(agent.session())?;
+    let root_owner = Arc::new(Mutex::new(agent));
+    let mut pool = ProjectOwnerPool::new(Arc::clone(&root_owner)).map_err(io::Error::other)?;
+    pool.restore_checkpoint().map_err(io::Error::other)?;
+    let mut shared = pool.active();
+    let mut replay = {
+        let mut agent = shared.lock().map_err(|_| event_mailbox_headless_error())?;
+        let replay = ReplayState::open(agent.session())?;
+        let workspace = fs::canonicalize(&agent.session().header().cwd)?;
+        agent.register_live_owner(
+            replay.owner_epoch,
+            workspace.display().to_string(),
+            unix_time_ms(),
+        )?;
+        replay
+    };
     let mut event_sequence = replay.next_sequence;
     let (line_tx, line_rx) = mpsc::sync_channel::<ReaderMessage>(32);
     thread::Builder::new()
@@ -3309,8 +4325,7 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
         })
         .map_err(|error| HeadlessError::Io(io::Error::other(error)))?;
 
-    let shared = Arc::new(Mutex::new(agent));
-    let approval = shared
+    let mut approval = shared
         .lock()
         .ok()
         .and_then(|agent| agent.approval_coordinator());
@@ -3320,9 +4335,21 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
             if token.is_cancelled() {
                 return Err(AgentError::Backend(crate::backend::BackendError::Cancelled));
             }
-            let mut agent = worker_state
+            let mut agent = request
+                .owner
+                .as_ref()
+                .unwrap_or(&worker_state)
                 .lock()
                 .map_err(|_| AgentError::InvalidTurn("agent lock poisoned".into()))?;
+            if request
+                .expected_session
+                .as_deref()
+                .is_some_and(|id| id != agent.session().session_id())
+            {
+                return Err(AgentError::InvalidTurn(
+                    "request belongs to an old session".into(),
+                ));
+            }
             let events = Arc::clone(&request.events);
             let started_turn_id = Arc::clone(&request.started_turn_id);
             let mut sink = |event: ProviderEvent| {
@@ -3334,68 +4361,120 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
             // request's buffer.  A queued replacement may start before the
             // host consumes the previous runtime completion; draining the
             // global agent queue later would mis-correlate those events.
-            let result = (|| -> Result<AsyncProcessResult, AgentError> {
-                match request.turn {
-                    AsyncTurn::Standard(request) => {
-                        let submission = agent.submit(request)?;
-                        let mut active = started_turn_id
-                            .lock()
-                            .map_err(|_| event_mailbox_agent_error())?;
-                        *active = submission.turn_id().map(str::to_owned);
-                        drop(active);
-                        {
-                            let mut pending =
-                                events.lock().map_err(|_| event_mailbox_agent_error())?;
-                            for event in agent.take_events() {
-                                pending.push_agent(event);
+            let tool_events = Arc::clone(&events);
+            let tool_sink = Arc::new(move |event| {
+                if let Ok(mut pending) = tool_events.lock() {
+                    pending.push_agent(event);
+                }
+            });
+            let result = agent.with_live_tool_events(
+                tool_sink,
+                |agent| -> Result<AsyncProcessResult, AgentError> {
+                    match request.turn {
+                        AsyncTurn::NewSession(plan) => {
+                            let result = plan.execute(agent, &|| token.is_cancelled());
+                            if matches!(
+                                &result,
+                                Err(AgentError::Session(
+                                    crate::session::SessionError::CandidateRetained(_)
+                                ))
+                            ) {
+                                token.mark_completed();
                             }
+                            Ok(AsyncProcessResult::NewSession(result?))
                         }
-                        let assistant = if submission.accepted() {
-                            agent.run_active_turn_cancelable_with_events(
+                        AsyncTurn::ToolOutput(request) => Ok(AsyncProcessResult::ResourceControl(
+                            agent
+                                .tool_output_control(request, &|| token.is_cancelled())
+                                .map_err(|e| {
+                                    AgentError::InvalidTurn(format!("{}: {e}", e.code()))
+                                })?,
+                        )),
+                        AsyncTurn::Tree(request) => Ok(AsyncProcessResult::ResourceControl(
+                            agent.tree_request(request, &|| token.is_cancelled())?,
+                        )),
+                        AsyncTurn::ResourceControl(input) => {
+                            if let Some(value) =
+                                external_evidence_input(agent, &input, &|| token.is_cancelled())?
+                            {
+                                return Ok(AsyncProcessResult::ResourceControl(value));
+                            }
+                            let value = crate::slash_actions::resource_control_value(
+                                agent,
+                                &input,
+                                || token.is_cancelled(),
+                            )?
+                            .ok_or_else(|| {
+                                AgentError::InvalidTurn("unknown resource control".into())
+                            })?;
+                            Ok(AsyncProcessResult::ResourceControl(value))
+                        }
+                        AsyncTurn::Standard(request) => {
+                            let submission =
+                                agent.submit_with_cancel(request, || token.is_cancelled())?;
+                            let mut active = started_turn_id
+                                .lock()
+                                .map_err(|_| event_mailbox_agent_error())?;
+                            *active = submission.turn_id().map(str::to_owned);
+                            drop(active);
+                            {
+                                let mut pending =
+                                    events.lock().map_err(|_| event_mailbox_agent_error())?;
+                                for event in agent.take_events() {
+                                    pending.push_agent(event);
+                                }
+                            }
+                            let assistant = if submission.accepted() {
+                                agent.run_active_turn_cancelable_with_events(
+                                    || token.is_cancelled(),
+                                    &mut sink,
+                                )?
+                            } else {
+                                None
+                            };
+                            Ok(AsyncProcessResult::Turn(ProcessResult {
+                                submission,
+                                assistant,
+                            }))
+                        }
+                        AsyncTurn::Reissue {
+                            message,
+                            superseded_turn_id,
+                        } => {
+                            let submission = agent.start_steer_reissue_with_cancel(
+                                message,
+                                &superseded_turn_id,
+                                || token.is_cancelled(),
+                            )?;
+                            let mut active = started_turn_id
+                                .lock()
+                                .map_err(|_| event_mailbox_agent_error())?;
+                            *active = submission.turn_id().map(str::to_owned);
+                            drop(active);
+                            {
+                                let mut pending =
+                                    events.lock().map_err(|_| event_mailbox_agent_error())?;
+                                for event in agent.take_events() {
+                                    pending.push_agent(event);
+                                }
+                            }
+                            let assistant = agent.run_active_turn_cancelable_with_events(
                                 || token.is_cancelled(),
                                 &mut sink,
-                            )?
-                        } else {
-                            None
-                        };
-                        Ok(AsyncProcessResult::Turn(ProcessResult {
-                            submission,
-                            assistant,
-                        }))
-                    }
-                    AsyncTurn::Reissue {
-                        message,
-                        superseded_turn_id,
-                    } => {
-                        let submission = agent.start_steer_reissue(message, &superseded_turn_id)?;
-                        let mut active = started_turn_id
-                            .lock()
-                            .map_err(|_| event_mailbox_agent_error())?;
-                        *active = submission.turn_id().map(str::to_owned);
-                        drop(active);
-                        {
-                            let mut pending =
-                                events.lock().map_err(|_| event_mailbox_agent_error())?;
-                            for event in agent.take_events() {
-                                pending.push_agent(event);
-                            }
+                            )?;
+                            Ok(AsyncProcessResult::Turn(ProcessResult {
+                                submission,
+                                assistant,
+                            }))
                         }
-                        let assistant = agent.run_active_turn_cancelable_with_events(
-                            || token.is_cancelled(),
-                            &mut sink,
-                        )?;
-                        Ok(AsyncProcessResult::Turn(ProcessResult {
-                            submission,
-                            assistant,
-                        }))
+                        AsyncTurn::UserShell(input) => {
+                            let result = agent
+                                .run_user_shell_with_cancel(&input, || token.is_cancelled())?;
+                            Ok(AsyncProcessResult::UserShell(result))
+                        }
                     }
-                    AsyncTurn::UserShell(input) => {
-                        let result =
-                            agent.run_user_shell_with_cancel(&input, || token.is_cancelled())?;
-                        Ok(AsyncProcessResult::UserShell(result))
-                    }
-                }
-            })();
+                },
+            );
             {
                 let mut pending = events.lock().map_err(|_| event_mailbox_agent_error())?;
                 for event in agent.take_events() {
@@ -3417,6 +4496,12 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     let mut jobs: HashMap<crate::runtime::JobId, AsyncWork> = HashMap::new();
     let mut request_to_job: HashMap<String, crate::runtime::JobId> = HashMap::new();
     let mut pending_steers = VecDeque::new();
+    let mut pending_inputs = Vec::new();
+    let mut input_port = shared
+        .lock()
+        .map_err(|_| event_mailbox_agent_error())?
+        .input_port();
+    let mut access: HashMap<String, _> = HashMap::new();
     let mut stopping = false;
     let mut explicit_shutdown = false;
     let mut stopping_since: Option<Instant> = None;
@@ -3424,26 +4509,60 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     let mut pending_shutdown: Option<(Option<String>, String, u16)> = None;
     let loop_result = (|| -> Result<(), HeadlessError> {
         loop {
+            shared = pool.active();
+            access.retain(|id, _| pool.context(id).is_some());
+            for (id, owner) in pool.owner_handles() {
+                if let Ok(mut agent) = owner.try_lock() {
+                    let now = unix_time_ms();
+                    if !agent.heartbeat_live_owner(replay.owner_epoch, now) {
+                        let cwd = pool
+                            .context(&id)
+                            .ok_or_else(|| io::Error::other("missing project context"))?
+                            .cwd
+                            .clone();
+                        agent.register_live_owner(replay.owner_epoch, cwd, now)?;
+                    }
+                    pool.refresh_owner_context(&id, &agent);
+                    access.insert(id, (agent.input_port(), agent.approval_coordinator()));
+                }
+            }
+            let project = pool.active_context().clone();
+            if let Some((port, coordinator)) = access.get(&project.project_id) {
+                input_port = port.clone();
+                approval = coordinator.clone();
+            }
+            drain_input_responses(&mut pending_inputs, &mut output, &mut replay)?;
             drain_provider_events(&mut jobs, &mut output, &mut event_sequence, &mut replay)?;
-            drain_approval_events(
-                approval.as_ref(),
-                &jobs,
-                &mut output,
-                &mut event_sequence,
-                &mut replay,
-            )?;
+            for (id, (_, coordinator)) in &access {
+                if let Some(context) = pool.context(id) {
+                    replay.emission_project = Some(context.clone());
+                    drain_approval_events(
+                        coordinator.as_ref(),
+                        &jobs,
+                        &mut output,
+                        &mut event_sequence,
+                        &mut replay,
+                    )?;
+                }
+            }
             // EOF is the normal one-shot drain boundary, but there is no
             // client left to answer a side-effect approval. Fail closed and
             // wake the worker instead of hanging the pipeline forever. The
             // core turns the denial into a durable tool result and may still
             // let the provider return a useful final explanation.
-            if stopping
-                && !explicit_shutdown
-                && let Some(approval) = approval.as_ref()
-            {
-                approval.cancel_all();
+            if stopping {
+                for (_, coordinator) in access.values() {
+                    if let Some(coordinator) = coordinator {
+                        if explicit_shutdown {
+                            coordinator.emergency_cancel();
+                        } else {
+                            coordinator.cancel_all();
+                        }
+                    }
+                }
             }
             while let Ok(event) = runner.try_next_event() {
+                drain_input_responses(&mut pending_inputs, &mut output, &mut replay)?;
                 if handle_runtime_event(
                     event,
                     &mut jobs,
@@ -3451,7 +4570,9 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                     &mut output,
                     &mut event_sequence,
                     &mut replay,
+                    &mut pool,
                     &mut pending_steers,
+                    &mut pending_inputs,
                     &mut pending_shutdown,
                     stopping,
                     shutdown_sent,
@@ -3500,6 +4621,7 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                 }
                 match runner.recv_timeout(Duration::from_millis(10)) {
                     Ok(event) => {
+                        drain_input_responses(&mut pending_inputs, &mut output, &mut replay)?;
                         if handle_runtime_event(
                             event,
                             &mut jobs,
@@ -3507,7 +4629,9 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                             &mut output,
                             &mut event_sequence,
                             &mut replay,
+                            &mut pool,
                             &mut pending_steers,
+                            &mut pending_inputs,
                             &mut pending_shutdown,
                             true,
                             shutdown_sent,
@@ -3525,6 +4649,10 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                     process_async_line(
                         line,
                         &shared,
+                        &mut pool,
+                        &project,
+                        &input_port,
+                        &mut pending_inputs,
                         approval.as_ref(),
                         &runner,
                         &mut jobs,
@@ -3604,21 +4732,86 @@ fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     // `shutdown_and_join` is deliberately able to drain a saturated event
     // queue and to handle a previously consumed `Closed` event.
     let join_result = runner.shutdown_and_join();
-    // The owned runner holds the agent only while a job is executing. Once it
-    // has joined, close the shared agent explicitly so session-close hooks and
-    // final journal markers are not lost when stdin reaches EOF or shutdown.
-    if let Ok(mut agent) = shared.lock() {
-        agent.close();
-    }
+    // Joining the runtime may detach a non-cooperative job which still owns
+    // its Agent lock. Release transport ownership without waiting on that
+    // lock; finish the Agent's close hooks when the job relinquishes it.
+    let close_result = (|| -> Result<(), HeadlessError> {
+        if loop_result.is_ok() {
+            replay.close()?;
+        }
+        close_async_owners(
+            std::iter::once(root_owner)
+                .chain(pool.owner_handles().into_iter().map(|(_, owner)| owner)),
+            replay.owner_epoch,
+        )
+    })();
     match loop_result {
         Err(error) => {
             let _ = join_result;
+            if let Err(close_error) = close_result {
+                eprintln!("zenpi: owner cleanup failed after transport error: {close_error}");
+            }
             Err(error)
         }
         Ok(()) => {
-            join_result.map_err(|_| HeadlessError::Io(io::Error::other("runtime worker panicked")))
+            join_result
+                .map_err(|_| HeadlessError::Io(io::Error::other("runtime worker panicked")))?;
+            close_result
         }
     }
+}
+
+fn close_async_owners(
+    owners: impl IntoIterator<Item = Arc<Mutex<Agent>>>,
+    owner_epoch: u64,
+) -> Result<(), HeadlessError> {
+    let mut unique = Vec::new();
+    for owner in owners {
+        if !unique.iter().any(|other| Arc::ptr_eq(other, &owner)) {
+            unique.push(owner);
+        }
+    }
+    let mut deferred = Vec::new();
+    let mut close_error = None;
+    for owner in unique {
+        match owner.try_lock() {
+            Ok(mut agent) => {
+                agent.unregister_live_owner(owner_epoch);
+                if let Err(error) = agent.try_close() {
+                    close_error.get_or_insert(HeadlessError::Agent(error));
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => deferred.push(Arc::clone(&owner)),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                close_error.get_or_insert_with(|| {
+                    HeadlessError::Io(io::Error::other("owner cleanup lock poisoned"))
+                });
+            }
+        }
+    }
+    if !deferred.is_empty() {
+        // At most one cleanup thread per host, using only captured owners.
+        // The process may exit before a detached job releases its lock; an
+        // embedding that remains alive can still run its final close hooks.
+        thread::Builder::new()
+            .name("zenpi-owner-cleanup".into())
+            .spawn(move || {
+                for owner in deferred {
+                    match owner.lock() {
+                        Ok(mut agent) => {
+                            agent.unregister_live_owner(owner_epoch);
+                            if let Err(error) = agent.try_close() {
+                                eprintln!("zenpi: deferred owner cleanup failed: {error}");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("zenpi: deferred owner cleanup lock failed: {error}")
+                        }
+                    }
+                }
+            })?;
+    }
+    close_error.map_or(Ok(()), Err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3629,7 +4822,9 @@ fn handle_runtime_event<W: Write>(
     output: &mut W,
     event_sequence: &mut u64,
     replay: &mut ReplayState,
+    pool: &mut ProjectOwnerPool,
     pending_steers: &mut VecDeque<PendingSteer>,
+    pending_inputs: &mut Vec<PendingInputResponse>,
     pending_shutdown: &mut Option<(Option<String>, String, u16)>,
     stopping: bool,
     shutdown_sent: bool,
@@ -3724,6 +4919,23 @@ fn handle_runtime_event<W: Write>(
                 // terminal event; never turn that benign race into a panic.
                 return Ok(false);
             };
+            replay.emission_project = Some(meta.project.clone());
+            if let JobOutcome::Succeeded(AsyncProcessResult::NewSession(committed)) = &outcome {
+                pool.accept_new_session(committed);
+                replay.emission_project = Some(committed.context.clone());
+                if let Some(id) = &meta.id {
+                    replay
+                        .request_projects
+                        .insert(id.clone(), committed.context.clone());
+                }
+                let owner = pool
+                    .owner(&committed.context.project_id)
+                    .ok_or_else(|| io::Error::other("committed new session owner missing"))?;
+                let agent = owner.lock().map_err(|_| event_mailbox_headless_error())?;
+                replay.reset_for_session(agent.session(), meta.id.as_deref(), *event_sequence)
+                    .map_err(|error| io::Error::other(format!("new session created and committed at {}; reconnect to recover receipt: {error}", committed.path.display())))?;
+                *event_sequence = (*event_sequence).max(replay.next_sequence);
+            }
             let event_request_id = meta.id.clone();
             if let Some(request_id) = meta.id.as_ref() {
                 request_to_job.remove(request_id);
@@ -3771,11 +4983,13 @@ fn handle_runtime_event<W: Write>(
             match outcome {
                 JobOutcome::Succeeded(result) => {
                     let data = match result {
+                        AsyncProcessResult::NewSession(committed) => committed.data,
                         AsyncProcessResult::Turn(result) => json!({
                             "submission": result.submission,
                             "assistant": result.assistant,
                         }),
-                        AsyncProcessResult::UserShell(result) => result,
+                        AsyncProcessResult::UserShell(result)
+                        | AsyncProcessResult::ResourceControl(result) => result,
                     };
                     write_cached_response(
                         output,
@@ -3837,18 +5051,19 @@ fn handle_runtime_event<W: Write>(
                     "runtime rejected the request while shutting down",
                 ),
             };
+            replay.emission_project = Some(meta.project.clone());
             let response =
                 StdioResponse::error_with_code(meta.id.clone(), meta.command, code, message)
                     .for_version(meta.version);
             if reason == crate::runtime::SubmitError::QueueFull {
-                replay.release(meta.id.as_deref())?;
-                write_response(output, response)?;
+                write_retryable_response(output, response, replay)?;
             } else {
                 write_cached_response(output, response, replay)?;
             }
             Ok(false)
         }
         RuntimeEvent::Closed => {
+            close_input_responses(pending_inputs, output, replay)?;
             if let Some((id, command, version)) = pending_shutdown.take() {
                 write_cached_versioned_response(
                     output,
@@ -3866,10 +5081,118 @@ fn handle_runtime_event<W: Write>(
     }
 }
 
+fn queue_slash_command(
+    command: Command,
+    session_id: &str,
+    id: Option<&str>,
+) -> Result<Command, crate::protocol::ProtocolError> {
+    if let Command::Slash { input } = &command
+        && let Some(request) = crate::slash_actions::output_control_request(
+            session_id,
+            id.unwrap_or("output-control"),
+            input,
+        )
+        .map_err(|e| crate::protocol::ProtocolError::InvalidJson(e.to_string()))?
+    {
+        return Ok(Command::ToolOutput(request));
+    }
+    if let Command::Slash { input } = &command
+        && let Some(request) = crate::slash_actions::tree_control_request(
+            session_id,
+            id.unwrap_or("tree-control"),
+            input,
+        )
+        .map_err(|e| crate::protocol::ProtocolError::InvalidJson(e.to_string()))?
+    {
+        return Ok(Command::Tree(request));
+    }
+    if let Command::Slash { input } = &command
+        && let Some(request) =
+            crate::slash_actions::input_queue_control_request(session_id, id.unwrap_or(""), input)
+                .map_err(|e| crate::protocol::ProtocolError::InvalidJson(e.to_string()))?
+    {
+        return Ok(Command::InputQueue(request));
+    }
+    Ok(command)
+}
+
+struct PendingInputResponse {
+    project: ProjectContext,
+    id: Option<String>,
+    version: u16,
+    ticket: crate::input_queue::InputTicket,
+}
+fn input_response(
+    id: Option<String>,
+    result: Result<crate::input_queue::InputQueueReply, String>,
+) -> StdioResponse {
+    match result {
+        Ok(reply) => StdioResponse::success(id, "input_queue", Some(json!(reply))),
+        Err(error) => StdioResponse::error_with_code(id, "input_queue", "input_queue_error", error),
+    }
+}
+fn drain_input_responses<W: Write>(
+    pending: &mut Vec<PendingInputResponse>,
+    output: &mut W,
+    replay: &mut ReplayState,
+) -> Result<(), HeadlessError> {
+    let mut index = 0;
+    while index < pending.len() {
+        let result = match pending[index].ticket.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                index += 1;
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("input owner closed before receipt".into())
+            }
+        };
+        let item = pending.remove(index);
+        replay.emission_project = Some(item.project.clone());
+        write_cached_versioned_response(
+            output,
+            input_response(item.id, result),
+            item.version,
+            replay,
+        )?;
+    }
+    Ok(())
+}
+
+fn close_input_responses<W: Write>(
+    pending: &mut Vec<PendingInputResponse>,
+    output: &mut W,
+    replay: &mut ReplayState,
+) -> Result<(), HeadlessError> {
+    for item in pending.drain(..) {
+        // This cancels only tickets not yet serviced. A detached owner may
+        // already be applying one, so an unavailable receipt is not proof
+        // that its durable queue mutation was cancelled.
+        item.ticket.cancel();
+        let response = match item.ticket.try_recv() {
+            Ok(result) => input_response(item.id, result),
+            Err(_) => StdioResponse::error_with_code(
+                item.id,
+                "input_queue",
+                "input_queue_result_unknown",
+                "runtime closed before the input receipt; the input may have been applied; inspect the input queue before retrying",
+            ),
+        };
+        replay.emission_project = Some(item.project);
+        write_cached_versioned_response(output, response, item.version, replay)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_async_line<W, F>(
     line: String,
     shared: &Arc<Mutex<Agent>>,
+    pool: &mut ProjectOwnerPool,
+    project: &ProjectContext,
+    input_port: &crate::input_queue::InputPort,
+    pending_inputs: &mut Vec<PendingInputResponse>,
     approval: Option<&crate::approval::ApprovalCoordinator>,
     runner: &crate::runtime::BackgroundRunner<AsyncRequest, AsyncProcessResult, AgentError, F>,
     jobs: &mut HashMap<crate::runtime::JobId, AsyncWork>,
@@ -3891,6 +5214,7 @@ where
         + Sync
         + 'static,
 {
+    replay.emission_project = Some(project.clone());
     if line.trim().is_empty() {
         return Ok(());
     }
@@ -3910,7 +5234,10 @@ where
     let fingerprint = request_fingerprint(&request)?;
     // Validate before consulting the cache. A reused ID must not let an
     // unsupported schema or malformed payload silently replay an old result.
-    let parsed_command = request.clone().into_command();
+    let parsed_command = request
+        .clone()
+        .into_command()
+        .and_then(|command| queue_slash_command(command, &input_port.session_id(), id.as_deref()));
     match replay.admit(id.as_deref(), &fingerprint)? {
         RequestIdAdmission::Replay => {
             if let Some(request_id) = id.as_deref()
@@ -3960,6 +5287,9 @@ where
             return Ok(());
         }
     }
+    if let Some(id) = &id {
+        replay.request_projects.insert(id.clone(), project.clone());
+    }
     let command = match parsed_command {
         Ok(command) => command,
         Err(error) => {
@@ -3972,8 +5302,271 @@ where
             return Ok(());
         }
     };
+    if request
+        .project_id
+        .as_deref()
+        .is_some_and(|id| id != project.project_id)
+    {
+        write_cached_versioned_response(
+            output,
+            StdioResponse::error_with_code(
+                id,
+                name,
+                "project_mismatch",
+                "request project is not selected",
+            ),
+            request_version,
+            replay,
+        )?;
+        return Ok(());
+    }
     match command {
+        Command::ToolOutput(request) => {
+            if !jobs.is_empty() || !pending_inputs.is_empty() || !pending_steers.is_empty() {
+                write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(
+                        id,
+                        "tool_output",
+                        "output_busy",
+                        "output control requires an idle owner",
+                    ),
+                    request_version,
+                    replay,
+                )?;
+                return Ok(());
+            }
+            let (request, events, turn_id) = AsyncRequest::tool_output(request);
+            let job = match runner.try_submit(request.with_owner(shared, project)) {
+                Ok(job) => job,
+                Err(error) => {
+                    write_runtime_rejection(
+                        output,
+                        id,
+                        "tool_output",
+                        error,
+                        request_version,
+                        replay,
+                    )?;
+                    return Ok(());
+                }
+            };
+            jobs.insert(
+                job,
+                AsyncWork {
+                    id: id.clone(),
+                    command: "tool_output",
+                    project: project.clone(),
+                    version: request_version,
+                    events,
+                    turn_id,
+                },
+            );
+            if let Some(id) = id {
+                request_to_job.insert(id, job);
+            }
+        }
+        Command::Tree(request) => {
+            if !jobs.is_empty() || !pending_inputs.is_empty() || !pending_steers.is_empty() {
+                write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(
+                        id,
+                        "tree",
+                        "tree_rejected",
+                        "tree control requires an idle host with no queued work",
+                    ),
+                    request_version,
+                    replay,
+                )?;
+                return Ok(());
+            }
+            if matches!(request.tree, crate::protocol::TreeAction::List { .. }) {
+                let result = shared
+                    .try_lock()
+                    .map_err(|_| "tree control requires an idle owner".to_owned())
+                    .and_then(|mut agent| {
+                        agent
+                            .tree_request(request, &|| false)
+                            .map_err(|e| e.to_string())
+                    });
+                let response = match result {
+                    Ok(value) => StdioResponse::success(id, "tree", Some(value)),
+                    Err(error) => {
+                        StdioResponse::error_with_code(id, "tree", "tree_rejected", error)
+                    }
+                };
+                write_cached_versioned_response(output, response, request_version, replay)?;
+            } else {
+                let (request, events, turn_id) = AsyncRequest::tree(request);
+                let job = match runner.try_submit(request.with_owner(shared, project)) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        write_runtime_rejection(
+                            output,
+                            id,
+                            "tree",
+                            error,
+                            request_version,
+                            replay,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                jobs.insert(
+                    job,
+                    AsyncWork {
+                        id: id.clone(),
+                        command: "tree",
+                        project: project.clone(),
+                        version: request_version,
+                        events,
+                        turn_id,
+                    },
+                );
+                if let Some(id) = id {
+                    request_to_job.insert(id, job);
+                }
+            }
+        }
+        Command::Project(control) => {
+            use crate::protocol::ProjectControl;
+            let result = match control {
+                ProjectControl::List {} => Ok(false),
+                ProjectControl::Open { cwd } => {
+                    pool.open(cwd.as_deref().map(Path::new)).map(|outcome| {
+                        matches!(outcome, crate::project_workspace::OpenOutcome::Cancelled)
+                    })
+                }
+                ProjectControl::Select { id } => pool.select(&id).map(|()| false),
+                ProjectControl::Close { id } => {
+                    if jobs.values().any(|work| work.project.project_id == id)
+                        || pending_steers
+                            .iter()
+                            .any(|work| work.project.project_id == id)
+                        || pending_inputs
+                            .iter()
+                            .any(|work| work.project.project_id == id)
+                    {
+                        Err("project has admitted work; cancel or wait before closing".into())
+                    } else {
+                        pool.close(&id).map(|()| false)
+                    }
+                }
+            };
+            let response = match result {
+                Ok(cancelled) => {
+                    replay.emission_project = Some(pool.active_context().clone());
+                    if let Some(id) = &id {
+                        replay
+                            .request_projects
+                            .insert(id.clone(), pool.active_context().clone());
+                    }
+                    StdioResponse::success(
+                        id,
+                        name,
+                        Some(json!({"workspace": pool.workspace(), "cancelled": cancelled})),
+                    )
+                }
+                Err(error) => StdioResponse::error_with_code(id, name, "project_error", error),
+            };
+            write_cached_versioned_response(output, response, request_version, replay)?;
+        }
+        Command::InputQueue(request) => {
+            let result = match shared.try_lock() {
+                Ok(mut agent) => Some(
+                    agent
+                        .input_queue_request(request)
+                        .map_err(|e| e.to_string()),
+                ),
+                Err(_) if pending_inputs.len() >= 32 => {
+                    Some(Err("input ticket capacity exceeded".into()))
+                }
+                Err(_) => match input_port.submit(request) {
+                    Ok(ticket) => {
+                        pending_inputs.push(PendingInputResponse {
+                            project: project.clone(),
+                            id: id.clone(),
+                            version: request_version,
+                            ticket,
+                        });
+                        None
+                    }
+                    Err(error) => Some(Err(error)),
+                },
+            };
+            if let Some(result) = result {
+                write_cached_versioned_response(
+                    output,
+                    input_response(id, result),
+                    request_version,
+                    replay,
+                )?;
+            }
+        }
         Command::Slash { input } => {
+            if crate::slash::external_evidence_control(&input)
+                && (!jobs.is_empty() || !pending_inputs.is_empty() || !pending_steers.is_empty())
+            {
+                write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(
+                        id,
+                        "command",
+                        "external_evidence_busy",
+                        "external verification requires an idle owner",
+                    ),
+                    request_version,
+                    replay,
+                )?;
+                return Ok(());
+            }
+
+            if crate::slash::resource_input_candidate(&input)
+                || input.trim() == "/compact"
+                || crate::slash::external_evidence_control(&input)
+            {
+                let control = crate::slash::resource_control(&input)
+                    .or_else(|| {
+                        crate::slash::external_evidence_control(&input)
+                            .then_some("external_evidence")
+                    })
+                    .or_else(|| (input.trim() == "/compact").then_some("compact"));
+                let (request, events, started_turn_id) = if control.is_some() {
+                    AsyncRequest::resource_control(input)
+                } else {
+                    AsyncRequest::new(TurnInputRequest::new(input))
+                };
+                let job_id = match runner.try_submit(request.with_owner(shared, project)) {
+                    Ok(job_id) => job_id,
+                    Err(error) => {
+                        write_runtime_rejection(
+                            output,
+                            id,
+                            name.as_str(),
+                            error,
+                            request_version,
+                            replay,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                jobs.insert(
+                    job_id,
+                    AsyncWork {
+                        project: project.clone(),
+                        id: id.clone(),
+                        command: control.unwrap_or("prompt"),
+                        version: request_version,
+                        events,
+                        turn_id: started_turn_id,
+                    },
+                );
+                if let Some(id) = id {
+                    request_to_job.insert(id, job_id);
+                }
+                return Ok(());
+            }
             let parsed = match crate::slash::route_input(&input) {
                 Ok(crate::slash::InputRoute::Slash(command)) => command,
                 Ok(crate::slash::InputRoute::Prompt(_)) => {
@@ -3992,7 +5585,7 @@ where
                 }
                 Ok(crate::slash::InputRoute::UserShell(input)) => {
                     let (request, events, started_turn_id) = AsyncRequest::user_shell(input);
-                    let job_id = match runner.try_submit(request) {
+                    let job_id = match runner.try_submit(request.with_owner(shared, project)) {
                         Ok(job_id) => job_id,
                         Err(error) => {
                             write_runtime_rejection(
@@ -4009,6 +5602,7 @@ where
                     jobs.insert(
                         job_id,
                         AsyncWork {
+                            project: project.clone(),
                             id: id.clone(),
                             command: "user_shell",
                             version: request_version,
@@ -4105,6 +5699,89 @@ where
                 }
                 return Ok(());
             }
+            if matches!(
+                &parsed,
+                crate::slash::SlashCommand::Session {
+                    action: crate::slash::SessionAction::New
+                }
+            ) {
+                let busy = jobs
+                    .values()
+                    .any(|work| work.project.project_id == project.project_id)
+                    || pending_inputs
+                        .iter()
+                        .any(|work| work.project.project_id == project.project_id)
+                    || pending_steers
+                        .iter()
+                        .any(|work| work.project.project_id == project.project_id);
+                if busy {
+                    write_retryable_response(
+                        output,
+                        StdioResponse::error_with_code(
+                            id,
+                            command_name,
+                            "agent_busy",
+                            "new session requires settled current-project requests",
+                        )
+                        .for_version(request_version),
+                        replay,
+                    )?;
+                    return Ok(());
+                }
+                let plan = match pool.new_session_plan(
+                    &project.project_id,
+                    id.clone(),
+                    fingerprint.clone(),
+                    request_version,
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        write_cached_versioned_response(
+                            output,
+                            StdioResponse::error_with_code(
+                                id,
+                                command_name,
+                                "session_new_failed",
+                                error,
+                            ),
+                            request_version,
+                            replay,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                let (mut request, events, turn_id) = AsyncRequest::new(TurnInputRequest::new(""));
+                request.turn = AsyncTurn::NewSession(plan);
+                let job_id = match runner.try_submit(request.with_owner(shared, project)) {
+                    Ok(job_id) => job_id,
+                    Err(error) => {
+                        write_runtime_rejection(
+                            output,
+                            id,
+                            command_name,
+                            error,
+                            request_version,
+                            replay,
+                        )?;
+                        return Ok(());
+                    }
+                };
+                jobs.insert(
+                    job_id,
+                    AsyncWork {
+                        project: project.clone(),
+                        id: id.clone(),
+                        command: "new",
+                        version: request_version,
+                        events,
+                        turn_id,
+                    },
+                );
+                if let Some(id) = id {
+                    request_to_job.insert(id, job_id);
+                }
+                return Ok(());
+            }
             let session_open = matches!(
                 &parsed,
                 crate::slash::SlashCommand::Session {
@@ -4135,9 +5812,51 @@ where
                     }
                 })
             });
-            let execution = match shared.try_lock() {
-                Ok(mut agent) => execute_headless_slash(Some(&mut agent), parsed, runtime_source),
-                Err(_) => execute_headless_slash(None, parsed, runtime_source),
+            // Local inspection belongs to the admitted project even while its
+            // Agent is locked by a provider turn. The pool's captured cwd is
+            // available without borrowing that Agent or falling back to cwd.
+            let execution = if let crate::slash::SlashCommand::Diff { path } = &parsed {
+                crate::slash_actions::diff_value_at(&project.cwd, path.as_deref())
+                    .map(|mut data| {
+                        if let Some(object) = data.as_object_mut() {
+                            object.insert("route".into(), json!("local"));
+                            object.insert("accepted".into(), json!(true));
+                        }
+                        SlashExecution::Response(data)
+                    })
+                    .map_err(|error| SlashDispatchError {
+                        code: "diff_error",
+                        message: error.to_string(),
+                    })
+            } else {
+                match shared.try_lock() {
+                    Ok(mut agent) => {
+                        let commit = |session: &crate::session::SessionStore| {
+                            pool.commit_resumed_session(&project.project_id, session)
+                                .map_err(crate::core::AgentError::InvalidTurn)
+                        };
+                        match &parsed {
+                            crate::slash::SlashCommand::Session {
+                                action: crate::slash::SessionAction::Open { path },
+                            } => open_session_path_with_commit(&mut agent, path, commit)
+                                .map(SlashExecution::Response)
+                                .map_err(|message| SlashDispatchError {
+                                    code: "session_open_failed",
+                                    message,
+                                }),
+                            crate::slash::SlashCommand::Session {
+                                action: crate::slash::SessionAction::ResumeLast,
+                            } => resume_last_session_view_with_commit(&mut agent, commit)
+                                .map(SlashExecution::Response)
+                                .map_err(|message| SlashDispatchError {
+                                    code: "session_resume_failed",
+                                    message,
+                                }),
+                            _ => execute_headless_slash(Some(&mut agent), parsed, runtime_source),
+                        }
+                    }
+                    Err(_) => execute_headless_slash(None, parsed, runtime_source),
+                }
             };
             match execution {
                 Ok(SlashExecution::Response(data)) => {
@@ -4146,6 +5865,15 @@ where
                     if session_open && response.success {
                         request_to_job.clear();
                         let agent = shared.lock().map_err(|_| event_mailbox_headless_error())?;
+                        replay.emission_project = pool.context(&project.project_id).cloned();
+                        if let Some(id) = &id {
+                            replay.request_projects.insert(
+                                id.clone(),
+                                pool.context(&project.project_id)
+                                    .expect("resumed owner")
+                                    .clone(),
+                            );
+                        }
                         replay.reset_for_session(
                             agent.session(),
                             id.as_deref(),
@@ -4162,7 +5890,10 @@ where
                         // monotonic, so the smallest live prompt/steer is the
                         // runtime's active request; HashMap iteration order
                         // must never decide which request `/cancel` stops.
-                        .filter(|(_, work)| work.command == "prompt" || work.command == "steer")
+                        .filter(|(_, work)| {
+                            work.project.project_id == project.project_id
+                                && (work.command == "prompt" || work.command == "steer")
+                        })
                         .min_by_key(|(job_id, _)| job_id.get())
                         .map(|(job_id, _)| *job_id);
                     if let Some(target) = target {
@@ -4232,20 +5963,22 @@ where
                 }
             }
         }
-        Command::Resources { path } => match collect_resource_snapshot(path.as_deref()) {
-            Ok(snapshot) => write_cached_versioned_response(
-                output,
-                StdioResponse::success(id, name, Some(serialized_resource_snapshot(snapshot)?)),
-                request_version,
-                replay,
-            )?,
-            Err(error) => write_cached_versioned_response(
-                output,
-                StdioResponse::error_with_code(id, name, "resource_error", error.to_string()),
-                request_version,
-                replay,
-            )?,
-        },
+        Command::Resources { path } => {
+            match collect_resource_snapshot_at(path.as_deref(), Path::new(&project.cwd)) {
+                Ok(snapshot) => write_cached_versioned_response(
+                    output,
+                    StdioResponse::success(id, name, Some(serialized_resource_snapshot(snapshot)?)),
+                    request_version,
+                    replay,
+                )?,
+                Err(error) => write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(id, name, "resource_error", error.to_string()),
+                    request_version,
+                    replay,
+                )?,
+            }
+        }
         Command::Prompt {
             text,
             mode,
@@ -4272,7 +6005,7 @@ where
                 attachments,
             };
             let (request, events, started_turn_id) = AsyncRequest::new(request);
-            let job_id = match runner.try_submit(request) {
+            let job_id = match runner.try_submit(request.with_owner(shared, project)) {
                 Ok(job_id) => job_id,
                 Err(error) => {
                     write_runtime_rejection(
@@ -4289,6 +6022,7 @@ where
             jobs.insert(
                 job_id,
                 AsyncWork {
+                    project: project.clone(),
                     id: id.clone(),
                     command: "prompt",
                     version: request_version,
@@ -4319,7 +6053,10 @@ where
             }
             let active = if let Some((job_id, work)) = jobs
                 .iter()
-                .filter(|(_, work)| work.command == "prompt" || work.command == "steer")
+                .filter(|(_, work)| {
+                    work.project.project_id == project.project_id
+                        && (work.command == "prompt" || work.command == "steer")
+                })
                 .min_by_key(|(job_id, _)| job_id.get())
             {
                 let active_turn_id = work
@@ -4356,6 +6093,8 @@ where
                 enqueue_pending_steer(
                     pending_steers,
                     PendingSteer {
+                        owner: Arc::clone(shared),
+                        project: project.clone(),
                         id,
                         version: request_version,
                         text,
@@ -4377,7 +6116,7 @@ where
                     attachments: Vec::new(),
                 };
                 let (request, events, started_turn_id) = AsyncRequest::new(request);
-                let job_id = match runner.try_submit(request) {
+                let job_id = match runner.try_submit(request.with_owner(shared, project)) {
                     Ok(job_id) => job_id,
                     Err(error) => {
                         write_runtime_rejection(
@@ -4394,6 +6133,7 @@ where
                 jobs.insert(
                     job_id,
                     AsyncWork {
+                        project: project.clone(),
                         id: id.clone(),
                         command: "steer",
                         version: request_version,
@@ -4407,6 +6147,29 @@ where
             }
         }
         Command::Cancel { target_id } => {
+            let foreign = request_to_job
+                .get(&target_id)
+                .and_then(|id| jobs.get(id))
+                .is_some_and(|work| work.project.project_id != project.project_id)
+                || pending_steers.iter().any(|work| {
+                    work.id.as_deref() == Some(target_id.as_str())
+                        && work.project.project_id != project.project_id
+                });
+            if foreign {
+                write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(
+                        id,
+                        name,
+                        "project_mismatch",
+                        "target request belongs to another project",
+                    ),
+                    request_version,
+                    replay,
+                )?;
+                return Ok(());
+            }
+
             if cancel_pending_steer_by_id(pending_steers, &target_id, output, replay)? {
                 write_cached_versioned_response(
                     output,
@@ -4484,9 +6247,9 @@ where
             )?,
         },
         Command::Mailbox(ref request) => match shared.try_lock() {
-            Ok(agent) => write_cached_versioned_response(
+            Ok(mut agent) => write_cached_versioned_response(
                 output,
-                mailbox_response(&agent, request, id, name),
+                mailbox_response(&mut agent, request, id, name),
                 request_version,
                 replay,
             )?,
@@ -4521,7 +6284,7 @@ where
                 return Ok(());
             }
             let (request, events, started_turn_id) = AsyncRequest::user_shell(input);
-            let job_id = match runner.try_submit(request) {
+            let job_id = match runner.try_submit(request.with_owner(shared, project)) {
                 Ok(job_id) => job_id,
                 Err(error) => {
                     write_runtime_rejection(
@@ -4538,6 +6301,7 @@ where
             jobs.insert(
                 job_id,
                 AsyncWork {
+                    project: project.clone(),
                     id: id.clone(),
                     command: "user_shell",
                     version: request_version,
@@ -4625,8 +6389,7 @@ where
             from_sequence: Some(from_sequence),
         } => {
             let report = replay.replay_from(from_sequence, output)?;
-            write_response(
-                output,
+            let response = replay.project_response(
                 StdioResponse::success(
                     id.clone(),
                     name,
@@ -4640,7 +6403,8 @@ where
                     })),
                 )
                 .for_version(request_version),
-            )?;
+            );
+            write_response(output, response)?;
             // Resume is a read operation whose observable result includes
             // the event suffix written above. Do not cache only its summary
             // line: an identical retry must be able to request the suffix
@@ -4692,9 +6456,18 @@ where
                     return Ok(());
                 }
             };
-            match agent.resume_session(path) {
+            match agent.resume_session_with_commit(path, |session| {
+                pool.commit_resumed_session(&project.project_id, session)
+                    .map_err(crate::core::AgentError::InvalidTurn)
+            }) {
                 Ok(()) => {
                     agent.take_events();
+                    replay.emission_project = Some(pool.active_context().clone());
+                    if let Some(id) = &id {
+                        replay
+                            .request_projects
+                            .insert(id.clone(), pool.active_context().clone());
+                    }
                     request_to_job.clear();
                     replay.reset_for_session(agent.session(), id.as_deref(), *event_sequence)?;
                     *event_sequence = (*event_sequence).max(replay.next_sequence);
@@ -4778,6 +6551,7 @@ where
         let Some(mut pending) = pending_steers.pop_front() else {
             break;
         };
+        replay.emission_project = Some(pending.project.clone());
         if stopping {
             write_cached_versioned_response(
                 output,
@@ -4863,11 +6637,12 @@ where
         if let Some(superseded_turn_id) = pending.superseded_turn_id.clone() {
             let (request, events, started_turn_id) =
                 AsyncRequest::reissue(pending.text.clone(), superseded_turn_id);
-            match runner.try_submit(request) {
+            match runner.try_submit(request.with_owner(&pending.owner, &pending.project)) {
                 Ok(job_id) => {
                     jobs.insert(
                         job_id,
                         AsyncWork {
+                            project: pending.project.clone(),
                             id: pending.id.clone(),
                             command: "steer",
                             version: pending.version,
@@ -4911,11 +6686,12 @@ where
                 attachments: Vec::new(),
             };
             let (request, events, started_turn_id) = AsyncRequest::new(request);
-            match runner.try_submit(request) {
+            match runner.try_submit(request.with_owner(&pending.owner, &pending.project)) {
                 Ok(job_id) => {
                     jobs.insert(
                         job_id,
                         AsyncWork {
+                            project: pending.project.clone(),
                             id: pending.id.clone(),
                             command: "steer",
                             version: pending.version,
@@ -4968,7 +6744,9 @@ fn slash_execution_response(
     version: u16,
 ) -> StdioResponse {
     let command = command.into();
-    if data.get("accepted").and_then(serde_json::Value::as_bool) == Some(false) {
+    if data.get("accepted").and_then(serde_json::Value::as_bool) == Some(false)
+        && data["request_accepted"] != true
+    {
         let action = data
             .get("action")
             .and_then(serde_json::Value::as_str)
@@ -5026,6 +6804,17 @@ enum GoalOwnerAction {
         id: String,
         status: crate::domains::GoalStatus,
     },
+    Run {
+        id: String,
+        steps: usize,
+    },
+    Resume {
+        id: String,
+    },
+    Create {
+        id: String,
+        target: String,
+    },
 }
 
 fn parse_goal_owner_action(
@@ -5040,6 +6829,10 @@ fn parse_goal_owner_action(
         && !action.eq_ignore_ascii_case("status")
         && !action.eq_ignore_ascii_case("transition")
         && !action.eq_ignore_ascii_case("set-status")
+        && !action.eq_ignore_ascii_case("cancel")
+        && !action.eq_ignore_ascii_case("resume")
+        && !action.eq_ignore_ascii_case("run")
+        && !action.eq_ignore_ascii_case("create")
     {
         return Ok(None);
     }
@@ -5047,7 +6840,7 @@ fn parse_goal_owner_action(
     let invalid_usage = || {
         SlashDispatchError {
         code: "goal_status_usage",
-        message: "use `/goal status`, `/goal status <goal-id>`, or `/goal status <goal-id> <queued|running|paused|blocked|cancelled|done>`".into(),
+        message: "use `/goal status [<goal-id>]`, `/goal run|resume|cancel <goal-id>`, or `/goal transition <goal-id> <queued|running|paused|blocked|cancelled|done>`".into(),
     }
     };
     let validate_id = |raw: &str| {
@@ -5065,6 +6858,27 @@ fn parse_goal_owner_action(
         }
         Ok(raw.to_owned())
     };
+
+    if action.eq_ignore_ascii_case("create") {
+        if tokens.len() != 3 {
+            return Err(SlashDispatchError {
+                code: "goal_create_usage",
+                message: "use `/goal create <goal-id> <blueprint-id[@version]>`".into(),
+            });
+        }
+        let id = validate_id(tokens[1])?;
+        let target = tokens[2].to_owned();
+        if target.is_empty()
+            || target.len() > crate::domains::MAX_ID_BYTES + 1 + crate::domains::MAX_VERSION_BYTES
+            || target.chars().any(char::is_control)
+        {
+            return Err(SlashDispatchError {
+                code: "goal_invalid_blueprint",
+                message: "blueprint target is not bounded".into(),
+            });
+        }
+        return Ok(Some(GoalOwnerAction::Create { id, target }));
+    }
 
     if action.eq_ignore_ascii_case("show") || action.eq_ignore_ascii_case("list") {
         return match tokens.len() {
@@ -5095,6 +6909,43 @@ fn parse_goal_owner_action(
         };
     }
 
+    if action.eq_ignore_ascii_case("cancel")
+        || action.eq_ignore_ascii_case("resume")
+        || action.eq_ignore_ascii_case("run")
+    {
+        if action.eq_ignore_ascii_case("run") && !(tokens.len() == 2 || tokens.len() == 3) {
+            return Err(invalid_usage());
+        }
+        if !action.eq_ignore_ascii_case("run") && tokens.len() != 2 {
+            return Err(invalid_usage());
+        }
+        let id = validate_id(tokens[1])?;
+        let steps = if action.eq_ignore_ascii_case("run") && tokens.len() == 3 {
+            tokens[2]
+                .parse::<usize>()
+                .ok()
+                .filter(|value| (1..=32).contains(value))
+                .ok_or_else(|| SlashDispatchError {
+                    code: "goal_invalid_steps",
+                    message: "goal run steps must be between 1 and 32".into(),
+                })?
+        } else {
+            1
+        };
+        let status = if action.eq_ignore_ascii_case("cancel") {
+            crate::domains::GoalStatus::Cancelled
+        } else {
+            crate::domains::GoalStatus::Running
+        };
+        return Ok(Some(if action.eq_ignore_ascii_case("run") {
+            GoalOwnerAction::Run { id, steps }
+        } else if action.eq_ignore_ascii_case("resume") {
+            GoalOwnerAction::Resume { id }
+        } else {
+            GoalOwnerAction::Transition { id, status }
+        }));
+    }
+
     if tokens.len() != 3 {
         return Err(invalid_usage());
     }
@@ -5106,6 +6957,137 @@ fn parse_goal_owner_action(
                 .into(),
         })?;
     Ok(Some(GoalOwnerAction::Transition { id, status }))
+}
+
+fn headless_layout_action(
+    action: crate::slash::LayoutAction,
+) -> Result<SlashExecution, SlashDispatchError> {
+    use crate::layout::TabId;
+    let paths = crate::config::ConfigPaths::discover().map_err(|error| SlashDispatchError {
+        code: "layout_error",
+        message: error.to_string(),
+    })?;
+    let tab = match &action {
+        crate::slash::LayoutAction::Show { tab }
+        | crate::slash::LayoutAction::Preset { tab }
+        | crate::slash::LayoutAction::Reset { tab } => tab.unwrap_or(TabId::Project),
+        crate::slash::LayoutAction::Save => TabId::Project,
+    };
+    let mut model =
+        crate::config::load_layout(&paths, None, tab).map_err(|error| SlashDispatchError {
+            code: "layout_error",
+            message: error.to_string(),
+        })?;
+    let changed = match action {
+        crate::slash::LayoutAction::Show { .. } => false,
+        crate::slash::LayoutAction::Preset { .. } | crate::slash::LayoutAction::Reset { .. } => {
+            model.reset();
+            crate::config::reset_layout(&paths, None, tab).map_err(|error| SlashDispatchError {
+                code: "layout_error",
+                message: error.to_string(),
+            })?
+        }
+        crate::slash::LayoutAction::Save => crate::config::save_layout(&paths, None, &model)
+            .map_err(|error| SlashDispatchError {
+                code: "layout_error",
+                message: error.to_string(),
+            })?,
+    };
+    Ok(SlashExecution::Response(json!({
+        "command": "layout", "route": "local", "accepted": true,
+        "tab": tab, "changed": changed, "action": action,
+        "layout": {"ratios": model.ratios, "focused": model.focused, "collapsed": model.collapsed}
+    })))
+}
+
+fn headless_pane_action(
+    action: crate::slash::PaneAction,
+) -> Result<SlashExecution, SlashDispatchError> {
+    use crate::layout::TabId;
+    let paths = crate::config::ConfigPaths::discover().map_err(|error| SlashDispatchError {
+        code: "pane_error",
+        message: error.to_string(),
+    })?;
+    let tab = TabId::Project;
+    let mut model =
+        crate::config::load_layout(&paths, None, tab).map_err(|error| SlashDispatchError {
+            code: "pane_error",
+            message: error.to_string(),
+        })?;
+    let changed = match action {
+        crate::slash::PaneAction::Show => false,
+        crate::slash::PaneAction::Focus { pane } => {
+            if !model
+                .preset()
+                .panes
+                .iter()
+                .any(|spec| spec.id == pane && !spec.optional)
+            {
+                return Err(SlashDispatchError {
+                    code: "pane_unavailable",
+                    message: format!("pane `{pane}` is unavailable"),
+                });
+            }
+            model.set_focused(Some(pane));
+            true
+        }
+        crate::slash::PaneAction::Collapse { pane } => {
+            if !model
+                .preset()
+                .panes
+                .iter()
+                .any(|spec| spec.id == pane && !spec.optional)
+            {
+                return Err(SlashDispatchError {
+                    code: "pane_unavailable",
+                    message: format!("pane `{pane}` is unavailable"),
+                });
+            }
+            model.set_collapsed(pane, true);
+            true
+        }
+        crate::slash::PaneAction::Expand { pane } => {
+            if !model
+                .preset()
+                .panes
+                .iter()
+                .any(|spec| spec.id == pane && !spec.optional)
+            {
+                return Err(SlashDispatchError {
+                    code: "pane_unavailable",
+                    message: format!("pane `{pane}` is unavailable"),
+                });
+            }
+            model.set_collapsed(pane, false);
+            true
+        }
+        crate::slash::PaneAction::Toggle { pane } => {
+            if !model
+                .preset()
+                .panes
+                .iter()
+                .any(|spec| spec.id == pane && !spec.optional)
+            {
+                return Err(SlashDispatchError {
+                    code: "pane_unavailable",
+                    message: format!("pane `{pane}` is unavailable"),
+                });
+            }
+            model.toggle_collapsed(pane);
+            true
+        }
+    };
+    if changed {
+        crate::config::save_layout(&paths, None, &model).map_err(|error| SlashDispatchError {
+            code: "pane_error",
+            message: error.to_string(),
+        })?;
+    }
+    Ok(SlashExecution::Response(json!({
+        "command": "pane", "route": "local", "accepted": true,
+        "tab": tab, "changed": changed, "action": action,
+        "layout": {"focused": model.focused, "collapsed": model.collapsed}
+    })))
 }
 
 fn map_goal_store_error(
@@ -5169,6 +7151,24 @@ fn goal_status_response(
     let change = store
         .transition_goal(id, next_status)
         .map_err(|error| map_goal_store_error(error, "goal status"))?;
+    let execution_change = if next_status == crate::domains::GoalStatus::Cancelled {
+        let execution_path = crate::domain_execution::path_for_session(agent.session().path());
+        let mut execution = crate::domain_execution::ExecutionStore::open(&execution_path)
+            .map_err(|error| SlashDispatchError {
+                code: "goal_execution_cancel_failed",
+                message: error.to_string(),
+            })?;
+        Some(
+            execution
+                .cancel_running_for_goal(id)
+                .map_err(|error| SlashDispatchError {
+                    code: "goal_execution_cancel_failed",
+                    message: error.to_string(),
+                })?,
+        )
+    } else {
+        None
+    };
     let goal = store.goal(id).ok_or_else(|| SlashDispatchError {
         code: "goal_not_found",
         message: format!("goal `{id}` is not found"),
@@ -5184,6 +7184,7 @@ fn goal_status_response(
         "to_status": next_status,
         "status": next_status,
         "change": change,
+        "execution_change": execution_change.map(|change| format!("{change:?}")),
         "goal": goal,
         "store": summary,
     }))
@@ -5240,7 +7241,7 @@ pub fn respond_to_slash_approval(
 /// that inspect mutable agent state require a lock; view/runtime acknowledgements
 /// deliberately do not, so they remain usable while a provider turn is busy.
 fn execute_headless_slash(
-    agent: Option<&mut Agent>,
+    mut agent: Option<&mut Agent>,
     command: crate::slash::SlashCommand,
     runtime_source: Option<crate::runtime_intent::RuntimeIntentSource<'_>>,
 ) -> Result<SlashExecution, SlashDispatchError> {
@@ -5257,7 +7258,7 @@ fn execute_headless_slash(
                     message: "yolo command cannot run while the agent is busy".into(),
                 });
             };
-            let mut policy = agent.approval_policy().unwrap_or_default();
+            let mut policy = agent.configured_approval_policy().unwrap_or_default();
             policy.mode = if enabled {
                 crate::approval::ApprovalMode::Never
             } else {
@@ -5282,7 +7283,7 @@ fn execute_headless_slash(
                     message: "approval command cannot run while the agent is busy".into(),
                 });
             };
-            let mut policy = agent.approval_policy().unwrap_or_default();
+            let mut policy = agent.configured_approval_policy().unwrap_or_default();
             policy.mode = match mode.as_str() {
                 "ask" => crate::approval::ApprovalMode::ReadOnly,
                 "always" => crate::approval::ApprovalMode::Always,
@@ -5339,17 +7340,16 @@ fn execute_headless_slash(
             ))
         }
         SlashCommand::Models => {
-            let entries =
-                crate::config::model_catalog(None).map_err(|error| SlashDispatchError {
+            let agent = agent.ok_or_else(|| SlashDispatchError {
+                code: "agent_required",
+                message: "models requires an Agent".into(),
+            })?;
+            let value =
+                crate::slash_actions::models_value(agent).map_err(|error| SlashDispatchError {
                     code: "model_catalog_error",
                     message: error.to_string(),
                 })?;
-            Ok(SlashExecution::Response(json!({
-                "command": "models",
-                "route": "local",
-                "accepted": true,
-                "models": entries,
-            })))
+            Ok(SlashExecution::Response(value))
         }
         SlashCommand::Doctor => {
             let value = crate::config::doctor_value(None).map_err(|error| SlashDispatchError {
@@ -5397,36 +7397,27 @@ fn execute_headless_slash(
                 "entries": entries,
             })))
         }
-        SlashCommand::Resources { path } => match collect_resource_snapshot(path.as_deref()) {
-            Ok(snapshot) => Ok(SlashExecution::Response(json!({
-                "command": "resources",
-                "accepted": true,
-                "snapshot": serialized_resource_snapshot(snapshot).map_err(|error| {
-                    SlashDispatchError {
-                        code: "serialization_error",
-                        message: error.to_string(),
-                    }
-                })?,
-            }))),
-            Err(error) => Err(SlashDispatchError {
-                code: "resource_error",
-                message: error.to_string(),
-            }),
-        },
-        SlashCommand::Layout { action } => Ok(SlashExecution::Response(json!({
-            "command": "layout",
-            "route": "local",
-            "accepted": false,
-            "action": action,
-            "message": "layout mutations require the interactive TUI owner",
-        }))),
-        SlashCommand::Pane { action } => Ok(SlashExecution::Response(json!({
-            "command": "pane",
-            "route": "local",
-            "accepted": false,
-            "action": action,
-            "message": "pane focus and visibility require the interactive TUI owner",
-        }))),
+        SlashCommand::Resources { path } => {
+            match collect_resource_snapshot_at(path.as_deref(), &owner_workspace(agent.as_deref())?)
+            {
+                Ok(snapshot) => Ok(SlashExecution::Response(json!({
+                    "command": "resources",
+                    "accepted": true,
+                    "snapshot": serialized_resource_snapshot(snapshot).map_err(|error| {
+                        SlashDispatchError {
+                            code: "serialization_error",
+                            message: error.to_string(),
+                        }
+                    })?,
+                }))),
+                Err(error) => Err(SlashDispatchError {
+                    code: "resource_error",
+                    message: error.to_string(),
+                }),
+            }
+        }
+        SlashCommand::Layout { action } => headless_layout_action(action),
+        SlashCommand::Pane { action } => headless_pane_action(action),
         SlashCommand::Clear => Ok(SlashExecution::Response(json!({
             "command": "clear",
             "cleared": true,
@@ -5478,6 +7469,60 @@ fn execute_headless_slash(
                         agent, &id, status,
                     )?));
                 }
+                Some(GoalOwnerAction::Run { id, steps }) => {
+                    let Some(agent) = agent else {
+                        return Err(SlashDispatchError {
+                            code: "agent_busy",
+                            message:
+                                "goal execution is temporarily unavailable while the agent is busy"
+                                    .into(),
+                        });
+                    };
+                    let store = domain_store_for_agent(Some(agent), true)?;
+                    let goal = store.goal(&id).cloned().ok_or_else(|| SlashDispatchError {
+                        code: "goal_not_found",
+                        message: format!("goal `{id}` is not found"),
+                    })?;
+                    if goal.budget == crate::domains::GoalBudget::default() {
+                        return Ok(SlashExecution::Response(goal_status_response(
+                            agent,
+                            &id,
+                            crate::domains::GoalStatus::Running,
+                        )?));
+                    }
+                    let target = format!("{}@{}", goal.blueprint_id, goal.blueprint_version);
+                    return Ok(SlashExecution::Response(run_goal_steps(
+                        agent, &target, steps,
+                    )?));
+                }
+                Some(GoalOwnerAction::Create { id, target }) => {
+                    let Some(agent) = agent else {
+                        return Err(SlashDispatchError {
+                            code: "agent_busy",
+                            message:
+                                "goal creation is temporarily unavailable while the agent is busy"
+                                    .into(),
+                        });
+                    };
+                    return Ok(SlashExecution::Response(create_goal_from_blueprint(
+                        agent, &id, &target,
+                    )?));
+                }
+                Some(GoalOwnerAction::Resume { id }) => {
+                    let Some(agent) = agent else {
+                        return Err(SlashDispatchError {
+                            code: "agent_busy",
+                            message:
+                                "goal resume is temporarily unavailable while the agent is busy"
+                                    .into(),
+                        });
+                    };
+                    return Ok(SlashExecution::Response(goal_status_response(
+                        agent,
+                        &id,
+                        crate::domains::GoalStatus::Running,
+                    )?));
+                }
                 None => {}
             }
             Ok(SlashExecution::Response(json!({
@@ -5491,14 +7536,24 @@ fn execute_headless_slash(
         SlashCommand::GoalPut { path } => Ok(SlashExecution::Response(persist_goal_from_path(
             agent, &path,
         )?)),
-        SlashCommand::Plan { instruction } => Ok(SlashExecution::Response(json!({
-            "command": "plan",
-            "route": "local",
-            "accepted": false,
-            "instruction": instruction,
-            "message": "plan command is parsed but its blueprint owner is not configured",
-        }))),
+        SlashCommand::Plan { instruction } => {
+            let Some(agent) = agent else {
+                return Err(SlashDispatchError {
+                    code: "agent_busy",
+                    message: "plan creation is unavailable while the agent is busy".into(),
+                });
+            };
+            let instruction = instruction.ok_or_else(|| SlashDispatchError {
+                code: "plan_syntax",
+                message: "use `/plan <blueprint-id> :: <step 1>; <step 2>`".into(),
+            })?;
+            create_blueprint_from_plan(agent, &instruction).map(SlashExecution::Response)
+        }
         SlashCommand::Session { action } => match action {
+            crate::slash::SessionAction::New => Err(SlashDispatchError {
+                code: "session_new_owner_required",
+                message: "new session requires the asynchronous durable project owner".into(),
+            }),
             crate::slash::SessionAction::List => session_lifecycle_view(
                 &crate::slash::SessionAction::List,
                 agent.as_deref().map(|value| value.session().path()),
@@ -5508,6 +7563,21 @@ fn execute_headless_slash(
                 code: "session_list_failed",
                 message,
             }),
+            crate::slash::SessionAction::Search { query } => {
+                let directory = agent
+                    .as_deref()
+                    .and_then(|value| value.session().path().parent())
+                    .ok_or_else(|| SlashDispatchError {
+                        code: "session_search_owner",
+                        message: "session search requires an active session owner".into(),
+                    })?;
+                session_search_view_in(directory, &query)
+                    .map(SlashExecution::Response)
+                    .map_err(|message| SlashDispatchError {
+                        code: "session_search_failed",
+                        message,
+                    })
+            }
             crate::slash::SessionAction::Open { path } => {
                 let Some(agent) = agent else {
                     return Err(SlashDispatchError {
@@ -5678,6 +7748,10 @@ fn execute_headless_slash(
                 BlueprintAction::Put { .. } => "put",
                 BlueprintAction::Run { .. } => "run",
                 BlueprintAction::Handoff { .. } => "handoff",
+                BlueprintAction::Handoffs => "handoffs",
+                BlueprintAction::Import { .. } => "import",
+                BlueprintAction::Prepare { .. } => "prepare",
+                BlueprintAction::Accept { .. } => "accept",
                 BlueprintAction::Open { .. } => "open",
             };
             match action {
@@ -5705,7 +7779,8 @@ fn execute_headless_slash(
                     })))
                 }
                 BlueprintAction::Validate { path: Some(path) } => {
-                    let result = validate_blueprint_target(&path)?;
+                    let result =
+                        validate_blueprint_target(&path, &owner_workspace(agent.as_deref())?)?;
                     Ok(SlashExecution::Response(json!({
                         "command": "blueprint",
                         "route": "local",
@@ -5763,6 +7838,85 @@ fn execute_headless_slash(
                             message,
                         })
                 }
+                BlueprintAction::Handoffs => {
+                    let session_path = agent
+                        .as_deref()
+                        .map(|value| value.session().path().to_path_buf())
+                        .unwrap_or_else(crate::session::SessionStore::default_path);
+                    let path = crate::domain_execution::handoff_path_for_session(session_path);
+                    let store = crate::domain_execution::HandoffStore::open_read_only(path)
+                        .map_err(|error| SlashDispatchError {
+                            code: "blueprint_handoff_store_error",
+                            message: error.to_string(),
+                        })?;
+                    let execution_path = agent.as_deref().map(|value| {
+                        crate::domain_execution::path_for_session(value.session().path())
+                    });
+                    let execution = execution_path.as_ref().and_then(|path| {
+                        crate::domain_execution::ExecutionStore::open_read_only(path).ok()
+                    });
+                    let handoffs = store
+                        .requests()
+                        .iter()
+                        .map(|claim| {
+                            let receipt = execution.as_ref().and_then(|records| {
+                                records.receipts().iter().find(|record| {
+                                    record.goal_id == claim.goal_id
+                                        && record.blueprint_digest == claim.blueprint_digest
+                                        && record.item_id == claim.item_id
+                                        && record.attempt == claim.attempt
+                                })
+                            });
+                            json!({
+                                "claim": claim,
+                                "receipt_status": receipt.map(|value| value.status),
+                                "external_work_executed": receipt.map(|value| value.external_work_executed).unwrap_or(false),
+                "master_accepted": receipt.is_some_and(|value|execution.as_ref().is_some_and(|store|store.is_master_accepted(value))),
+                "evidence_status": receipt.and_then(|value|execution.as_ref().and_then(|store|store.external_evidence(&value.execution_id))).map(|e|e.status),
+                                "manifest_imported": receipt.and_then(|value| value.manifest_checksum.as_ref()).is_some(),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(SlashExecution::Response(json!({
+                        "command": "blueprint",
+                        "route": "external_owner",
+                        "accepted": true,
+                        "action": action_name,
+                        "delivery": "read_only_claims",
+                        "handoffs": handoffs,
+                        "count": store.requests().len(),
+                        "generation": store.generation(),
+                        "zenpi_started": false,
+                    })))
+                }
+                action @ (BlueprintAction::Prepare { .. } | BlueprintAction::Accept { .. }) => {
+                    let agent = agent.ok_or_else(|| SlashDispatchError {
+                        code: "agent_busy",
+                        message: "external verification requires an idle owner".into(),
+                    })?;
+                    external_evidence_action(agent, &action, &|| false)
+                        .map(SlashExecution::Response)
+                        .map_err(|message| SlashDispatchError {
+                            code: "external_evidence_error",
+                            message,
+                        })
+                }
+                BlueprintAction::Import { target, path } => {
+                    let Some(agent) = agent else {
+                        return Err(SlashDispatchError {
+                            code: "agent_busy",
+                            message:
+                                "blueprint manifest import is unavailable while the agent is busy"
+                                    .into(),
+                        });
+                    };
+                    import_blueprint_manifest(agent, &target, &path)
+                        .map(SlashExecution::Response)
+                        .map_err(|message| SlashDispatchError {
+                            code: "blueprint_manifest_error",
+                            message,
+                        })
+                }
                 BlueprintAction::Open { path: target } => Ok(SlashExecution::Response(json!({
                     "command": "blueprint",
                     "route": "local",
@@ -5806,6 +7960,17 @@ fn execute_headless_slash(
         SlashCommand::LearnEvidence { id, reference } => Ok(SlashExecution::Response(
             add_learn_evidence_from_ref(agent, &id, &reference)?,
         )),
+        SlashCommand::LearnImport { id, path } => {
+            let Some(agent) = agent.as_deref_mut() else {
+                return Err(SlashDispatchError {
+                    code: "agent_busy",
+                    message: "learn manifest import requires the session owner".into(),
+                });
+            };
+            Ok(SlashExecution::Response(import_learn_manifest(
+                agent, &id, &path,
+            )?))
+        }
         SlashCommand::LearnResume { id } => Ok(SlashExecution::Response(resume_learn_view(
             agent.as_deref(),
             &id,
@@ -5895,8 +8060,93 @@ fn handle_command<W: Write>(
     replay: &mut ReplayState,
     request_version: u16,
 ) -> Result<bool, HeadlessError> {
+    let command = match queue_slash_command(command, agent.session().session_id(), id.as_deref()) {
+        Ok(command) => command,
+        Err(error) => {
+            write_cached_versioned_response(
+                output,
+                StdioResponse::error_with_code(id, "input_queue", error.code(), error.to_string()),
+                request_version,
+                replay,
+            )?;
+            return Ok(false);
+        }
+    };
     let name = crate::protocol::command_name(&command);
     match command {
+        Command::ToolOutput(request) => {
+            let response = match agent.tool_output_control(request, &|| false) {
+                Ok(value) => StdioResponse::success(id, "tool_output", Some(value)),
+                Err(error) => StdioResponse::error_with_code(
+                    id,
+                    "tool_output",
+                    error.code(),
+                    error.to_string(),
+                ),
+            };
+            write_cached_versioned_response(output, response, request_version, replay)?;
+        }
+        Command::Tree(request) => {
+            let response = match agent.tree_request(request, &|| false) {
+                Ok(value) => StdioResponse::success(id, "tree", Some(value)),
+                Err(error) => {
+                    StdioResponse::error_with_code(id, "tree", error.code(), error.to_string())
+                }
+            };
+            write_cached_versioned_response(output, response, request_version, replay)?;
+        }
+        Command::Project(_) => {
+            write_cached_versioned_response(
+                output,
+                StdioResponse::error_with_code(
+                    id,
+                    "project",
+                    "requires_owned_host",
+                    "project controls require run_stdio_owned or run_async_streams",
+                ),
+                request_version,
+                replay,
+            )?;
+        }
+
+        Command::InputQueue(request) => {
+            let result = agent
+                .input_queue_request(request)
+                .map_err(|e| e.to_string());
+            write_cached_versioned_response(
+                output,
+                input_response(id, result),
+                request_version,
+                replay,
+            )?;
+        }
+        Command::Slash { input }
+            if crate::slash::resource_input_candidate(&input)
+                && (crate::slash::resource_control(&input).is_some()
+                    || matches!(
+                        crate::slash_actions::route_input_for_agent(agent, &input),
+                        Ok(crate::slash::InputRoute::Prompt(_))
+                    )) =>
+        {
+            let result = match crate::slash_actions::resource_control_value(agent, &input, || false)
+            {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => agent.process(TurnInputRequest::new(input)).map(|result| {
+                    json!({
+                        "submission": result.submission, "assistant": result.assistant,
+                    })
+                }),
+                Err(error) => Err(error),
+            };
+            write_events(agent, output, event_sequence, id.clone(), replay)?;
+            let response = match result {
+                Ok(value) => StdioResponse::success(id, name, Some(value)),
+                Err(error) => {
+                    StdioResponse::error_with_code(id, name, error.code(), error.to_string())
+                }
+            };
+            write_cached_versioned_response(output, response, request_version, replay)?;
+        }
         Command::Slash { input } => match crate::slash::route_input(&input) {
             Err(error) => {
                 let special = unsupported_session_maintenance_parse_error(&error);
@@ -6019,7 +8269,12 @@ fn handle_command<W: Write>(
                 }
             }
         },
-        Command::Resources { path } => match collect_resource_snapshot(path.as_deref()) {
+        Command::Resources { path } => match collect_resource_snapshot_at(
+            path.as_deref(),
+            agent
+                .attachment_workspace_root()
+                .unwrap_or_else(|| Path::new(&agent.session().header().cwd)),
+        ) {
             Ok(snapshot) => write_cached_versioned_response(
                 output,
                 StdioResponse::success(id, name, Some(serialized_resource_snapshot(snapshot)?)),
@@ -6149,12 +8404,15 @@ fn handle_command<W: Write>(
                 _ => unreachable!(),
             };
             match agent.run_user_shell_with_cancel(&input, || false) {
-                Ok(data) => write_cached_versioned_response(
-                    output,
-                    StdioResponse::success(id, name, Some(data)),
-                    request_version,
-                    replay,
-                )?,
+                Ok(data) => {
+                    write_events(agent, output, event_sequence, id.clone(), replay)?;
+                    write_cached_versioned_response(
+                        output,
+                        StdioResponse::success(id, name, Some(data)),
+                        request_version,
+                        replay,
+                    )?;
+                }
                 Err(error) => {
                     write_events(agent, output, event_sequence, id.clone(), replay)?;
                     write_cached_versioned_response(
@@ -6444,24 +8702,25 @@ fn checkpoint_response(
 }
 
 fn mailbox_response(
-    agent: &Agent,
+    agent: &mut Agent,
     request: &crate::protocol::MailboxRequest,
     id: Option<String>,
     name: impl Into<String>,
 ) -> StdioResponse {
     let name = name.into();
-    match execute_mailbox(agent.session(), request) {
+    match execute_mailbox(agent, request) {
         Ok(data) => StdioResponse::success(id, name, Some(data)),
         Err(error) => StdioResponse::error_with_code(id, name, "mailbox_error", error.to_string()),
     }
 }
 
 fn execute_mailbox(
-    session: &SessionStore,
+    agent: &mut Agent,
     request: &crate::protocol::MailboxRequest,
 ) -> Result<serde_json::Value, crate::session::SessionError> {
     use crate::protocol::{MailboxOutcome, MailboxRequest};
     use crate::session::{MailboxAction, SessionError, SessionMailbox};
+    let session = agent.session();
     let now = unix_time_ms();
     if let MailboxRequest::Send {
         recipient_session_id,
@@ -6509,6 +8768,62 @@ fn execute_mailbox(
         _ => unreachable!("send/receive already handled"),
     };
     let message = mailbox.find_message(session, message_id, now)?;
+    if let MailboxRequest::Claim { .. } = request {
+        let workspace = fs::canonicalize(&session.header().cwd)
+            .map_err(SessionError::Io)?
+            .display()
+            .to_string();
+        let updated = agent
+            .claim_live_mailbox(&workspace, Some(&message.digest), now, 30_000)
+            .map_err(|error| SessionError::InvalidRecord(error.to_string()))?
+            .filter(|claimed| claimed.digest == message.digest)
+            .ok_or_else(|| {
+                SessionError::InvalidRecord("live owner could not claim mailbox request".into())
+            })?;
+        return Ok(json!({
+            "message_id": updated.digest,
+            "message": updated,
+            "execution_started": false,
+            "live_owner": true
+        }));
+    }
+    if let MailboxRequest::Complete {
+        outcome, result, ..
+    } = request
+    {
+        let sender_path = crate::session::list_sessions(
+            session.path().parent().unwrap_or_else(|| Path::new(".")),
+        )?
+        .into_iter()
+        .find(|summary| summary.session_id == message.sender_session_id)
+        .map(|summary| summary.path)
+        .ok_or_else(|| SessionError::InvalidRecord("sender session is unavailable".into()))?;
+        let sender = SessionStore::open_existing(sender_path)?;
+        let workspace = fs::canonicalize(&session.header().cwd)
+            .map_err(SessionError::Io)?
+            .display()
+            .to_string();
+        let succeeded = matches!(outcome, MailboxOutcome::Succeeded);
+        let payload = json!({"outcome": outcome, "result": result});
+        let (updated, reply) = agent
+            .finish_live_mailbox_with_reply(
+                &sender,
+                &workspace,
+                &message.digest,
+                payload,
+                succeeded,
+                now,
+                30_000,
+            )
+            .map_err(|error| SessionError::InvalidRecord(error.to_string()))?;
+        return Ok(json!({
+            "message_id": updated.digest,
+            "message": updated,
+            "reply": reply,
+            "execution_started": false,
+            "live_owner": true
+        }));
+    }
     let action = match request {
         MailboxRequest::Acknowledge { .. } => MailboxAction::Acknowledge,
         MailboxRequest::Claim { .. } => MailboxAction::Claim {
@@ -6576,6 +8891,10 @@ fn write_cached_response<W: Write>(
     response: StdioResponse,
     replay: &mut ReplayState,
 ) -> Result<(), HeadlessError> {
+    let response = replay.project_response(response);
+    if let Some(id) = &response.id {
+        replay.request_projects.remove(id);
+    }
     let request_id = response.id.clone();
     let line = encode_line(&response)?;
     if let Some(request_id) = request_id {
@@ -6611,14 +8930,28 @@ fn write_buffered_events<W: Write>(
 ) -> Result<(), HeadlessError> {
     let mut replay = replay;
     for event in events {
-        let value = serde_json::to_value(&event)?;
+        let mut value = serde_json::to_value(&event)?;
+        if let Some(block) = agent_event_block(&event)
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("block".into(), block);
+        }
         let turn_id = value
             .get("turn_id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let envelope = StdioEvent::new(*sequence, request_id.clone(), turn_id, value);
-        let line = encode_line(&envelope)?;
         let current = *sequence;
+        let view =
+            crate::view_model::ViewEvent::from_agent_event(current, request_id.clone(), &event)?;
+        value
+            .as_object_mut()
+            .expect("agent event is an object")
+            .insert("view".into(), serde_json::to_value(view)?);
+        let mut envelope = StdioEvent::new(current, request_id.clone(), turn_id, value);
+        envelope.project = replay
+            .as_ref()
+            .and_then(|state| state.emission_project.clone());
+        let line = encode_line(&envelope)?;
         *sequence = sequence.saturating_add(1);
         // Lifecycle events are replayable just like provider deltas. This
         // keeps resume suffixes complete after a reconnect.
@@ -6631,9 +8964,191 @@ fn write_buffered_events<W: Write>(
     Ok(())
 }
 
+fn agent_event_block(event: &AgentEvent) -> Option<serde_json::Value> {
+    let block = match event {
+        AgentEvent::AssistantMessage { content, .. } => crate::view_model::ViewBlock::Paragraph {
+            text: content.clone(),
+        },
+        AgentEvent::ToolCall { call_id, tool, .. } => crate::view_model::ViewBlock::ToolStatus {
+            call_id: call_id.clone(),
+            name: tool.clone(),
+            status: crate::view_model::ToolStatus::Running,
+            output: None,
+        },
+        AgentEvent::ToolProgress { progress, .. } => match progress.canonical_kind() {
+            crate::view_model::ViewEventKind::Block { block } => block,
+            _ => return None,
+        },
+        AgentEvent::ToolResult {
+            call_id, success, ..
+        } => crate::view_model::ViewBlock::ToolStatus {
+            call_id: call_id.clone(),
+            name: "tool".into(),
+            status: if *success {
+                crate::view_model::ToolStatus::Succeeded
+            } else {
+                crate::view_model::ToolStatus::Failed
+            },
+            output: None,
+        },
+        AgentEvent::Error { message } => crate::view_model::ViewBlock::Error {
+            code: Some("agent_error".into()),
+            message: message.clone(),
+            retryable: false,
+        },
+        _ => return None,
+    };
+    serde_json::to_value(block.redacted()).ok()
+}
+
+#[cfg(test)]
+mod replay_session_tests {
+    use super::*;
+
+    #[test]
+    fn session_reset_preserves_pending_identity_and_durable_terminal_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let old =
+            SessionStore::open_in_workspace(dir.path().join("old.jsonl"), dir.path()).unwrap();
+        let new =
+            SessionStore::open_in_workspace(dir.path().join("new.jsonl"), dir.path()).unwrap();
+        let project = ProjectContext {
+            project_id: "project-a".into(),
+            cwd: dir.path().display().to_string(),
+            session_id: old.session_id().into(),
+        };
+        let mut replay = ReplayState::open(&old).unwrap();
+        replay.admit(Some("old-completed"), "old-payload").unwrap();
+        replay
+            .remember_terminal("old-completed".into(), "old terminal\n".into())
+            .unwrap();
+        replay.admit(Some("queued-a"), "original-payload").unwrap();
+        replay
+            .request_projects
+            .insert("queued-a".into(), project.clone());
+        replay.admit(Some("new-b"), "new-payload").unwrap();
+        replay.reset_for_session(&new, Some("new-b"), 42).unwrap();
+        assert_eq!(
+            replay.admit(Some("queued-a"), "changed-payload").unwrap(),
+            RequestIdAdmission::InFlightSame
+        );
+        let response = replay.project_response(
+            StdioResponse::success(Some("queued-a".into()), "prompt", None).for_version(2),
+        );
+        assert_eq!(response.project, Some(project));
+        let line = encode_line(&response).unwrap();
+        replay
+            .remember_terminal("queued-a".into(), line.clone())
+            .unwrap();
+        replay.close().unwrap();
+        let mut restored = ReplayState::open(&new).unwrap();
+        assert_eq!(
+            restored
+                .admit(Some("queued-a"), "original-payload")
+                .unwrap(),
+            RequestIdAdmission::Replay
+        );
+        assert_eq!(
+            restored.admit(Some("queued-a"), "changed-payload").unwrap(),
+            RequestIdAdmission::Conflict
+        );
+        assert_eq!(restored.cached_line("queued-a"), Some(line.as_str()));
+        assert_eq!(
+            restored.admit(Some("new-b"), "new-payload").unwrap(),
+            RequestIdAdmission::UnknownOutcome
+        );
+        // Completed IDs from the old session are not imported as pending work.
+        assert_eq!(
+            restored
+                .admit(Some("old-completed"), "fresh-payload")
+                .unwrap(),
+            RequestIdAdmission::New
+        );
+    }
+
+    #[test]
+    fn session_reset_keeps_unfinished_foreign_request_unknown_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SessionStore::open(dir.path().join("old.jsonl")).unwrap();
+        let new = SessionStore::open(dir.path().join("new.jsonl")).unwrap();
+        let mut replay = ReplayState::open(&old).unwrap();
+        replay.admit(Some("unfinished-a"), "payload-a").unwrap();
+        replay.reset_for_session(&new, None, 0).unwrap();
+        replay.close().unwrap();
+        let mut restored = ReplayState::open(&new).unwrap();
+        assert_eq!(
+            restored.admit(Some("unfinished-a"), "payload-a").unwrap(),
+            RequestIdAdmission::UnknownOutcome
+        );
+        assert_eq!(
+            restored.admit(Some("unfinished-a"), "different").unwrap(),
+            RequestIdAdmission::Conflict
+        );
+    }
+
+    #[test]
+    fn conflicting_target_does_not_replace_the_live_source_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SessionStore::open(dir.path().join("old.jsonl")).unwrap();
+        let new = SessionStore::open(dir.path().join("new.jsonl")).unwrap();
+        let mut target = ReplayState::open(&new).unwrap();
+        target.admit(Some("queued-a"), "different").unwrap();
+        target.close().unwrap();
+        let mut replay = ReplayState::open(&old).unwrap();
+        replay.admit(Some("queued-a"), "original").unwrap();
+        assert!(replay.reset_for_session(&new, None, 0).is_err());
+        assert_eq!(
+            replay.in_flight.get("queued-a").map(String::as_str),
+            Some("original")
+        );
+        assert_eq!(
+            replay.journal.as_ref().unwrap().session_path,
+            fs::canonicalize(old.path()).unwrap()
+        );
+    }
+}
+
 #[cfg(test)]
 mod async_event_buffer_tests {
     use super::*;
+
+    #[test]
+    fn admission_still_takes_priority_over_a_full_tool_lifecycle_mailbox() {
+        let mut buffer = AsyncEventBuffer::default();
+        for index in 0..MAX_ASYNC_AGENT_EVENTS {
+            buffer.push_agent(AgentEvent::ToolCall {
+                turn_id: "turn".into(),
+                call_id: format!("call-{index}"),
+                tool: "run_command".into(),
+            });
+        }
+        buffer.push_agent(AgentEvent::TurnAccepted {
+            turn_id: "admitted".into(),
+            mode: crate::protocol::TurnMode::StartIfIdle,
+        });
+        assert!(buffer.take_admission().iter().any(|e| matches!(e,
+            AgentEvent::TurnAccepted { turn_id, .. } if turn_id == "admitted")));
+        assert!(buffer.agent_dropped.count > 0);
+    }
+
+    #[test]
+    fn agent_lifecycle_events_project_to_canonical_blocks() {
+        let running = agent_event_block(&AgentEvent::ToolCall {
+            turn_id: "turn".into(),
+            call_id: "call".into(),
+            tool: "read_file".into(),
+        })
+        .unwrap();
+        assert_eq!(running["kind"], "tool_status");
+        assert_eq!(running["status"], "running");
+        let failed = agent_event_block(&AgentEvent::ToolResult {
+            turn_id: "turn".into(),
+            call_id: "call".into(),
+            success: false,
+        })
+        .unwrap();
+        assert_eq!(failed["status"], "failed");
+    }
 
     #[test]
     fn oversized_provider_event_is_counted_but_never_retained() {

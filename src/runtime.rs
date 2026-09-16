@@ -761,3 +761,152 @@ where
 fn emit<O, E>(event_tx: &SyncSender<RuntimeEvent<O, E>>, event: RuntimeEvent<O, E>) -> bool {
     event_tx.send(event).is_ok()
 }
+
+/// Host-observed, revocable permission to consume input before one model turn.
+/// A gate change invalidates previously returned boundaries, so retaining a
+/// boundary across an active tool batch or preparation cannot drain input.
+#[derive(Debug)]
+pub struct InputBoundary {
+    model_turn_id: String,
+    context_parent: Option<String>,
+    would_stop: bool,
+    epoch: u64,
+    current_epoch: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl InputBoundary {
+    pub fn model_turn_id(&self) -> &str {
+        &self.model_turn_id
+    }
+    pub fn context_parent(&self) -> Option<&str> {
+        self.context_parent.as_deref()
+    }
+    pub fn is_would_stop(&self) -> bool {
+        self.would_stop
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.epoch == self.current_epoch.load(Ordering::Acquire)
+    }
+}
+
+/// Tracks one next-model-turn boundary inside an existing runtime job. It
+/// starts no threads and does not replace BackgroundRunner's bounded scheduler.
+#[derive(Debug)]
+pub struct InputBoundaryGate {
+    model_turn_id: String,
+    context_parent: Option<String>,
+    tools: std::collections::BTreeSet<String>,
+    preparing: bool,
+    epoch: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl InputBoundaryGate {
+    pub fn new(
+        model_turn_id: impl Into<String>,
+    ) -> Result<Self, crate::input_queue::InputQueueError> {
+        let model_turn_id = model_turn_id.into();
+        crate::protocol::validate_queue_id(&model_turn_id)
+            .map_err(|e| crate::input_queue::InputQueueError::Invalid(e.to_string()))?;
+        Ok(Self {
+            model_turn_id,
+            context_parent: None,
+            tools: std::collections::BTreeSet::new(),
+            preparing: false,
+            epoch: Arc::new(AtomicU64::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn with_context_parent(
+        mut self,
+        parent: &str,
+    ) -> Result<Self, crate::input_queue::InputQueueError> {
+        crate::protocol::validate_queue_id(parent)
+            .map_err(|e| crate::input_queue::InputQueueError::Invalid(e.to_string()))?;
+        self.context_parent = Some(parent.to_owned());
+        Ok(self)
+    }
+
+    pub fn begin_tool_batch(
+        &mut self,
+        ids: &[String],
+    ) -> Result<(), crate::input_queue::InputQueueError> {
+        if ids.is_empty() || ids.len() > 32 || !self.tools.is_empty() || self.preparing {
+            return Err(crate::input_queue::InputQueueError::Invalid(
+                "invalid/overlapping tool batch".into(),
+            ));
+        }
+        let mut tools = std::collections::BTreeSet::new();
+        for id in ids {
+            crate::protocol::validate_queue_id(id)
+                .map_err(|e| crate::input_queue::InputQueueError::Invalid(e.to_string()))?;
+            if !tools.insert(id.clone()) {
+                return Err(crate::input_queue::InputQueueError::Invalid(
+                    "duplicate tool call ID".into(),
+                ));
+            }
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.tools = tools;
+        Ok(())
+    }
+
+    pub fn tool_completed(&mut self, id: &str) -> Result<(), crate::input_queue::InputQueueError> {
+        if !self.tools.remove(id) {
+            return Err(crate::input_queue::InputQueueError::Invalid(
+                "unknown/already completed tool".into(),
+            ));
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    pub fn begin_prepare(&mut self) -> Result<(), crate::input_queue::InputQueueError> {
+        if !self.tools.is_empty() || self.preparing {
+            return Err(crate::input_queue::InputQueueError::Invalid(
+                "preparation before full tool batch completed".into(),
+            ));
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.preparing = true;
+        Ok(())
+    }
+
+    pub fn finish_prepare(&mut self) -> Result<(), crate::input_queue::InputQueueError> {
+        if !self.preparing {
+            return Err(crate::input_queue::InputQueueError::Invalid(
+                "preparation was not started".into(),
+            ));
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.preparing = false;
+        Ok(())
+    }
+
+    /// Pass true only after the agent would otherwise stop, not between tools.
+    pub fn boundary(
+        &self,
+        would_stop: bool,
+    ) -> Result<InputBoundary, crate::input_queue::InputQueueError> {
+        if !self.tools.is_empty() || self.preparing || self.cancelled.load(Ordering::Acquire) {
+            return Err(crate::input_queue::InputQueueError::Invalid(
+                "not at a safe input boundary".into(),
+            ));
+        }
+        Ok(InputBoundary {
+            model_turn_id: self.model_turn_id.clone(),
+            context_parent: self.context_parent.clone(),
+            would_stop,
+            epoch: self.epoch.load(Ordering::Acquire),
+            current_epoch: Arc::clone(&self.epoch),
+            cancelled: Arc::clone(&self.cancelled),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}

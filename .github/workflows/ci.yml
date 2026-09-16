@@ -35,7 +35,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run tests
-        run: cargo test --all-targets --all-features --locked
+        # Several integration fixtures bind short-lived loopback listeners;
+        # serial execution avoids OS-level port/resource contention while
+        # retaining the complete all-targets matrix.
+        run: cargo test --all-targets --all-features --locked -- --test-threads=1
 
       - name: Validate execution blueprint and Gantt
         run: python3 tools/validate_blueprint.py
@@ -45,6 +48,34 @@ jobs:
 
       - name: Report Rust source inventory
         run: python3 tools/check_rust_loc.py
+
+      - name: Run runtime and size budget gate
+        id: runtime_budget
+        shell: bash
+        env:
+          BUDGET_EVIDENCE_DIR: ${{ runner.temp }}/zenpi-runtime-budget-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          mkdir "$BUDGET_EVIDENCE_DIR"
+          set +e
+          python3 tools/bench_runtime.py --samples 3 \
+            --output "$BUDGET_EVIDENCE_DIR/summary.json" \
+            --startup-evidence-dir "$BUDGET_EVIDENCE_DIR/startup" \
+            2>&1 | tee "$BUDGET_EVIDENCE_DIR/budget.log"
+          budget_status=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${budget_status[0]}" > "$BUDGET_EVIDENCE_DIR/exit-code.txt"
+          if [ "${budget_status[0]}" -ne 0 ]; then
+            exit "${budget_status[0]}"
+          fi
+          exit "${budget_status[1]}"
+
+      - name: Upload runtime budget receipt
+        if: ${{ always() && steps.runtime_budget.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenpi-runtime-budget-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zenpi-runtime-budget-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
 
       - name: Check two-mode boundary
         run: python3 tools/check_modes.py
@@ -62,4 +93,21 @@ jobs:
         run: |
           tools/release.sh
           (cd dist && shasum -a 256 -c *.sha256)
-          ! tar -tzf dist/*.tar.gz | grep -Eiq '(auth\.json|\.codex|\.zenpi|fixture|\.env)'
+          contents=$(mktemp)
+          trap 'rm -f "$contents"' EXIT
+          for archive in dist/*.tar.gz; do
+            if ! tar -tzf "$archive" > "$contents"; then
+              echo "Unable to read production archive: $archive" >&2
+              exit 1
+            fi
+            if grep -Eiq '(auth\.json|\.codex|\.zenpi|fixture|\.env)' "$contents"; then
+              echo "Forbidden entry in production archive: $archive" >&2
+              exit 1
+            else
+              match_status=$?
+              if [ "$match_status" -ne 1 ]; then
+                echo "Unable to check production archive entries: $archive" >&2
+                exit "$match_status"
+              fi
+            fi
+          done

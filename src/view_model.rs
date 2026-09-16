@@ -7,7 +7,7 @@
 //! runtime. The existing wire events remain source-compatible; adapters can
 //! opt into this model while the protocol migrates incrementally.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -27,6 +27,81 @@ pub const MAX_VIEW_BLOCKS: usize = 128;
 pub const MAX_VIEW_LIST_ITEMS: usize = 128;
 /// Defensive upper bound for one serialized event.
 pub const MAX_VIEW_EVENT_BYTES: usize = 512 * 1024;
+const MAX_TERMINAL_TURNS: usize = 256;
+
+/// Mutable state for one streaming text block. Once completed, the block is
+/// immutable and further deltas fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingBlock {
+    block_id: String,
+    text: String,
+    completed: bool,
+}
+
+impl StreamingBlock {
+    pub fn new(block_id: impl Into<String>) -> Result<Self, ViewModelError> {
+        let block_id = block_id.into();
+        validate_id(&block_id, "block_id")?;
+        Ok(Self {
+            block_id,
+            text: String::new(),
+            completed: false,
+        })
+    }
+
+    pub fn block_id(&self) -> &str {
+        &self.block_id
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn append(&mut self, delta: &str) -> Result<(), ViewModelError> {
+        if self.completed {
+            return Err(ViewModelError::Invalid {
+                field: "completed streaming block",
+            });
+        }
+        validate_text(delta, "text delta")?;
+        let next_len = self.text.len().saturating_add(delta.len());
+        if next_len > MAX_VIEW_TEXT_BYTES {
+            return Err(ViewModelError::TooLarge {
+                field: "streaming block text",
+                max: MAX_VIEW_TEXT_BYTES,
+            });
+        }
+        self.text.push_str(delta);
+        Ok(())
+    }
+
+    pub fn complete(&mut self, final_text: Option<&str>) -> Result<ViewBlock, ViewModelError> {
+        if self.completed {
+            return Err(ViewModelError::Invalid {
+                field: "completed streaming block",
+            });
+        }
+        if let Some(final_text) = final_text {
+            validate_text(final_text, "completed block text")?;
+            if final_text.len() > MAX_VIEW_TEXT_BYTES {
+                return Err(ViewModelError::TooLarge {
+                    field: "completed block text",
+                    max: MAX_VIEW_TEXT_BYTES,
+                });
+            }
+            self.text.clear();
+            self.text.push_str(final_text);
+        }
+        self.completed = true;
+        Ok(ViewBlock::Paragraph {
+            text: self.text.clone(),
+        })
+    }
+}
 
 /// Validation and bounded-buffer failures at the view-model boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -58,6 +133,10 @@ pub enum ViewModelError {
     ReplayFuture { requested: u64, next_sequence: u64 },
     #[error("view model serialization failed: {0}")]
     Serialization(String),
+    #[error("turn `{turn_id}` already reached a terminal state")]
+    TerminalTurn { turn_id: String },
+    #[error("view event stream is already closed")]
+    StreamClosed,
 }
 
 /// The conversation role associated with a group of blocks.
@@ -149,6 +228,72 @@ pub enum ViewBlock {
 }
 
 impl ViewBlock {
+    /// Redact credentials before a block crosses a host or transport boundary.
+    /// Structural fields remain typed while all user/provider text uses the
+    /// shared security policy.
+    pub fn redacted(&self) -> Self {
+        use crate::security::redact_text;
+        match self {
+            Self::PlainText { text } => Self::PlainText {
+                text: redact_text(text, &[]),
+            },
+            Self::Paragraph { text } => Self::Paragraph {
+                text: redact_text(text, &[]),
+            },
+            Self::Heading { level, text } => Self::Heading {
+                level: *level,
+                text: redact_text(text, &[]),
+            },
+            Self::Quote { text } => Self::Quote {
+                text: redact_text(text, &[]),
+            },
+            Self::List { ordered, items } => Self::List {
+                ordered: *ordered,
+                items: items.iter().map(|item| redact_text(item, &[])).collect(),
+            },
+            Self::Code { language, text } => Self::Code {
+                language: language.clone(),
+                text: redact_text(text, &[]),
+            },
+            Self::Diff { path, patch } => Self::Diff {
+                path: path.clone(),
+                patch: redact_text(patch, &[]),
+            },
+            Self::ToolStatus {
+                call_id,
+                name,
+                status,
+                output,
+            } => Self::ToolStatus {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                status: *status,
+                output: output.as_deref().map(|value| redact_text(value, &[])),
+            },
+            Self::Approval {
+                approval_id,
+                tool,
+                arguments,
+                state,
+            } => Self::Approval {
+                approval_id: approval_id.clone(),
+                tool: tool.clone(),
+                arguments: redact_text(arguments, &[]),
+                state: *state,
+            },
+            Self::Error {
+                code,
+                message,
+                retryable,
+            } => Self::Error {
+                code: code.clone(),
+                message: redact_text(message, &[]),
+                retryable: *retryable,
+            },
+            Self::Rule => Self::Rule,
+        }
+    }
+
     /// Validate bounds and terminal-safe text for one block.
     pub fn validate(&self) -> Result<(), ViewModelError> {
         match self {
@@ -403,6 +548,9 @@ pub enum ViewEventKind {
     TextDelta {
         delta: String,
     },
+    ReasoningDelta {
+        delta: String,
+    },
     Block {
         block: ViewBlock,
     },
@@ -489,6 +637,7 @@ impl ViewEventKind {
                 Ok(())
             }
             Self::TextDelta { delta } => validate_text(delta, "text delta"),
+            Self::ReasoningDelta { delta } => validate_text(delta, "reasoning delta"),
             Self::Block { block } => block.validate(),
             Self::ToolStarted { call_id, name } => {
                 validate_id(call_id, "tool call_id")?;
@@ -560,6 +709,7 @@ impl ViewEventKind {
             Self::RequestAccepted { .. }
                 | Self::TurnStarted { .. }
                 | Self::TextDelta { .. }
+                | Self::ReasoningDelta { .. }
                 | Self::Block { .. }
                 | Self::ToolStarted { .. }
                 | Self::ToolCallDelta { .. }
@@ -572,7 +722,10 @@ impl ViewEventKind {
     }
 
     fn requires_block_id(&self) -> bool {
-        matches!(self, Self::TextDelta { .. } | Self::Block { .. })
+        matches!(
+            self,
+            Self::TextDelta { .. } | Self::ReasoningDelta { .. } | Self::Block { .. }
+        )
     }
 }
 
@@ -706,6 +859,24 @@ impl ViewEvent {
                     name: tool.clone(),
                 },
             ),
+            AgentEvent::ToolProgress { turn_id, progress } => {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                hash.update(turn_id.as_bytes());
+                hash.update([0]);
+                hash.update(progress.call_id.as_bytes());
+                hash.update([match progress.stream {
+                    crate::tool_output::OutputStream::Stdout => 0,
+                    crate::tool_output::OutputStream::Stderr => 1,
+                }]);
+                Self::with_context(
+                    sequence,
+                    request_id,
+                    Some(turn_id.clone()),
+                    Some(format!("output-{:x}", hash.finalize())),
+                    progress.canonical_kind(),
+                )
+            }
             AgentEvent::ToolResult {
                 turn_id,
                 call_id,
@@ -756,21 +927,30 @@ impl ViewEvent {
                 | ProviderEvent::TextDone { .. }
                 | ProviderEvent::Refusal { .. }
         );
-        let block_id = block_id.map(str::to_owned).or_else(|| {
-            content_event
-                .then(|| {
-                    turn_id
-                        .as_deref()
-                        .map(|id| default_block_id(id, "assistant"))
-                })
-                .flatten()
-        });
+        let block_id = if matches!(source, ProviderEvent::ReasoningDelta { .. }) {
+            turn_id
+                .as_deref()
+                .map(|id| default_block_id(id, "reasoning"))
+        } else {
+            block_id.map(str::to_owned).or_else(|| {
+                content_event
+                    .then(|| {
+                        turn_id
+                            .as_deref()
+                            .map(|id| default_block_id(id, "assistant"))
+                    })
+                    .flatten()
+            })
+        };
         let event = match source {
             ProviderEvent::ResponseCreated { response_id, model } => ViewEventKind::TurnStarted {
                 response_id: response_id.clone(),
                 model: model.clone(),
             },
             ProviderEvent::TextDelta { delta } => ViewEventKind::TextDelta {
+                delta: delta.clone(),
+            },
+            ProviderEvent::ReasoningDelta { delta } => ViewEventKind::ReasoningDelta {
                 delta: delta.clone(),
             },
             ProviderEvent::TextDone { text } => ViewEventKind::Block {
@@ -831,6 +1011,9 @@ pub struct ViewEventBuffer {
     bytes: usize,
     dropped: u64,
     events: VecDeque<ViewEvent>,
+    terminal_turns: HashSet<String>,
+    terminal_order: VecDeque<String>,
+    closed: bool,
 }
 
 impl ViewEventBuffer {
@@ -842,6 +1025,9 @@ impl ViewEventBuffer {
             bytes: 0,
             dropped: 0,
             events: VecDeque::new(),
+            terminal_turns: HashSet::new(),
+            terminal_order: VecDeque::new(),
+            closed: false,
         }
     }
 
@@ -888,10 +1074,20 @@ impl ViewEventBuffer {
 
     pub fn append(&mut self, event: ViewEvent) -> Result<(), ViewModelError> {
         event.validate()?;
+        if self.closed {
+            return Err(ViewModelError::StreamClosed);
+        }
         if event.sequence != self.next_sequence {
             return Err(ViewModelError::SequenceDiscontinuity {
                 expected: self.next_sequence,
                 actual: event.sequence,
+            });
+        }
+        if let Some(turn_id) = event.turn_id.as_deref()
+            && self.terminal_turns.contains(turn_id)
+        {
+            return Err(ViewModelError::TerminalTurn {
+                turn_id: turn_id.to_owned(),
             });
         }
         let encoded = event.encoded_len()?;
@@ -899,6 +1095,24 @@ impl ViewEventBuffer {
             return Err(ViewModelError::EventTooLarge {
                 max: self.max_bytes,
             });
+        }
+        if matches!(
+            event.event,
+            ViewEventKind::TurnCompleted { .. }
+                | ViewEventKind::TurnFailed { .. }
+                | ViewEventKind::TurnCancelled { .. }
+        ) && let Some(turn_id) = event.turn_id.as_deref()
+            && self.terminal_turns.insert(turn_id.to_owned())
+        {
+            self.terminal_order.push_back(turn_id.to_owned());
+            while self.terminal_order.len() > MAX_TERMINAL_TURNS {
+                if let Some(evicted) = self.terminal_order.pop_front() {
+                    self.terminal_turns.remove(&evicted);
+                }
+            }
+        }
+        if matches!(event.event, ViewEventKind::Closed) {
+            self.closed = true;
         }
         self.next_sequence = self
             .next_sequence
