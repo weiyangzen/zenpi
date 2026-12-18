@@ -423,3 +423,36 @@ python3 tools/check_modes.py &&
 | Tailscale（how-tailscale-works、how-nat-traversal-works、key management、DERP、tsnet、Headscale） | §3.1 中的身份、控制面、连通性和拨号决策；ZE-515、ZE-516；§7.2 的网络取舍 |
 | iroh 1.x 实测（新增约 137 个 crate、需要 tokio、体积约 +45%）以及 webrtc-rs、boringtun、libp2p 评估 | §3.1 的连通性分层、§7.2 |
 | 移动端 agent 交互（Happy、Claude Code Remote Control、Codex 移动版、Omnara、Copilot、VibeTunnel、Blink、Termux） | §3.2、ZE-530..535、ZE-544、ZE-591 |
+
+## v3 Synergy Addendum (Unfreezing §7.1)
+
+> **Governance Item**: `ZPM-001` (`zenkit-labs-zenpi-synergy-v3`, parent `../zenterm/blueprints/00_Master_Blueprint.md#MST-020`)
+> **Historical Authority Preserved**: All A-block and B-block `[x]` items, handoff receipts (`Docs/quality/ze/`), and baseline commit `6cbc61d9` remain authoritative and unmodified. This addendum introduces no `ZE-*` checkboxes and governs `v0.2.0` synergy work strictly through the lower-stack blueprint manifest.
+
+### Authoritative v3 Synergy References
+
+| Reference | Locator | Pinned Revision / Baseline |
+|---|---|---|
+| Zenpi v3 Synergy Spec | `blueprints/ZENPI_V3_SYNERGY_SPEC.md` (`C-ZPI-V3-SYNERGY-SPEC`) | `2026-12-19` |
+| Local Blueprint Stack Manifest | `blueprints/blueprint_stack.json` (`zenkit-labs-zenpi-synergy-v3`) | `b3ehive-blueprint-stack/v1` |
+| Parent Federated Master Entry | `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` (`C-ZT-V180-ZENPI-SYNERGY-SPEC`) | `0db6579d1` |
+| Upstream `pi` 1:1 Learn-Back Reference | `../pi-mono` / `../pi-agent` (`C-PI-MONO-REF`) | `bbb61e34a` |
+| `G-LOAD(2000)` Headless RSS Baseline | `Docs/quality/load/g-load-2000.json` | `5.78 MiB` p99 idle RSS (`pass: true`) |
+
+### Unfrozen §7.1 Scope (Under v3 Synergy Governance)
+
+Effective with `ZPM-001`, the following §7.1 modules are unfrozen for bounded `zenpi v0.2.0` synergy work under `src/synergy` (platform), `src/tui` (TUI leaf), and `src/ssh` (SSH/ops leaf):
+
+1. **BentoBox & Layout Engine (`src/layout.rs`)**: Freeform split-tree BentoBox mode and the 5 responsive presets (`Project`, `Goal`, `Learn`, `Review`, `Session`), unified under shared `BentoLayoutSpec` v1 (`ZPP-001`, `ZPT-002`).
+2. **Multi-Project / Worktree Tabs (`src/project_workspace.rs`, `src/directory_picker.rs`, `src/worktree/`)**: 2-row L1 Workspace / L2 Page+Worktree chrome with inline rename, focus-ring pane headers, and SSH workspace bindings (`ZPT-001`, `ZPT-004`, `ZPO-001..003`).
+3. **PTY Shell (`src/pty_shell.rs`)**: Remediation of the §7.1 known defects (master fd `CLOEXEC`, fork-safe environment setup without `putenv`, and full process-group `SIGHUP`/`SIGTERM`) plus durable supervisor recovery (`ZPP-004`).
+
+Modules not listed above remain governed by §7.1/§7.2. The `vendor/crossterm` patch in `Cargo.toml` (upstream issues `#1126` and `#1142`) **remains preserved**.
+
+### Pinned `G-LOAD(2000)` Non-Regression Baseline
+
+Measured in `Docs/quality/load/g-load-2000.json` (`agents: 2000`, `cores: 20`, `latency_ms: 200`, `pass: true`):
+
+- Idle RSS p99: **`5.78 MiB`** (total `11.045 GiB`); v3 synergy release gate ceiling (`ZPM-003`): **`<= 6.5 MiB`** p99.
+- Idle CPU: `0.351` cores; waiting-provider CPU: `0.223` cores; idle wakeups p99: `1.7 /s`.
+- Threads max: `3` (idle) / `4` (waiting); fds max: `4` (idle) / `5` (waiting); task success rate: `1.0`; round overhead p99: `49.9 ms`.

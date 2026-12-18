@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 pub use imp::{PtyShell, key_bytes};
+#[cfg(unix)]
+pub(crate) use imp::{current_euid, peer_uid};
 
 #[cfg(not(unix))]
 pub use fallback::{PtyShell, key_bytes};
@@ -27,13 +29,17 @@ mod imp {
     use std::{
         ffi::CString,
         fmt, io,
-        os::{fd::RawFd, unix::ffi::OsStrExt},
+        os::{
+            fd::RawFd,
+            unix::{ffi::OsStrExt, fs::PermissionsExt},
+        },
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, Ordering},
             mpsc::{self, Receiver, SyncSender, TrySendError},
         },
         thread::JoinHandle,
+        time::{Duration, Instant},
     };
     use unicode_width::UnicodeWidthChar;
 
@@ -44,6 +50,10 @@ mod imp {
     const OUTPUT_QUEUE_CHUNKS: usize = 32;
     const PUMP_CHUNKS: usize = 8;
     const MAX_ESCAPE_BYTES: usize = 4096;
+    const TEARDOWN_GRACE: Duration = Duration::from_millis(200);
+    const TEARDOWN_POLL: Duration = Duration::from_millis(5);
+    #[cfg(target_os = "macos")]
+    const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
 
     enum DiscardEscape {
         Csi,
@@ -446,7 +456,15 @@ mod imp {
         }
         let mut status = 0;
         // Reap only this owned child, and never signal its PID after reaping.
-        let result = unsafe { libc::waitpid(inner.child, &mut status, libc::WNOHANG) };
+        let result = loop {
+            // SAFETY: `inner.child` is owned and unreaped (`!inner.exited`);
+            // `status` is valid writable stack storage.
+            let rc = unsafe { libc::waitpid(inner.child, &mut status, libc::WNOHANG) };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
         if result == inner.child
             || result < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
         {
@@ -455,6 +473,252 @@ mod imp {
             inner.input.clear();
         }
         !inner.exited
+    }
+
+    fn set_cloexec(fd: RawFd) -> io::Result<()> {
+        // SAFETY: `fd` is an open descriptor owned by this call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: `fd` is open and `flags` was returned by `F_GETFD`.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn open_pty_master() -> io::Result<RawFd> {
+        // SAFETY: `posix_openpt` returns a fresh owned fd or -1.
+        let mut master =
+            unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            // Some platforms reject O_CLOEXEC in `posix_openpt`; retry and set FD_CLOEXEC below.
+            // SAFETY: `posix_openpt` returns a fresh owned fd or -1.
+            master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        }
+        if master < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Err(error) = set_cloexec(master) {
+            // SAFETY: `master` is uniquely owned here and not yet shared.
+            unsafe {
+                libc::close(master);
+            }
+            return Err(error);
+        }
+        Ok(master)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pty_slave_name(master: RawFd) -> io::Result<CString> {
+        let mut buffer = [0u8; 128];
+        // SAFETY: `master` is an unlocked PTY master owned by this call and
+        // `buffer` provides the 128 bytes required by macOS `TIOCPTYGNAME`.
+        if unsafe { libc::ioctl(master, TIOCPTYGNAME, buffer.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let nul = buffer
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated PTY name"))?;
+        CString::new(&buffer[..nul])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid PTY slave name"))
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "illumos"
+    ))]
+    fn pty_slave_name(master: RawFd) -> io::Result<CString> {
+        let mut buffer = [0u8; 256];
+        // SAFETY: `master` is an unlocked PTY master and `buffer` is valid writable
+        // storage of `buffer.len()` bytes for reentrant `ptsname_r`.
+        let rc = unsafe { libc::ptsname_r(master, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if rc != 0 {
+            let error = if rc > 0 {
+                io::Error::from_raw_os_error(rc)
+            } else {
+                io::Error::last_os_error()
+            };
+            return Err(error);
+        }
+        let nul = buffer
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated PTY name"))?;
+        CString::new(&buffer[..nul])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid PTY slave name"))
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "illumos"
+    )))]
+    fn pty_slave_name(master: RawFd) -> io::Result<CString> {
+        use std::ffi::CStr;
+        static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = PTSNAME_LOCK
+            .lock()
+            .map_err(|_| io::Error::other("ptsname lock unavailable"))?;
+        // SAFETY: `master` is unlocked and access to the non-reentrant `ptsname`
+        // static buffer is serialized by `PTSNAME_LOCK` until copied into `CString`.
+        let name = unsafe { libc::ptsname(master) };
+        if name.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `name` is non-null and NUL-terminated while `PTSNAME_LOCK` is held.
+        Ok(unsafe { CStr::from_ptr(name) }.to_owned())
+    }
+
+    fn resolve_shell_path(shell: &str) -> io::Result<PathBuf> {
+        if shell.contains('/') {
+            return Ok(PathBuf::from(shell));
+        }
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(shell);
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("shell `{shell}` not found in PATH"),
+        ))
+    }
+
+    fn build_exec_env() -> (Vec<CString>, Vec<*const libc::c_char>) {
+        let mut entries = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            if key.as_bytes() == b"TERM" {
+                continue;
+            }
+            let mut kv = Vec::with_capacity(key.len() + 1 + value.len());
+            kv.extend_from_slice(key.as_bytes());
+            kv.push(b'=');
+            kv.extend_from_slice(value.as_bytes());
+            if let Ok(entry) = CString::new(kv) {
+                entries.push(entry);
+            }
+        }
+        entries.push(CString::new("TERM=xterm-256color").expect("static TERM"));
+        let mut ptrs = Vec::with_capacity(entries.len() + 1);
+        for entry in &entries {
+            ptrs.push(entry.as_ptr());
+        }
+        ptrs.push(std::ptr::null());
+        (entries, ptrs)
+    }
+
+    fn signal_group_or_child(child: libc::pid_t, signal: libc::c_int) {
+        if child > 1 {
+            // SAFETY: `child > 1`, so `-child < -1` targets only the child's
+            // dedicated process group created by `setsid()`, never self or all.
+            let rc = unsafe { libc::kill(-child, signal) };
+            if rc == 0 {
+                return;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return;
+            }
+        }
+        if child > 0 {
+            // Fallback if the child has not yet called `setsid()`.
+            // SAFETY: `child > 0` is an unreaped child owned by `Inner`.
+            unsafe {
+                libc::kill(child, signal);
+            }
+        }
+    }
+
+    /// Return the effective UID of the current process.
+    pub(crate) fn current_euid() -> u32 {
+        // SAFETY: `geteuid` takes no pointers and cannot fail.
+        unsafe { libc::geteuid() as u32 }
+    }
+
+    /// Query the peer effective UID of a connected Unix domain socket.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    pub(crate) fn peer_uid(fd: RawFd) -> io::Result<u32> {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: `fd` is an open connected Unix socket owned by the caller;
+        // `euid` and `egid` are valid writable stack variables.
+        let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(euid as u32)
+    }
+
+    /// Query the peer effective UID of a connected Unix domain socket.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn peer_uid(fd: RawFd) -> io::Result<u32> {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `fd` is an open connected Unix socket owned by the caller;
+        // `cred` and `len` match `SO_PEERCRED`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated SO_PEERCRED payload",
+            ));
+        }
+        Ok(cred.uid as u32)
+    }
+
+    /// Fail-closed peer UID query on Unix targets without `getpeereid`/`SO_PEERCRED`.
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    pub(crate) fn peer_uid(_fd: RawFd) -> io::Result<u32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer credential inspection is unavailable on this platform",
+        ))
     }
 
     /// Best-effort flush of buffered input. EAGAIN keeps the remainder queued.
@@ -517,65 +781,88 @@ mod imp {
             use sha2::{Digest, Sha256};
             let instance_id = format!("{:x}", Sha256::digest(nonce));
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-            let shell_c = CString::new(shell.clone())
+            let shell_path = resolve_shell_path(&shell)?;
+            let shell_c = CString::new(shell_path.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid $SHELL"))?;
             let cwd_c = CString::new(cwd.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid cwd"))?;
-            let term_c = CString::new("TERM=xterm-256color").expect("static TERM");
+            // Pre-build argv and env arrays before `fork()` so the child performs
+            // zero heap allocations and never calls non-async-signal-safe `putenv`.
+            let argv = [shell_c.as_ptr(), std::ptr::null()];
+            let (env_entries, env_ptrs) = build_exec_env();
+            let _keep_env_alive = &env_entries;
 
-            // SAFETY: `posix_openpt` returns an owned fd or -1.
-            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
-            if master < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `master` is an open PTY master.
+            let master = open_pty_master()?;
+            // SAFETY: `master` is an open PTY master uniquely owned here.
             if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
                 let error = io::Error::last_os_error();
+                // SAFETY: `master` is uniquely owned here and not yet shared.
                 unsafe { libc::close(master) };
                 return Err(error);
             }
-            // SAFETY: `master` is unlocked; `ptsname` returns a libc-owned buffer
-            // that stays valid until the next `ptsname` call.
-            let slave_name = unsafe { libc::ptsname(master) };
-            if slave_name.is_null() {
-                let error = io::Error::last_os_error();
-                unsafe { libc::close(master) };
-                return Err(error);
-            }
+            let slave_name_c = match pty_slave_name(master) {
+                Ok(name) => name,
+                Err(error) => {
+                    // SAFETY: `master` is uniquely owned here and not yet shared.
+                    unsafe { libc::close(master) };
+                    return Err(error);
+                }
+            };
 
-            // Fork before allocating further state so the child only uses
-            // async-signal-safe calls before `execvp`.
-            // SAFETY: called in a normal multi-threaded process, not mid-signal.
+            // Fork only after all strings and pointer arrays are ready so the
+            // child executes exclusively async-signal-safe calls before `execve`.
+            // SAFETY: called in normal process context (not a signal handler).
             let pid = unsafe { libc::fork() };
             if pid < 0 {
                 let error = io::Error::last_os_error();
+                // SAFETY: `fork` failed, so `master` remains uniquely owned here.
                 unsafe { libc::close(master) };
                 return Err(error);
             }
             if pid == 0 {
-                // Child: attach the controlling terminal and replace the image.
+                // SAFETY: child executes async-signal-safe setup calls using
+                // pre-allocated NUL-terminated buffers and pointer arrays, then
+                // replaces its image via `execve` or terminates via `_exit`.
                 unsafe {
                     libc::setsid();
-                    let slave = libc::open(slave_name, libc::O_RDWR);
+                    let mut slave =
+                        libc::open(slave_name_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+                    if slave < 0 {
+                        slave = libc::open(slave_name_c.as_ptr(), libc::O_RDWR);
+                    }
                     if slave < 0 {
                         libc::_exit(127);
                     }
+                    let fd_flags = libc::fcntl(slave, libc::F_GETFD);
+                    if fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) == 0 {
+                        libc::fcntl(slave, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    }
                     libc::ioctl(slave, libc::TIOCSCTTY as libc::c_ulong, 0);
-                    libc::dup2(slave, 0);
-                    libc::dup2(slave, 1);
-                    libc::dup2(slave, 2);
-                    if slave > 2 {
+                    if slave != 0 {
+                        libc::dup2(slave, 0);
+                    }
+                    if slave != 1 {
+                        libc::dup2(slave, 1);
+                    }
+                    if slave != 2 {
+                        libc::dup2(slave, 2);
+                    }
+                    if slave <= 2 {
+                        // `dup2(fd, fd)` is a no-op and preserves FD_CLOEXEC.
+                        let stdio_flags = libc::fcntl(slave, libc::F_GETFD);
+                        if stdio_flags >= 0 {
+                            libc::fcntl(slave, libc::F_SETFD, stdio_flags & !libc::FD_CLOEXEC);
+                        }
+                    } else {
                         libc::close(slave);
                     }
                     libc::close(master);
-                    libc::chdir(cwd_c.as_ptr());
-                    libc::putenv(term_c.into_raw());
-                    let argument = shell_c.as_ptr() as *const libc::c_char;
-                    let argv = [argument, std::ptr::null()];
-                    libc::execvp(shell_c.as_ptr(), argv.as_ptr());
+                    let _ = libc::chdir(cwd_c.as_ptr());
+                    libc::execve(shell_c.as_ptr(), argv.as_ptr(), env_ptrs.as_ptr());
                     libc::_exit(127);
                 }
             }
+            let _ = _keep_env_alive;
 
             // SAFETY: setting O_NONBLOCK on a master fd this process owns.
             unsafe {
@@ -839,13 +1126,30 @@ mod imp {
             // A slave descendant may keep the master readable/EAGAIN after the
             // shell exits. Stop the nonblocking reader before joining it.
             self.reader_stop.store(true, Ordering::Release);
-            // SAFETY: `child` is this shell; the master stays open until join.
-            unsafe {
+            if running(self) {
+                signal_group_or_child(self.child, libc::SIGHUP);
+                signal_group_or_child(self.child, libc::SIGTERM);
+                let deadline = Instant::now() + TEARDOWN_GRACE;
+                while Instant::now() < deadline {
+                    if !running(self) {
+                        break;
+                    }
+                    std::thread::sleep(TEARDOWN_POLL);
+                }
                 if running(self) {
-                    libc::kill(self.child, libc::SIGHUP);
-                    libc::kill(self.child, libc::SIGKILL);
+                    signal_group_or_child(self.child, libc::SIGKILL);
                     let mut status = 0;
-                    libc::waitpid(self.child, &mut status, 0);
+                    loop {
+                        // SAFETY: `self.child` is still unreaped and owned by `Inner`;
+                        // `status` is valid writable stack storage.
+                        let rc = unsafe { libc::waitpid(self.child, &mut status, 0) };
+                        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.exited = true;
                 }
             }
             if let Some(reader) = self.reader.take() {
@@ -1011,6 +1315,101 @@ mod imp {
                 );
             }
             assert!(inner.rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn spawned_master_has_cloexec_and_pre_fork_term_env() {
+            let root = tempfile::tempdir().unwrap();
+            let mut shell = PtyShell::spawn(root.path().to_path_buf()).unwrap();
+            let master = shell.inner.lock().unwrap().master;
+            // SAFETY: `master` is open while `shell` is alive.
+            let fd_flags = unsafe { libc::fcntl(master, libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed");
+            assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "master missing FD_CLOEXEC");
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            shell.write_input(b"echo TERM_VAL=$TERM\r");
+            let mut text = String::new();
+            while Instant::now() < deadline {
+                shell.pump();
+                text = shell.content(200);
+                if text.contains("TERM_VAL=xterm-256color") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                text.contains("TERM_VAL=xterm-256color"),
+                "missing TERM in shell output: {text:?}"
+            );
+        }
+
+        #[test]
+        fn drop_tears_down_process_group_after_grace_period() {
+            let root = tempfile::tempdir().unwrap();
+            let mut shell = PtyShell::spawn(root.path().to_path_buf()).unwrap();
+            let leader_pid = shell.inner.lock().unwrap().child;
+            shell.write_input(
+                b"exec /bin/sh -c 'trap \"\" HUP TERM; sleep 60 & echo BG_PID=$!; wait'\r",
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut bg_pid = None;
+            while Instant::now() < deadline {
+                shell.pump();
+                let text = shell.content(200);
+                for after in text.split("BG_PID=").skip(1) {
+                    let digits: String =
+                        after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                    if let Ok(pid) = digits.parse::<libc::pid_t>()
+                        && pid > 1
+                    {
+                        bg_pid = Some(pid);
+                        break;
+                    }
+                }
+                if bg_pid.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let bg_pid = bg_pid.expect("background descendant PID not observed");
+            let started = Instant::now();
+            drop(shell);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "teardown exceeded bound: {:?}",
+                started.elapsed()
+            );
+
+            // Wait briefly for the kernel to reap the killed background process.
+            let reap_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: signal 0 only probes process existence.
+                let leader_rc = unsafe { libc::kill(leader_pid, 0) };
+                let leader_err = io::Error::last_os_error().raw_os_error();
+                // SAFETY: signal 0 only probes process existence.
+                let bg_rc = unsafe { libc::kill(bg_pid, 0) };
+                let bg_err = io::Error::last_os_error().raw_os_error();
+                let leader_gone = leader_rc != 0 && leader_err == Some(libc::ESRCH);
+                let bg_gone = bg_rc != 0 && bg_err == Some(libc::ESRCH);
+                if leader_gone && bg_gone {
+                    break;
+                }
+                if Instant::now() >= reap_deadline {
+                    panic!(
+                        "process group leaked after Drop: leader_gone={leader_gone}, bg_gone={bg_gone}"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn peer_uid_matches_current_euid_on_unix_stream_pair() {
+            use std::os::{fd::AsRawFd, unix::net::UnixStream};
+            let (left, _right) = UnixStream::pair().unwrap();
+            let uid = peer_uid(left.as_raw_fd()).unwrap();
+            assert_eq!(uid, current_euid());
         }
     }
 }

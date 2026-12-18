@@ -1246,6 +1246,7 @@ impl SessionStore {
             // Same-directory hard_link is an atomic create-if-absent publication.
             // It cannot overwrite a destination that appeared after preflight.
             fs::hard_link(&staging, destination)?;
+            sync_parent_directory(destination)?;
             fork.path = destination.to_path_buf();
             Ok(fork)
         })();

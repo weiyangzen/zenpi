@@ -80,14 +80,19 @@ usage, and Codex gateways that insert NUL padding. Chat Completions remains an
 explicit compatibility adapter. `--backend echo` exists only in builds made
 with `--features dev-fixtures`; normal release binaries cannot use the mock.
 
-**Status.** The single authority is
-[`Docs/Zenpi_Execution_Blueprint_v2.md`](Docs/Zenpi_Execution_Blueprint_v2.md);
-only its `[x]` items are claimed, and its §7.1 lists the frozen modules
-(BentoBox panes, multi-project/worktree tabs, the PTY shell pane, b3ehive
-orchestration domains) that are kept as-is. The quality gate is G-RUST (fmt,
-clippy `-D warnings` for default and `--all-features`) plus the task suites
-(`tests/tasks.rs`, `tests/tasks_headless.rs`, `tests/tui_task.rs`).
-`python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless
+**Status (`v0.2.0` v3 Synergy).** In addition to the preserved v2 authority
+([`Docs/Zenpi_Execution_Blueprint_v2.md`](Docs/Zenpi_Execution_Blueprint_v2.md),
+whose §7.1 BentoBox, Multi-Project/Worktree Tabs, and PTY Shell are now unfrozen
+via the v3 Synergy Addendum), the active cross-project blueprint stack is
+[`blueprints/00_Zenpi_Master_Blueprint.md`](blueprints/00_Zenpi_Master_Blueprint.md)
+(linked upward to `../zenterm/blueprints/00_Master_Blueprint.md#MST-020`).
+New in `v0.2.0`:
+- **TUI Craft & Dual BentoBox** (`src/tui/{theme,chrome,bento,dashboard}.rs`): TrueColor/256-color `zenterm` `DesignTokens`, sleek 2-row L1/L2 chrome with inline rename & click-vs-drag guard, Freeform + Preset (`Project`/`Goal`/`Learn`/`Review`/`Session`) dual BentoBox, and Headless Agent Dashboard + Unicode Sugiyama DAG.
+- **Hardened SSH & Scene Recovery** (`src/ssh/` + `src/synergy/durable.rs`): `~/.ssh/config` `Include`/`ProxyJump`, fail-closed `known_hosts` TOFU/MITM (incl. hashed entries), SFTP read, non-blocking exponential-backoff auto-reconnect, `512 KiB` PTY ring + `0700`/`0600` UDS supervisor, and `from_sequence` lossless scene recovery.
+- **Synergy CLI & Interop**: `zenpi layout export [preset]`, `zenpi layout import <file>`, `zenpi dag snapshot [--project <dir>] [--json]`, `zenpi ssh attach <target>`, `zenpi ssh recover <checkpoint.json>`.
+- **Owned Rust `pi` Kernel Parity**: pinned 1:1 learn-back parity tests against `../pi-mono` (`bbb61e34a`) via `tests/pi_kernel_parity.rs`.
+
+Quality gates: `G-RUST` (fmt, clippy `-D warnings` for default and `--all-features`, `cargo test`), `tests/tui_synergy_golden.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, and `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`). `python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless
 agents against a scripted provider; the measured report is
 `Docs/quality/load/g-load-2000.json` (idle RSS p99 5.8 MiB, all-waiting CPU
 0.22 cores, per-round overhead p99 50 ms on one 20-core Mac). Android pairing

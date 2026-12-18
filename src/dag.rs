@@ -133,6 +133,17 @@ impl DagRelation {
         }
     }
 
+    /// Map a local DAG neighbour relation to its cross-project graph edge kind.
+    pub const fn edge_kind(self) -> crate::synergy::agent_graph::AgentEdgeKind {
+        use crate::synergy::agent_graph::AgentEdgeKind;
+        match self {
+            Self::Parent | Self::Child => AgentEdgeKind::Spawn,
+            Self::Grandparent => AgentEdgeKind::DependsOn,
+            Self::Sibling => AgentEdgeKind::SharedGoal,
+            Self::All => AgentEdgeKind::Handoff,
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "parent" => Some(Self::Parent),
@@ -616,6 +627,23 @@ impl DagStore {
         unfinished.sort();
         unfinished.dedup();
         Ok((unfinished.is_empty(), unfinished))
+    }
+
+    /// Export the live store (nodes, parent/child spawn links, and mailbox
+    /// handoffs) as a schema-v1 [`crate::synergy::agent_graph::AgentGraphSnapshot`].
+    pub fn to_agent_graph_snapshot(
+        &self,
+        project_root: &Path,
+    ) -> Result<crate::synergy::agent_graph::AgentGraphSnapshot, String> {
+        let state = self.read_locked()?;
+        let nodes: Vec<DagNode> = state.nodes.into_values().collect();
+        let root_str = project_root.display().to_string();
+        Ok(crate::synergy::agent_graph::from_dag_store(
+            &nodes,
+            &state.messages,
+            &root_str,
+            now_ms(),
+        ))
     }
 }
 

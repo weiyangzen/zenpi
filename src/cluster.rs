@@ -28,6 +28,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::net_probe::{DeviceClass, HostResources, LanHost, LanSnapshot, NetCredentials};
+use crate::security::{child_environment, redact_text};
+use crate::ssh::reconnect::HostReconnectSnapshot;
+use crate::ssh::transport::{SshInvocationOptions, build_ssh_argv};
+use crate::ssh::{SshConfig, ssh_word_safe};
+use crate::synergy::agent_graph::{
+    AGENT_GRAPH_SCHEMA_VERSION, AgentEdgeDto, AgentEdgeKind, AgentGraphSnapshot, AgentKind,
+    AgentNodeDto, AgentRuntimeMode, AgentStatus, MAX_GRAPH_EDGES, MAX_GRAPH_NODES,
+};
+use crate::synergy::{ConnectionPhase, RemoteHostSummary};
 
 /// Largest number of LAN hosts a cluster may retain.
 pub const MAX_CLUSTER_HOSTS: usize = 256;
@@ -872,35 +881,50 @@ impl SshDispatchBackend {
         )
     }
 
-    fn ssh_argv(&self, host: &str, command: &str) -> Vec<String> {
-        vec![
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            "ConnectTimeout=5".into(),
-            host.to_owned(),
-            command.to_owned(),
-        ]
-    }
-
-    fn run_ssh(&self, host: &str, command: &str) -> Result<std::process::Output, String> {
+    /// Build a hardened argv-only OpenSSH invocation using `crate::ssh`
+    /// (`StrictHostKeyChecking=yes`, `BatchMode=yes`, `ForwardAgent=no`,
+    /// keepalive options, `--` delimiter, and `ssh_word_safe` host validation).
+    pub fn hardened_ssh_argv(&self, host: &str, command: &str) -> Result<Vec<String>, String> {
         if !crate::net_probe::is_lan_address(host) {
             return Err(format!("refusing non-LAN host {host}"));
         }
-        std::process::Command::new("ssh")
-            .args(self.ssh_argv(host, command))
+        if !ssh_word_safe(host) {
+            return Err(format!("refusing disallowed ssh host {host}"));
+        }
+        if command.is_empty() || command.chars().any(char::is_control) {
+            return Err("refusing empty or control-character remote command".to_owned());
+        }
+        let resolved = SshConfig::default().resolve(host);
+        let opts = SshInvocationOptions::default();
+        let mut argv = build_ssh_argv(&resolved, &opts, None).map_err(|err| err.to_string())?;
+        argv.push(command.to_owned());
+        Ok(argv)
+    }
+
+    fn run_ssh(&self, host: &str, command: &str) -> Result<std::process::Output, String> {
+        let argv = self.hardened_ssh_argv(host, command)?;
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .envs(child_environment())
             .output()
-            .map_err(|error| format!("ssh {host}: {error}"))
+            .map_err(|error| format!("ssh {host}: {}", redact_text(&error.to_string(), &[])))
     }
 }
 
 impl DispatchBackend for SshDispatchBackend {
     fn spawn_worker(&self, host: &str, spec: &WorkerSpec) -> Result<RemoteWorker, String> {
+        if !ssh_word_safe(&self.binary) {
+            return Err("disallowed remote binary name".to_owned());
+        }
         let remote_id = format!(
             "{}-{}",
             sanitize_label(&spec.name),
             truncate_message(&spec.session_id).replace(['/', ' '], "_")
         );
+        if !ssh_word_safe(&remote_id) {
+            return Err("disallowed remote worker id".to_owned());
+        }
         let command = self.remote_command(spec, &remote_id);
         let output = self.run_ssh(host, &command)?;
         if !output.status.success() {
@@ -1025,4 +1049,468 @@ pub fn cluster_resource_bus(
         bus = bus.with_cluster(cluster.bus_section());
     }
     bus
+}
+
+// ---------------------------------------------------------------------------
+// ZPO-003: reconnect-aware cluster health projections into `crate::synergy`
+// (`RemoteHostSummary` and `AgentGraphSnapshot` v1). Zero TUI dependencies and
+// zero credential material ever leave these helpers.
+// ---------------------------------------------------------------------------
+
+/// Reconnect-aware SSH health status attached to one cluster host IP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterHostHealth {
+    pub phase: ConnectionPhase,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub reconnect_attempt: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub mitm_alert: bool,
+}
+
+impl Default for ClusterHostHealth {
+    fn default() -> Self {
+        Self {
+            phase: ConnectionPhase::Disconnected,
+            rtt_ms: None,
+            reconnect_attempt: 0,
+            last_error: None,
+            mitm_alert: false,
+        }
+    }
+}
+
+impl ClusterHostHealth {
+    /// Derive health telemetry from a `HostReconnectMachine` snapshot.
+    pub fn from_reconnect_snapshot(snapshot: &HostReconnectSnapshot, rtt_ms: Option<u64>) -> Self {
+        let mitm_alert = snapshot.state.is_halted_for_mitm();
+        Self {
+            phase: if mitm_alert {
+                ConnectionPhase::HostKeyPrompt
+            } else {
+                snapshot.phase
+            },
+            rtt_ms: if matches!(snapshot.phase, ConnectionPhase::Connected) {
+                rtt_ms
+            } else {
+                None
+            },
+            reconnect_attempt: snapshot.attempt,
+            last_error: snapshot
+                .last_error
+                .as_deref()
+                .map(|e| truncate_message(&redact_text(e, &[]))),
+            mitm_alert,
+        }
+    }
+}
+
+/// Project a `ClusterSnapshot` plus per-host reconnect telemetry onto
+/// `crate::synergy::RemoteHostSummary` rows ready for `TuiDashboard`.
+pub fn to_remote_host_summaries(
+    cluster: &ClusterSnapshot,
+    health: &BTreeMap<String, ClusterHostHealth>,
+) -> Vec<RemoteHostSummary> {
+    cluster
+        .hosts
+        .iter()
+        .map(|host| {
+            let h = health.get(&host.ip);
+            let mitm_alert = h.is_some_and(|entry| entry.mitm_alert);
+            let phase = match h {
+                Some(_) if mitm_alert => ConnectionPhase::HostKeyPrompt,
+                Some(entry) => entry.phase,
+                None => ConnectionPhase::Disconnected,
+            };
+            let last_error = match (h.and_then(|entry| entry.last_error.as_deref()), mitm_alert) {
+                (Some(err), _) => Some(truncate_message(&redact_text(err, &[]))),
+                (None, true) => Some("MITM alert: host key changed or revoked".to_owned()),
+                (None, false) => None,
+            };
+            RemoteHostSummary {
+                id: host.ip.clone(),
+                alias: host.hostname.clone().unwrap_or_else(|| host.ip.clone()),
+                host: host.ip.clone(),
+                port: HOST_SSH_PORT,
+                user: String::new(),
+                phase,
+                latency_ms: h.and_then(|entry| entry.rtt_ms),
+                active_sessions: host.worker_count.min(u32::MAX as usize) as u32,
+                last_error,
+            }
+        })
+        .collect()
+}
+
+/// Publish cluster hosts and dispatched headless workers into
+/// `AgentGraphSnapshot` v1 (`RemoteSsh`, `Disconnected` on backoff, `Red` on
+/// MITM alert, and `Spawn`/`SharedGoal` edges linking workers to their
+/// controller and host).
+pub fn publish_cluster_to_agent_graph(
+    plane: &ClusterControlPlane,
+    health: &BTreeMap<String, ClusterHostHealth>,
+    controller_id: &str,
+    snapshot: &mut AgentGraphSnapshot,
+    generated_ms: u64,
+) {
+    snapshot.schema_version = AGENT_GRAPH_SCHEMA_VERSION;
+    snapshot.generated_ms = snapshot.generated_ms.max(generated_ms);
+
+    let mut agent_index: BTreeMap<String, usize> = snapshot
+        .agents
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.id.clone(), idx))
+        .collect();
+    let mut edge_index: BTreeMap<(String, String, AgentEdgeKind), usize> = snapshot
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(idx, edge)| ((edge.from.clone(), edge.to.clone(), edge.kind), idx))
+        .collect();
+
+    let cluster = plane.snapshot();
+    for host in &cluster.hosts {
+        let h = health.get(&host.ip);
+        let mitm = h.is_some_and(|entry| entry.mitm_alert);
+        let phase = match h {
+            Some(_) if mitm => ConnectionPhase::HostKeyPrompt,
+            Some(entry) => entry.phase,
+            None => ConnectionPhase::Disconnected,
+        };
+        let status = if mitm {
+            AgentStatus::Red
+        } else {
+            match phase {
+                ConnectionPhase::Connected if plane.host_worker_count(&host.ip) > 0 => {
+                    AgentStatus::Running
+                }
+                ConnectionPhase::Connected => AgentStatus::Idle,
+                ConnectionPhase::HostKeyPrompt => AgentStatus::WaitingApproval,
+                ConnectionPhase::Disconnected
+                | ConnectionPhase::Connecting
+                | ConnectionPhase::Handshaking
+                | ConnectionPhase::Reconnecting { .. }
+                | ConnectionPhase::Failed => AgentStatus::Disconnected,
+            }
+        };
+        let summary = format_cluster_host_summary(h, phase, mitm);
+        let node = AgentNodeDto {
+            id: cluster_host_node_id(&host.ip),
+            label: host.hostname.clone().unwrap_or_else(|| host.ip.clone()),
+            kind: AgentKind::Shell,
+            runtime_mode: AgentRuntimeMode::RemoteSsh,
+            host: host.ip.clone(),
+            cwd: String::new(),
+            worktree: "main".to_owned(),
+            status,
+            summary,
+            attention: u32::from(mitm),
+            heartbeat_ms: generated_ms,
+            session_ref: None,
+            block_id: None,
+        };
+        upsert_cluster_node(&mut snapshot.agents, &mut agent_index, node);
+    }
+
+    if plane.workers().next().is_some() && !agent_index.contains_key(controller_id) {
+        let controller = AgentNodeDto {
+            id: controller_id.to_owned(),
+            label: controller_id.to_owned(),
+            kind: AgentKind::ZenpiHeadless,
+            runtime_mode: AgentRuntimeMode::Headless,
+            host: "local".to_owned(),
+            cwd: snapshot.project_root.clone(),
+            worktree: "main".to_owned(),
+            status: AgentStatus::Running,
+            summary: "cluster control plane".to_owned(),
+            attention: 0,
+            heartbeat_ms: generated_ms,
+            session_ref: None,
+            block_id: None,
+        };
+        upsert_cluster_node(&mut snapshot.agents, &mut agent_index, controller);
+    }
+
+    for worker in plane.workers() {
+        let h = health.get(&worker.host);
+        let mitm = h.is_some_and(|entry| entry.mitm_alert);
+        let connected = !mitm && h.is_some_and(|entry| entry.phase == ConnectionPhase::Connected);
+        let status = if mitm {
+            AgentStatus::Red
+        } else if !connected && !worker.state.is_terminal() {
+            AgentStatus::Disconnected
+        } else {
+            match worker.state {
+                WorkerState::Pending | WorkerState::Running | WorkerState::Reclaiming => {
+                    AgentStatus::Running
+                }
+                WorkerState::Reclaimed => AgentStatus::Green,
+                WorkerState::Failed | WorkerState::Rejected => AgentStatus::Red,
+            }
+        };
+        let summary = if mitm {
+            "MITM alert: host key changed or revoked".to_owned()
+        } else if let Some(msg) = &worker.message {
+            truncate_message(&redact_text(msg, &[]))
+        } else if !connected && !worker.state.is_terminal() {
+            format_cluster_host_summary(
+                h,
+                h.map_or(ConnectionPhase::Disconnected, |x| x.phase),
+                false,
+            )
+        } else {
+            worker.state.label().to_owned()
+        };
+        let node = AgentNodeDto {
+            id: worker.id.clone(),
+            label: worker.spec.name.clone(),
+            kind: AgentKind::ZenpiHeadless,
+            runtime_mode: AgentRuntimeMode::RemoteSsh,
+            host: worker.host.clone(),
+            cwd: String::new(),
+            worktree: "main".to_owned(),
+            status,
+            summary,
+            attention: u32::from(status == AgentStatus::Red),
+            heartbeat_ms: generated_ms,
+            session_ref: Some(worker.spec.session_id.clone()),
+            block_id: None,
+        };
+        upsert_cluster_node(&mut snapshot.agents, &mut agent_index, node);
+
+        let edge_label = if mitm {
+            format!("{} (mitm)", worker.host)
+        } else if let Some(entry) = h
+            && entry.reconnect_attempt > 0
+            && !connected
+        {
+            format!("{} (retry #{})", worker.host, entry.reconnect_attempt)
+        } else {
+            worker.host.clone()
+        };
+        upsert_cluster_edge(
+            &mut snapshot.edges,
+            &mut edge_index,
+            AgentEdgeDto {
+                from: controller_id.to_owned(),
+                to: worker.id.clone(),
+                kind: AgentEdgeKind::Spawn,
+                label: edge_label,
+                pending_messages: 0,
+            },
+        );
+        upsert_cluster_edge(
+            &mut snapshot.edges,
+            &mut edge_index,
+            AgentEdgeDto {
+                from: cluster_host_node_id(&worker.host),
+                to: worker.id.clone(),
+                kind: AgentEdgeKind::SharedGoal,
+                label: String::new(),
+                pending_messages: 0,
+            },
+        );
+    }
+}
+
+fn cluster_host_node_id(ip: &str) -> String {
+    format!("cluster-host:{ip}")
+}
+
+fn format_cluster_host_summary(
+    health: Option<&ClusterHostHealth>,
+    phase: ConnectionPhase,
+    mitm: bool,
+) -> String {
+    if mitm {
+        return health
+            .and_then(|h| h.last_error.as_deref())
+            .map(|e| truncate_message(&redact_text(e, &[])))
+            .unwrap_or_else(|| "MITM alert: host key changed or revoked".to_owned());
+    }
+    match phase {
+        ConnectionPhase::Connected => match health.and_then(|h| h.rtt_ms) {
+            Some(rtt) => format!("connected ({rtt}ms)"),
+            None => "connected".to_owned(),
+        },
+        ConnectionPhase::Reconnecting {
+            attempt,
+            next_retry_ms,
+        } => match health.and_then(|h| h.last_error.as_deref()) {
+            Some(err) => truncate_message(&redact_text(
+                &format!("backoff #{attempt} (next {next_retry_ms}ms): {err}"),
+                &[],
+            )),
+            None => format!("backoff #{attempt} (next {next_retry_ms}ms)"),
+        },
+        ConnectionPhase::Failed => health
+            .and_then(|h| h.last_error.as_deref())
+            .map(|err| truncate_message(&redact_text(&format!("failed: {err}"), &[])))
+            .unwrap_or_else(|| "failed".to_owned()),
+        ConnectionPhase::Disconnected => "disconnected".to_owned(),
+        ConnectionPhase::Connecting => "connecting".to_owned(),
+        ConnectionPhase::Handshaking => "handshaking".to_owned(),
+        ConnectionPhase::HostKeyPrompt => "host key confirmation required".to_owned(),
+    }
+}
+
+fn upsert_cluster_node(
+    agents: &mut Vec<AgentNodeDto>,
+    index: &mut BTreeMap<String, usize>,
+    node: AgentNodeDto,
+) {
+    if let Some(&idx) = index.get(&node.id) {
+        agents[idx] = node;
+    } else if agents.len() < MAX_GRAPH_NODES {
+        let idx = agents.len();
+        index.insert(node.id.clone(), idx);
+        agents.push(node);
+    }
+}
+
+fn upsert_cluster_edge(
+    edges: &mut Vec<AgentEdgeDto>,
+    index: &mut BTreeMap<(String, String, AgentEdgeKind), usize>,
+    edge: AgentEdgeDto,
+) {
+    let key = (edge.from.clone(), edge.to.clone(), edge.kind);
+    if let Some(&idx) = index.get(&key) {
+        edges[idx] = edge;
+    } else if edges.len() < MAX_GRAPH_EDGES {
+        let idx = edges.len();
+        index.insert(key, idx);
+        edges.push(edge);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net_probe::NetCredential;
+    use crate::synergy::agent_graph::partition_agent_graph;
+
+    struct StubBackend;
+
+    impl DispatchBackend for StubBackend {
+        fn spawn_worker(&self, host: &str, spec: &WorkerSpec) -> Result<RemoteWorker, String> {
+            Ok(RemoteWorker {
+                remote_id: format!("{}-{}", spec.name, spec.session_id),
+                host: host.to_owned(),
+                pid: 4242,
+            })
+        }
+
+        fn probe_worker(&self, _remote: &RemoteWorker) -> Result<WorkerProbe, String> {
+            Ok(WorkerProbe {
+                running: true,
+                cpu_percent: None,
+                rss_bytes: None,
+            })
+        }
+
+        fn reclaim_worker(&self, _remote: &RemoteWorker) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hardened_ssh_argv_rejects_non_lan_and_enforces_strict_options() {
+        let backend = SshDispatchBackend::default();
+        let argv = backend
+            .hardened_ssh_argv("10.0.0.55", "kill -0 123")
+            .unwrap();
+        assert_eq!(argv[0], "ssh");
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "StrictHostKeyChecking=yes"])
+        );
+        assert!(argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(argv.windows(2).any(|w| w == ["-o", "ForwardAgent=no"]));
+        assert!(argv.iter().any(|a| a == "--"));
+        assert_eq!(argv.last().unwrap(), "kill -0 123");
+        assert!(backend.hardened_ssh_argv("8.8.8.8", "kill -0 1").is_err());
+        assert!(
+            backend
+                .hardened_ssh_argv("10.0.0.55", "echo bad\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cluster_health_summaries_and_agent_graph_publish_cleanly() {
+        let mut plane = ClusterControlPlane::new(
+            NetCredentials::from_entries(vec![NetCredential::new("ops", "top-secret-pw")]),
+            ClusterAuthorization::from_entries(["10.0.0.55", "10.0.0.56"]),
+        );
+        let mut h1 = LanHost::new("10.0.0.55");
+        h1.open_ports = vec![22];
+        h1.hostname = Some("gpu-a".to_owned());
+        let mut h2 = LanHost::new("10.0.0.56");
+        h2.open_ports = vec![22];
+        h2.hostname = Some("gpu-b".to_owned());
+        plane.admit_host(&h1).unwrap();
+        plane.admit_host(&h2).unwrap();
+
+        let backend = StubBackend;
+        let w1 = plane
+            .dispatch(&WorkerSpec::headless("train", "sess-1"), &backend)
+            .unwrap();
+        let mut health = BTreeMap::new();
+        health.insert(
+            "10.0.0.55".to_owned(),
+            ClusterHostHealth {
+                phase: ConnectionPhase::Reconnecting {
+                    attempt: 2,
+                    next_retry_ms: 4_000,
+                },
+                rtt_ms: None,
+                reconnect_attempt: 2,
+                last_error: Some("reset".to_owned()),
+                mitm_alert: false,
+            },
+        );
+        health.insert(
+            "10.0.0.56".to_owned(),
+            ClusterHostHealth {
+                phase: ConnectionPhase::HostKeyPrompt,
+                rtt_ms: None,
+                reconnect_attempt: 0,
+                last_error: None,
+                mitm_alert: true,
+            },
+        );
+
+        let summaries = to_remote_host_summaries(&plane.snapshot(), &health);
+        assert_eq!(summaries.len(), 2);
+        let json = serde_json::to_string(&summaries).unwrap();
+        assert!(!json.contains("top-secret-pw"));
+        assert!(
+            summaries
+                .iter()
+                .any(|s| s.id == "10.0.0.56" && s.phase == ConnectionPhase::HostKeyPrompt)
+        );
+
+        let mut graph = AgentGraphSnapshot::default();
+        publish_cluster_to_agent_graph(&plane, &health, "ctrl", &mut graph, 777);
+        let find = |id: &str| graph.agents.iter().find(|a| a.id == id).unwrap();
+        assert_eq!(find(&w1).runtime_mode, AgentRuntimeMode::RemoteSsh);
+        assert_eq!(find(&w1).status, AgentStatus::Disconnected);
+        assert_eq!(find("cluster-host:10.0.0.56").status, AgentStatus::Red);
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| { e.from == "ctrl" && e.to == w1 && e.kind == AgentEdgeKind::Spawn })
+        );
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "cluster-host:10.0.0.55" && e.to == w1 && e.kind == AgentEdgeKind::SharedGoal
+        }));
+        let p = partition_agent_graph(&graph);
+        assert_eq!(p.dag_clusters.len(), 1);
+        assert_eq!(p.independent_cards.len(), 1);
+    }
 }

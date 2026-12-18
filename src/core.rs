@@ -2677,7 +2677,8 @@ impl Agent {
     pub fn repair_transcript_gaps(&mut self) -> Result<usize, AgentError> {
         let mut expected: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut results: BTreeSet<(String, String)> = BTreeSet::new();
-        for turn in self.session.turns() {
+        let history = self.selected_history()?;
+        for turn in &history {
             let metadata = turn.metadata.as_ref();
             match turn.role {
                 TurnRole::Assistant => {

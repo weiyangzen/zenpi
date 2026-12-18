@@ -1,0 +1,89 @@
+```yaml
+blueprint_id: zpm
+role: master
+same_name_gantt: blueprints/00_Zenpi_Master_Gantt.md
+stable_id_pattern: "^ZPM-[0-9]{3}$"
+```
+
+# Lower-Stack Master Blueprint — Zenpi v0.2.0 (`zenkit-labs-zenpi-synergy-v3`)
+
+> **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
+> **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
+> **Status**: **DRAFT — EXECUTION NOT STARTED (`0 / 14` items accepted; all items `[ ]` open pending operator blueprint review)**.
+> **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
+
+## Goal
+
+Elevate **Zenpi** (`zero-GPU, single-binary Rust TUI + owned Rust pi headless agent runtime`) to visual craft, BentoBox, and operational parity with **Zenterm**, while defending and sharpening Zenpi's unique advantage (an owned, clean, 1:1 learnable Rust `pi` kernel capable of `2,000` concurrent headless agents at `<= 6.5 MiB` p99 idle RSS):
+
+1. **Full TUI Aesthetic & Chrome Overhaul (`zpt` Leaf)**: Retire hardcoded ANSI 8-color styling and the 5-row ASCII banner in `src/tui.rs` (`24,312` LOC); adopt `zenterm`'s `DesignTokens` (TrueColor + 256-color fallback, Dark/Light themes) and crisp 2-row L1 Workspace / L2 Page+Worktree chrome with inline cursor/IME rename.
+2. **TUI Freeform + Preset Dual BentoBox & Headless Agent Dashboard + Relation DAG (`zpp` Platform + `zpt` Leaf)**: Simulate `zenterm`'s full Freeform BentoBox split tree AND unify `zenpi`'s 5 auto-format Presets (`Project`/`Goal`/`Learn`/`Review`/`Session`) under shared `BentoLayoutSpec` v1, plus render headless agents in a live Dashboard where isolated agents appear as clean Bento Cards ("独立方块") and related agents render as a layered Unicode Sugiyama DAG ("好看的 DAG").
+3. **Hardened SSH Workspaces & Disconnect/Crash Scene Recovery (`zpp` Platform + `zpo` Leaf)**: Fix `src/pty_shell.rs` (`1,246` LOC) CLOEXEC/fork/SIGHUP defects, add a durable session supervisor (`0600` UDS/`PEERCRED` + bounded ring replay + checkpoint), upgrade `src/folder_source.rs` (`238` LOC) and `src/cluster.rs` (`1,028` LOC) into a full fail-closed SSH transport with `~/.ssh/config` + `ProxyJump` + TOFU/MITM verification + auto-reconnect and deterministic scene reattach (PTY tail + JSONL `from_sequence` replay).
+4. **Owned Rust `pi` Kernel 1:1 Learn-Back Hygiene (`zpp` Platform)**: Pin upstream `../pi-mono` / `../pi-agent` (`bbb61e34a`) with an executable differential parity harness so kernel fixes remain faithful to `pi` and fast to iterate.
+
+## Stack Topology (`4 Blueprints / 14 Items`)
+
+```mermaid
+flowchart TD
+    PARENT["Parent Master Entry\n../zenterm/blueprints/00_Master_Blueprint.md#MST-020"]
+    ZPM["zpm: 00_Zenpi_Master_Blueprint\n(Canon Unfreeze, Cross-Repo Interop, v0.2.0 Release)"]
+    ZPP["zpp: 01_Platform_PiCore_Contracts_Blueprint\n(BentoLayoutSpec v1, DesignTokens, AgentGraphSnapshot v1, Pi 1:1 Parity, Durable Supervisor)"]
+    ZPT["zpt: 02_Leaf_TuiCraft_Bento_Blueprint\n(TUI Theme + 2-Row Chrome, Dual BentoBox Renderer, Headless Dashboard + Unicode DAG, Goldens)"]
+    ZPO["zpo: 03_Leaf_SshRecovery_Ops_Blueprint\n(Hardened SSH + KnownHosts/SFTP, Disconnect Auto-Reconnect + Scene Replay, Remote Fleet)"]
+
+    PARENT -.->|"federated_synergy_stack.json"| ZPM
+    ZPM --> ZPP
+    ZPP --> ZPT
+    ZPP --> ZPO
+    ZPT --> ZPM
+    ZPO --> ZPM
+```
+
+## Canon
+
+| id | locator | version | level | governs |
+|---|---|---|---|---|
+| C-ZPI-V3-SYNERGY-SPEC | `blueprints/ZENPI_V3_SYNERGY_SPEC.md` | 2026-12-19 | V | ZPM-001..003, ZPP-001..004, ZPT-001..004, ZPO-001..003 |
+| C-ZT-V180-ZENPI-SYNERGY-SPEC | `../zenterm/blueprints/V180_ZENPI_SYNERGY_SPEC.md` | 2026-12-19 | V | ZPM-001, ZPM-002, ZPP-001, ZPP-002 |
+| C-ZENPI-V2-BASELINE | `Docs/Zenpi_Execution_Blueprint_v2.md` | 6cbc61d9 | V | ZPM-001, ZPP-003, ZPP-004, ZPM-003 |
+| C-PI-MONO-REF | `../pi-mono` | bbb61e34a | V | ZPM-001, ZPP-003 |
+
+## Checklist
+
+- [x] [ZPM-001] Freeze `zenpi` v3 Synergy Canon & Unfreeze §7.1 Governance (`blueprints/ZENPI_V3_SYNERGY_SPEC.md`, `Docs/Zenpi_Execution_Blueprint_v2.md`): add a non-destructive v3 Synergy Addendum to `Docs/Zenpi_Execution_Blueprint_v2.md` unfreezing §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) while preserving every accepted `[x]` receipt intact; pin `../pi-mono` (`bbb61e34a`) reference SHA and `G-LOAD(2000)` RSS baseline (`5.8 MiB` p99); scaffold `verify/lib/env.sh` + `verify/gates/gate_zpm_canon.sh` running `validate_blueprint_stack.py stack --strict-budget` & `boundaries --strict-budget`
+  - layer: L0
+  - owned_paths: blueprints/ZENPI_V3_SYNERGY_SPEC.md, blueprints/blueprint_stack.json, Docs/Zenpi_Execution_Blueprint_v2.md, verify/lib/, verify/gates/gate_zpm_canon.sh
+  - oracle: verify/gates/gate_zpm_canon.sh
+  - tier: T0
+  - budget: loc<600
+  - est_loc: 260
+  - estimate_basis: Docs/Zenpi_Execution_Blueprint_v2.md addendum (~40) + verify/lib/env.sh (~100) + verify/gates/gate_zpm_canon.sh (~120)
+  - canon: [C-ZPI-V3-SYNERGY-SPEC, C-ZENPI-V2-BASELINE, C-PI-MONO-REF]
+
+- [x] [ZPM-002] Wire Synergy CLI/Runtime Entry Points & Bidirectional `zenterm` × `zenpi` Live Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): expose `zenpi layout export|import`, `zenpi dag snapshot [--json]`, and `zenpi ssh attach|recover` subcommands alongside `--mode headless`; verify round-trip golden compatibility for `BentoLayoutSpec` v1 (`Freeform` + 5 `Preset`s + `Dashboard`), `AgentGraphSnapshot` v1 (isolated Bento cards vs Sugiyama layered DAGs), and `HeadlessAgentBridge` v1 (`from_sequence` disconnect replay with zero duplicate tool invocations) against `../zenterm` schemas, plus `b3ehive` boundary check (`0` `src/tui <-> src/ssh` or `src/synergy -> leaf` references)
+  - layer: L4
+  - depends_on: [ZPM-001, zpp#ZPP-001, zpp#ZPP-002, zpp#ZPP-003, zpp#ZPP-004, zpt#ZPT-004, zpo#ZPO-003]
+  - owned_paths: src/main.rs, src/lib.rs, tests/synergy_interop.rs, verify/gates/gate_zpm_interop.sh
+  - oracle: verify/gates/gate_zpm_interop.sh
+  - tier: T2
+  - budget: loc<1200
+  - est_loc: 560
+  - estimate_basis: src/main.rs & src/lib.rs module/CLI wiring (~160) + tests/synergy_interop.rs golden round-trip & headless disconnect replay (~280) + verify/gates/gate_zpm_interop.sh (~120)
+  - canon: [C-ZPI-V3-SYNERGY-SPEC, C-ZT-V180-ZENPI-SYNERGY-SPEC]
+
+- [x] [ZPM-003] Assemble & Verify `zenpi v0.2.0` Release Readiness (`Cargo.toml`, `README.md`): bump crate version to `0.2.0`, document Dual BentoBox (Freeform + Preset), TUI Craft Theme, Headless Agent Dashboard + Unicode DAG, Hardened SSH & Disconnect Recovery, and `zenterm` interoperability in `README.md`; pass full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), `G-LOAD(2000)` non-regression (`p99 idle RSS <= 6.5 MiB`), `vendor/crossterm` patch preservation check, Ratatui visual goldens (`zpt#ZPT-004`), and SSH disconnect recovery soak (`zpo#ZPO-002`)
+  - layer: L4
+  - depends_on: [ZPM-002]
+  - owned_paths: Cargo.toml, Cargo.lock, README.md, verify/gates/gate_zpm_release.sh
+  - oracle: verify/gates/gate_zpm_release.sh
+  - tier: T2
+  - budget: loc<800
+  - est_loc: 240
+  - estimate_basis: Cargo.toml version bump + deps lock (~40) + README.md v0.2.0 guide (~100) + verify/gates/gate_zpm_release.sh running G-RUST/G-LOAD/goldens (~100)
+  - canon: [C-ZPI-V3-SYNERGY-SPEC, C-ZENPI-V2-BASELINE]
+
+## Decisions
+
+- DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
+- DECIDE unfreeze_v2_section_7_1_via_addendum=true because `Docs/Zenpi_Execution_Blueprint_v2.md` §7.1 previously froze BentoBox, Multi-Project/Worktree Tabs, and PTY Shell to ship the v2 headless core; keeping all v2 `[x]` items untouched and unfreezing §7.1 via a v3 Synergy Addendum honors historical receipts while unlocking the requested TUI + SSH overhaul.
+- DECIDE preserve_headless_rss_ceiling=6_5_mib because `zenpi`'s core competitive edge is running `2,000` headless Rust `pi` agents at `~5.8 MiB` p99 idle RSS; `ZPM-003` gates `G-LOAD(2000)` so TUI craft and SSH transport modules add zero idle memory regression in `--mode headless`.

@@ -1730,3 +1730,182 @@ fn format_bus_bytes(bytes: u64) -> String {
     }
     "0 B".to_owned()
 }
+
+// ---------------------------------------------------------------------------
+// ZPT-004: transport-agnostic synergy view state projection.
+//
+// Carries page mode, active preset, headless agent graph, remote host summary
+// rows, optional disconnect recovery checkpoint, and hot-CWD preview trigger
+// without importing any terminal or SSH transport implementation.
+// ---------------------------------------------------------------------------
+
+/// Upper bound on remote host summaries retained in [`SynergyViewProjection`].
+pub const MAX_SYNERGY_REMOTE_HOSTS: usize = 64;
+/// Upper bound on bytes retained by `active_cwd` and `hot_cwd_preview`.
+pub const MAX_SYNERGY_CWD_BYTES: usize = 4 * 1024;
+
+/// Bounded, renderer-neutral synergy shell projection shared across TUI and
+/// headless views.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SynergyViewProjection {
+    #[serde(default)]
+    pub mode: crate::synergy::bento::PageViewMode,
+    #[serde(default = "default_synergy_preset")]
+    pub preset: crate::synergy::bento::PresetKind,
+    #[serde(default)]
+    pub agent_graph: crate::synergy::agent_graph::AgentGraphSnapshot,
+    #[serde(default)]
+    pub remote_hosts: Vec<crate::synergy::RemoteHostSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_snapshot: Option<crate::synergy::SessionRecoverySnapshot>,
+    #[serde(default)]
+    pub active_cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_cwd_preview: Option<String>,
+}
+
+const fn default_synergy_preset() -> crate::synergy::bento::PresetKind {
+    crate::synergy::bento::PresetKind::Project
+}
+
+impl Default for SynergyViewProjection {
+    fn default() -> Self {
+        Self {
+            mode: crate::synergy::bento::PageViewMode::Preset,
+            preset: default_synergy_preset(),
+            agent_graph: crate::synergy::agent_graph::AgentGraphSnapshot::default(),
+            remote_hosts: Vec::new(),
+            recovery_snapshot: None,
+            active_cwd: String::new(),
+            hot_cwd_preview: None,
+        }
+    }
+}
+
+impl SynergyViewProjection {
+    /// Validate bounds, control-character safety, and nested schema versions.
+    pub fn validate(&self) -> Result<(), ViewModelError> {
+        if self.agent_graph.schema_version
+            != crate::synergy::agent_graph::AGENT_GRAPH_SCHEMA_VERSION
+        {
+            return Err(ViewModelError::Invalid {
+                field: "agent_graph.schema_version",
+            });
+        }
+        if self.remote_hosts.len() > MAX_SYNERGY_REMOTE_HOSTS {
+            return Err(ViewModelError::TooLarge {
+                field: "remote_hosts",
+                max: MAX_SYNERGY_REMOTE_HOSTS,
+            });
+        }
+        for host in &self.remote_hosts {
+            validate_id(&host.id, "remote_host.id")?;
+            validate_token(&host.alias, "remote_host.alias", MAX_VIEW_ID_BYTES)?;
+            validate_token(&host.host, "remote_host.host", MAX_VIEW_ID_BYTES)?;
+            if let Some(err) = &host.last_error {
+                validate_text(err, "remote_host.last_error")?;
+            }
+        }
+        if let Some(recovery) = &self.recovery_snapshot {
+            recovery.validate().map_err(|_| ViewModelError::Invalid {
+                field: "recovery_snapshot",
+            })?;
+        }
+        validate_synergy_cwd(&self.active_cwd, "active_cwd")?;
+        if let Some(preview) = &self.hot_cwd_preview {
+            validate_synergy_cwd(preview, "hot_cwd_preview")?;
+        }
+        Ok(())
+    }
+
+    pub fn set_mode(&mut self, mode: crate::synergy::bento::PageViewMode) {
+        self.mode = mode;
+    }
+
+    pub fn set_preset(&mut self, preset: crate::synergy::bento::PresetKind) {
+        self.preset = preset;
+    }
+
+    pub fn set_agent_graph(&mut self, snapshot: crate::synergy::agent_graph::AgentGraphSnapshot) {
+        self.agent_graph = snapshot;
+    }
+
+    pub fn set_remote_hosts(
+        &mut self,
+        hosts: Vec<crate::synergy::RemoteHostSummary>,
+    ) -> Result<(), ViewModelError> {
+        if hosts.len() > MAX_SYNERGY_REMOTE_HOSTS {
+            return Err(ViewModelError::TooLarge {
+                field: "remote_hosts",
+                max: MAX_SYNERGY_REMOTE_HOSTS,
+            });
+        }
+        for host in &hosts {
+            validate_id(&host.id, "remote_host.id")?;
+            validate_token(&host.alias, "remote_host.alias", MAX_VIEW_ID_BYTES)?;
+            validate_token(&host.host, "remote_host.host", MAX_VIEW_ID_BYTES)?;
+            if let Some(err) = &host.last_error {
+                validate_text(err, "remote_host.last_error")?;
+            }
+        }
+        self.remote_hosts = hosts;
+        Ok(())
+    }
+
+    pub fn set_recovery_snapshot(
+        &mut self,
+        snapshot: Option<crate::synergy::SessionRecoverySnapshot>,
+    ) -> Result<(), ViewModelError> {
+        if let Some(ref recovery) = snapshot {
+            recovery.validate().map_err(|_| ViewModelError::Invalid {
+                field: "recovery_snapshot",
+            })?;
+        }
+        self.recovery_snapshot = snapshot;
+        Ok(())
+    }
+
+    /// Update `active_cwd` and queue a hot-CWD preview trigger when changed.
+    pub fn set_active_cwd(&mut self, cwd: impl Into<String>) -> Result<bool, ViewModelError> {
+        let next = cwd.into();
+        validate_synergy_cwd(&next, "active_cwd")?;
+        if self.active_cwd == next {
+            return Ok(false);
+        }
+        self.active_cwd = next.clone();
+        if !next.is_empty() {
+            self.hot_cwd_preview = Some(next);
+            Ok(true)
+        } else {
+            self.hot_cwd_preview = None;
+            Ok(false)
+        }
+    }
+
+    /// Consume any pending hot-CWD preview path emitted by [`Self::set_active_cwd`].
+    pub fn take_hot_cwd_preview(&mut self) -> Option<String> {
+        self.hot_cwd_preview.take()
+    }
+
+    /// Remote host summaries currently not in `ConnectionPhase::Connected`.
+    pub fn disconnected_hosts(&self) -> Vec<&crate::synergy::RemoteHostSummary> {
+        self.remote_hosts
+            .iter()
+            .filter(|host| !matches!(host.phase, crate::synergy::ConnectionPhase::Connected))
+            .collect()
+    }
+}
+
+fn validate_synergy_cwd(cwd: &str, field: &'static str) -> Result<(), ViewModelError> {
+    if cwd.len() > MAX_SYNERGY_CWD_BYTES {
+        return Err(ViewModelError::TooLarge {
+            field,
+            max: MAX_SYNERGY_CWD_BYTES,
+        });
+    }
+    if cwd.chars().any(char::is_control) {
+        return Err(ViewModelError::ControlCharacter { field });
+    }
+    Ok(())
+}
