@@ -41,6 +41,70 @@ pub const MAX_CHECKPOINT_DAEMONS: usize = 64;
 pub const MAX_UDS_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Maximum decoded input write bytes accepted in a single UDS `write` call (`64 KiB`).
 pub const MAX_UDS_WRITE_BYTES: usize = 64 * 1024;
+/// Historical key prefix written into `headless_last_sequence` by the retired
+/// `/goal` daemon supervisor; stripped from live headless resume cursors.
+pub const RETIRED_GOAL_CURSOR_PREFIX: &str = "goal:";
+
+/// Returns `true` when `key` belongs to the retired `goal:<target>` namespace.
+pub fn is_retired_goal_cursor_key(key: &str) -> bool {
+    key.starts_with(RETIRED_GOAL_CURSOR_PREFIX)
+}
+
+/// Cursor domain 1: monotonic byte-stream offset in a durable PTY [`OutputRing`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct PtyByteCursor(pub u64);
+
+impl PtyByteCursor {
+    pub const fn new(offset: u64) -> Self {
+        Self(offset)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    pub const fn advance_to(self, next: Self) -> Self {
+        if next.0 > self.0 { next } else { self }
+    }
+}
+
+/// Cursor domain 2: monotonic LF-JSONL event sequence for a live headless agent.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct HeadlessEventSeq(pub u64);
+
+impl HeadlessEventSeq {
+    pub const fn new(seq: u64) -> Self {
+        Self(seq)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Return the next unseen sequence cursor (`seq + 1`), or `None` on overflow.
+    pub const fn next_from_sequence(self) -> Option<u64> {
+        self.0.checked_add(1)
+    }
+
+    pub const fn advance_to(self, next: Self) -> Self {
+        if next.0 > self.0 { next } else { self }
+    }
+}
+
+/// Cursor domain 3: read-only historical counter decoded from retired
+/// `goal_daemons` / `goal:<target>` checkpoints. Never resumed or re-executed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RetiredGoalCursor {
+    pub key: String,
+    pub target: String,
+    pub attempts_used: u64,
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -143,9 +207,19 @@ impl OutputRing {
         self.seq
     }
 
+    /// Typed PTY byte-stream cursor at the head of the ring.
+    pub fn byte_cursor(&self) -> PtyByteCursor {
+        PtyByteCursor::new(self.seq)
+    }
+
     /// Earliest byte offset still retained inside the ring.
     pub fn base_seq(&self) -> u64 {
         self.seq.saturating_sub(self.buf.len() as u64)
+    }
+
+    /// Typed PTY byte-stream cursor at the oldest retained byte in the ring.
+    pub fn base_byte_cursor(&self) -> PtyByteCursor {
+        PtyByteCursor::new(self.base_seq())
     }
 
     /// Total bytes evicted or dropped since ring creation.
@@ -226,6 +300,10 @@ impl OutputRing {
             truncated,
         }
     }
+    /// Typed variant of [`Self::read_since`] accepting a [`PtyByteCursor`].
+    pub fn read_since_cursor(&self, since: PtyByteCursor) -> RingSnapshot {
+        self.read_since(since.as_u64())
+    }
 }
 
 /// Active pane state stored inside a [`PageCheckpoint`].
@@ -237,6 +315,18 @@ pub struct PaneCheckpoint {
     pub cwd: String,
     #[serde(default)]
     pub ring_seq: u64,
+}
+
+impl PaneCheckpoint {
+    /// Read the pane's durable PTY byte-stream cursor.
+    pub const fn byte_cursor(&self) -> PtyByteCursor {
+        PtyByteCursor::new(self.ring_seq)
+    }
+
+    /// Update the pane's durable PTY byte-stream cursor monotonically.
+    pub fn advance_byte_cursor(&mut self, cursor: PtyByteCursor) {
+        self.ring_seq = self.byte_cursor().advance_to(cursor).as_u64();
+    }
 }
 
 /// L2 page checkpoint holding a `BentoLayoutSpec` v1 and its active panes.
@@ -431,15 +521,99 @@ impl SceneCheckpoint {
         Ok(())
     }
 
-    /// Upsert a detached `/goal` daemon entry and monotonically advance its
-    /// `goal:<target>` watermark so recovery never replays completed attempts.
-    pub fn upsert_goal_daemon(&mut self, entry: GoalDaemonCheckpoint) {
-        let watermark_key = format!("goal:{}", entry.target);
-        let attempts = u64::from(entry.attempts_used);
+    /// Return PTY byte-stream cursors keyed by `pty_id` (cursor domain 1).
+    pub fn pty_byte_cursors(&self) -> BTreeMap<String, PtyByteCursor> {
+        let mut cursors = BTreeMap::new();
+        for workspace in &self.workspaces {
+            for page in &workspace.pages {
+                for pane in &page.panes {
+                    cursors
+                        .entry(pane.pty_id.clone())
+                        .and_modify(|cur: &mut PtyByteCursor| {
+                            *cur = cur.advance_to(pane.byte_cursor());
+                        })
+                        .or_insert_with(|| pane.byte_cursor());
+                }
+            }
+        }
+        cursors
+    }
+
+    /// Return live headless event-sequence cursors (cursor domain 2), strictly
+    /// stripping/excluding any retired `goal:<target>` keys so recovery NEVER
+    /// issues a headless resume request for retired goal work.
+    pub fn live_headless_cursors(&self) -> BTreeMap<String, HeadlessEventSeq> {
         self.headless_last_sequence
-            .entry(watermark_key)
-            .and_modify(|current| *current = (*current).max(attempts))
-            .or_insert(attempts);
+            .iter()
+            .filter(|(key, _)| !is_retired_goal_cursor_key(key))
+            .map(|(key, &seq)| (key.clone(), HeadlessEventSeq::new(seq)))
+            .collect()
+    }
+
+    /// Return read-only historical retired goal cursors (cursor domain 3) from
+    /// legacy `goal:<target>` keys and `goal_daemons` records without scheduling
+    /// any resume or re-execution.
+    pub fn retired_goal_cursors(&self) -> Vec<RetiredGoalCursor> {
+        let mut by_target: BTreeMap<String, u64> = BTreeMap::new();
+        for (key, &attempts) in &self.headless_last_sequence {
+            if let Some(target) = key.strip_prefix(RETIRED_GOAL_CURSOR_PREFIX) {
+                by_target
+                    .entry(target.to_owned())
+                    .and_modify(|cur| *cur = (*cur).max(attempts))
+                    .or_insert(attempts);
+            }
+        }
+        for daemon in &self.goal_daemons {
+            let attempts = u64::from(daemon.attempts_used);
+            by_target
+                .entry(daemon.target.clone())
+                .and_modify(|cur| *cur = (*cur).max(attempts))
+                .or_insert(attempts);
+        }
+        by_target
+            .into_iter()
+            .map(|(target, attempts_used)| RetiredGoalCursor {
+                key: format!("{RETIRED_GOAL_CURSOR_PREFIX}{target}"),
+                target,
+                attempts_used,
+            })
+            .collect()
+    }
+
+    /// Record or advance a live headless agent event sequence cursor.
+    /// Rejects retired `goal:<target>` keys fail-closed.
+    pub fn record_headless_seq(
+        &mut self,
+        agent_id: impl Into<String>,
+        seq: HeadlessEventSeq,
+    ) -> Result<(), DurableError> {
+        let agent_id = agent_id.into();
+        validate_id(&agent_id, "headless_last_sequence key")?;
+        if is_retired_goal_cursor_key(&agent_id) {
+            return Err(DurableError::InvalidCheckpoint(format!(
+                "refusing to record retired goal cursor `{agent_id}` as live headless stream"
+            )));
+        }
+        self.headless_last_sequence
+            .entry(agent_id)
+            .and_modify(|current| *current = (*current).max(seq.as_u64()))
+            .or_insert(seq.as_u64());
+        self.updated_ms = self.updated_ms.max(now_ms());
+        Ok(())
+    }
+
+    /// Remove any legacy `goal:<target>` entries from `headless_last_sequence`
+    /// while leaving historical `goal_daemons` audit records intact.
+    pub fn strip_retired_goal_cursors(&mut self) -> usize {
+        let before = self.headless_last_sequence.len();
+        self.headless_last_sequence
+            .retain(|key, _| !is_retired_goal_cursor_key(key));
+        before.saturating_sub(self.headless_last_sequence.len())
+    }
+
+    /// Preserve a historical `goal_daemons` compatibility record without
+    /// inserting retired `goal:<target>` counters into `headless_last_sequence`.
+    pub fn upsert_goal_daemon(&mut self, entry: GoalDaemonCheckpoint) {
         if let Some(existing) = self
             .goal_daemons
             .iter_mut()
@@ -452,7 +626,8 @@ impl SceneCheckpoint {
         self.updated_ms = self.updated_ms.max(now_ms());
     }
 
-    /// Project the active workspace/page into a [`SessionRecoverySnapshot`].
+    /// Project the active workspace/page into a [`SessionRecoverySnapshot`],
+    /// carrying ONLY live headless agent cursors (retired `goal:*` keys excluded).
     pub fn to_recovery_snapshot(&self) -> Option<SessionRecoverySnapshot> {
         let workspace = self
             .workspaces
@@ -462,6 +637,11 @@ impl SceneCheckpoint {
             .pages
             .iter()
             .find(|page| page.page_id == workspace.active_page_id)?;
+        let headless_sequences = self
+            .live_headless_cursors()
+            .into_iter()
+            .map(|(agent_id, seq)| (agent_id, seq.as_u64()))
+            .collect();
         Some(SessionRecoverySnapshot {
             schema_version: SYNERGY_SCHEMA_VERSION,
             workspace_id: workspace.workspace_id.clone(),
@@ -470,20 +650,24 @@ impl SceneCheckpoint {
             cwd: page.cwd.clone(),
             layout: page.layout.clone(),
             pty_ids: page.panes.iter().map(|pane| pane.pty_id.clone()).collect(),
-            headless_sequences: self.headless_last_sequence.clone(),
+            headless_sequences,
             scrollback_tail: BTreeMap::new(),
             updated_ms: self.updated_ms,
         })
     }
 
     /// Merge a validated [`SessionRecoverySnapshot`] into this checkpoint,
-    /// advancing headless sequence watermarks monotonically.
+    /// advancing live headless sequence watermarks monotonically and ignoring
+    /// any retired `goal:<target>` keys.
     pub fn apply_recovery_snapshot(
         &mut self,
         snapshot: &SessionRecoverySnapshot,
     ) -> Result<(), DurableError> {
         snapshot.validate()?;
         for (agent_id, &seq) in &snapshot.headless_sequences {
+            if is_retired_goal_cursor_key(agent_id) {
+                continue;
+            }
             self.headless_last_sequence
                 .entry(agent_id.clone())
                 .and_modify(|current| *current = (*current).max(seq))
@@ -1605,6 +1789,117 @@ mod tests {
         cp.apply_recovery_snapshot(&snap).unwrap();
         assert_eq!(cp.headless_last_sequence.get("agent-1"), Some(&19));
         assert_eq!(cp.headless_last_sequence.get("agent-2"), Some(&7));
+    }
+
+    #[test]
+    fn durable_cursor_domains_separate_pty_headless_and_strip_retired_goals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join("historical.json");
+
+        // Build a historical checkpoint carrying all three cursor domains:
+        // 1. PTY byte cursor (`pty-abc` at byte 42)
+        // 2. Live headless agent cursor (`agent-1` at event seq 19)
+        // 3. Historical retired `goal:<target>` watermark + `goal_daemons` entry
+        let mut cp = sample_checkpoint();
+        cp.headless_last_sequence
+            .insert("goal:legacy-fix".into(), 5);
+        cp.upsert_goal_daemon(GoalDaemonCheckpoint {
+            target: "legacy-fix".into(),
+            goal_id: "g-1".into(),
+            session_path: "/tmp/legacy.jsonl".into(),
+            status: "completed".into(),
+            pid: None,
+            pid_alive: false,
+            attempts_used: 5,
+            receipt_count: 2,
+            latest_receipt_status: Some("green".into()),
+            updated_at_ms: 1_700_000_000_001,
+        });
+        cp.upsert_goal_daemon(GoalDaemonCheckpoint {
+            target: "daemon-only".into(),
+            goal_id: "g-2".into(),
+            session_path: "/tmp/daemon.jsonl".into(),
+            status: "stopped".into(),
+            pid: None,
+            pid_alive: false,
+            attempts_used: 3,
+            receipt_count: 1,
+            latest_receipt_status: None,
+            updated_at_ms: 1_700_000_000_002,
+        });
+
+        // Historical checkpoint still saves, loads, and passes SHA-256 verification.
+        save_checkpoint(&path, &cp).unwrap();
+        let loaded = load_checkpoint(&path).unwrap();
+        assert_eq!(loaded, cp);
+        assert_eq!(loaded.goal_daemons.len(), 2);
+
+        // Domain 1: PTY byte cursors remain cleanly typed as PtyByteCursor.
+        let pty_cursors = loaded.pty_byte_cursors();
+        assert_eq!(pty_cursors.get("pty-abc"), Some(&PtyByteCursor::new(42)));
+
+        // Domain 2: live_headless_cursors() strictly excludes retired `goal:*` keys.
+        let live = loaded.live_headless_cursors();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live.get("agent-1"), Some(&HeadlessEventSeq::new(19)));
+        assert!(!live.contains_key("goal:legacy-fix"));
+        assert!(!live.contains_key("goal:daemon-only"));
+
+        // Domain 3: retired_goal_cursors() retains read-only audit records.
+        let retired = loaded.retired_goal_cursors();
+        assert_eq!(
+            retired,
+            vec![
+                RetiredGoalCursor {
+                    key: "goal:daemon-only".into(),
+                    target: "daemon-only".into(),
+                    attempts_used: 3,
+                },
+                RetiredGoalCursor {
+                    key: "goal:legacy-fix".into(),
+                    target: "legacy-fix".into(),
+                    attempts_used: 5,
+                },
+            ]
+        );
+
+        // Recovery snapshot NEVER emits a headless resume for retired `goal:*` keys.
+        let rec = loaded.to_recovery_snapshot().unwrap();
+        assert_eq!(rec.headless_sequences.len(), 1);
+        assert_eq!(rec.headless_sequences.get("agent-1"), Some(&19));
+        assert!(
+            rec.headless_sequences
+                .keys()
+                .all(|k| !is_retired_goal_cursor_key(k))
+        );
+
+        // Recording a retired `goal:*` key into live headless cursors fails closed.
+        let mut clean = loaded;
+        assert!(matches!(
+            clean.record_headless_seq("goal:nope", HeadlessEventSeq::new(1)),
+            Err(DurableError::InvalidCheckpoint(_))
+        ));
+        clean
+            .record_headless_seq("agent-1", HeadlessEventSeq::new(25))
+            .unwrap();
+        assert_eq!(
+            clean.live_headless_cursors().get("agent-1"),
+            Some(&HeadlessEventSeq::new(25))
+        );
+
+        // Explicit stripping drops legacy `goal:*` from headless_last_sequence
+        // while keeping `goal_daemons` decode-compatible.
+        assert_eq!(clean.strip_retired_goal_cursors(), 1);
+        assert!(!clean.headless_last_sequence.contains_key("goal:legacy-fix"));
+        assert_eq!(clean.goal_daemons.len(), 2);
+
+        // Applying a snapshot that somehow carries a `goal:*` key skips it.
+        let mut contaminated = rec;
+        contaminated
+            .headless_sequences
+            .insert("goal:injected".into(), 99);
+        clean.apply_recovery_snapshot(&contaminated).unwrap();
+        assert!(!clean.headless_last_sequence.contains_key("goal:injected"));
     }
 
     #[cfg(unix)]
