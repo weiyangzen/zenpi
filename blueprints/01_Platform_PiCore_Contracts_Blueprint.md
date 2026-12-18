@@ -69,6 +69,43 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [durable-session-recovery]
   - canon: [C-ZPI-V3-SYNERGY-SPEC, C-ZENPI-V2-BASELINE]
 
+- [ ] [ZPP-005] Execute Business Occam's Razor Prune (`teardown`): hard-delete 9 disposable/domain modules (`src/diagnostics.rs`, `src/persona.rs`, `src/exploration.rs`, `src/goal_daemon.rs`, `src/domain_execution.rs`, `src/domain_store.rs`, `src/domains.rs`, `src/runtime_intent.rs`, `src/sync.rs`) and their obsolete tests while moving `"domains.jsonl"` exclusion into `src/session.rs` (`src/remote/sessions.rs`), preserving historical `persona_selected`/runtime-intent session decode & headless `request_fingerprint` normalization, and returning deterministic retired-command errors in `src/slash.rs`/`src/headless.rs`; slim `src/resources.rs` (drop port-lease & resource-bus UI projections while keeping headless `/resources`), `src/b3.rs` (keep handoffs/digests), `src/governance.rs` (keep budgets/fail-closed controls), and remove `arch_owners`/`arch.jsonl` duplication from `src/project_workspace.rs` & `src/worktree/` plus retired `--goal-*` CLI flags from `src/core.rs`
+  - layer: L2
+  - teardown: true
+  - depends_on: [zpm#ZPM-002, zpm#ZPM-004, ZPP-003, ZPP-004]
+  - owned_paths: src/diagnostics.rs, src/persona.rs, src/exploration.rs, src/goal_daemon.rs, src/domain_execution.rs, src/domain_store.rs, src/domains.rs, src/runtime_intent.rs, src/sync.rs, src/b3.rs, src/resources.rs, src/governance.rs, src/core.rs, src/headless.rs, src/session.rs, src/slash.rs, src/project_workspace.rs, src/worktree/, src/remote/sessions.rs, verify/gates/gate_zpp_v4_occam_prune.sh
+  - oracle: verify/gates/gate_zpp_v4_occam_prune.sh
+  - tier: T2
+  - budget: loc<4200
+  - est_loc: 2400
+  - estimate_basis: net deletion of ~7200 LOC across 9 removed modules + surgical caller/compat cleanup in core/headless/session/slash/resources/b3/governance/project_workspace/worktree (~2260 churn) + gate script (~140)
+  - capability: [occam-pruned-platform]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC]
+
+- [ ] [ZPP-006] Collapse Duplicate Layout Engines (`src/layout.rs` -> `src/synergy/bento/`) & Add `herdr` BSP Ergonomics: fold `TabId`, `PaneId`, responsive breakpoints, `ColumnRatios`, `LayoutPreset`, and legacy `LayoutPreferences` migration from `src/layout.rs` (`1,767` LOC) into a single modular `src/synergy/bento/` engine and delete `src/layout.rs`; fix preset-switch `collapsed` slot normalization so `PresetLayoutSpec::validate` never rejects mode/preset switches; separate v1 wire slot IDs (100% preserved for `zenterm`) from live pane capabilities; add `herdr`-learned insulated `prev_focus` MRU history, predictive `panes_after_split` PTY sizing, overlap-first directional focus (`find_in_direction`), outer-edge fallback keyboard resize, and `topology_signature` for stale-drag safety
+  - layer: L2
+  - depends_on: [zpm#ZPM-004, ZPP-001, ZPP-005]
+  - owned_paths: src/layout.rs, src/synergy/bento.rs, src/synergy/bento/, src/config.rs, verify/gates/gate_zpp_v4_layout_unify.sh
+  - oracle: verify/gates/gate_zpp_v4_layout_unify.sh
+  - tier: T2
+  - budget: loc<3800
+  - est_loc: 2800
+  - estimate_basis: unify src/layout.rs (1767 LOC) + src/synergy/bento.rs (2541 LOC) into focused src/synergy/bento/ (~2450) + src/config.rs import update (~150) + unit tests & gate (~200)
+  - capability: [synergy-bento-tokens, unified-bento-engine]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN, C-ZT-V180-ZENPI-SYNERGY-SPEC]
+
+- [ ] [ZPP-007] Build `HeadlessAgentBridge` v1, 2,000-Agent Registry Index, Durable Cursor Separation & PTY Alt-Screen/Job-Control Polish (`src/synergy/{mod.rs,bridge.rs,agent_graph.rs,durable.rs}`, `src/dag.rs`, `src/pty_shell.rs`): implement real `HeadlessAgentBridge` v1 (`peek`, `attach`, `steer`, `approve`, `cancel`, `resume` over LF-JSONL) and host-side `AgentRegistry` indexing `2,000+` agents with bounded filter/sort AST (`depth <= 8`, `nodes <= 64`) and bounded `AgentGraphSnapshot` window projection; separate PTY byte offsets, headless event sequences, and historical `goal_daemons` decode in `src/synergy/durable.rs` (never resuming retired `goal:<target>` keys); remove unconditional `--auto` child spawn in `src/dag.rs` (inherit explicit policy + separate stderr); add `?1049h/l` alt-screen tracking, combining-mark preservation, and `herdr`-learned `(pid, start_token)` background job-control tracking in `src/pty_shell.rs`
+  - layer: L2
+  - depends_on: [ZPP-002, ZPP-004, ZPP-005, ZPP-006]
+  - owned_paths: src/synergy/mod.rs, src/synergy/bridge.rs, src/synergy/agent_graph.rs, src/synergy/durable.rs, src/dag.rs, src/pty_shell.rs, verify/gates/gate_zpp_v4_bridge_durable.sh
+  - oracle: verify/gates/gate_zpp_v4_bridge_durable.sh
+  - tier: T2
+  - budget: loc<2600
+  - est_loc: 1620
+  - estimate_basis: src/synergy/bridge.rs HeadlessAgentBridge v1 + 2k AgentRegistry & filter AST (~680) + durable.rs cursor/goal separation (~220) + agent_graph.rs window projection (~160) + dag.rs policy-safe spawn (~160) + pty_shell.rs ?1049h/combining/job-control tracker (~260) + gate (~140)
+  - capability: [agent-relation-dag, durable-session-recovery, headless-agent-bridge-v1]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.
