@@ -1,6 +1,8 @@
-//! Ratatui theme adapter over [`crate::synergy::tokens::DesignTokens`].
+//! Ratatui theme adapter over [`crate::synergy::tokens::DesignTokens`] with
+//! host-adaptive WCAG 2.1 contrast repair and unified 5-state calm [`Attention`].
 //!
-//! Converts terminal-independent sRGB/OKLCH tokens into `ratatui::style`
+//! Converts terminal-independent sRGB/OKLCH tokens (and probed host terminal
+//! palettes from [`crate::tui::probe::HostTerminalPalette`]) into `ratatui::style`
 //! values for TrueColor, xterm-256, and `NO_COLOR`/Mono terminals without
 //! relying on legacy named terminal palette colors.
 
@@ -8,9 +10,94 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 
 use crate::synergy::ConnectionPhase;
+use crate::synergy::agent_graph::AgentStatus;
 use crate::synergy::tokens::{
     AccentToken, ColorDepth, DesignTokens, ResolvedColor, Rgb, ThemeMode, detect_color_depth,
 };
+use crate::tui::probe::{HostTerminalPalette, infer_polarity_bt601};
+
+const BLACK: Rgb = Rgb::hex(0x000000);
+const WHITE: Rgb = Rgb::hex(0xffffff);
+
+/// WCAG 2.1 relative luminance (`0.0` black ..= `1.0` white).
+pub fn wcag_relative_luminance(rgb: Rgb) -> f64 {
+    rgb.luminance()
+}
+
+/// WCAG 2.1 contrast ratio (`1.0` identical ..= `21.0` black-on-white).
+pub fn wcag_contrast_ratio(a: Rgb, b: Rgb) -> f64 {
+    a.contrast(b)
+}
+
+/// Linear sRGB channel blend moving `base` toward `target` by `weight_pct` (`0..=100`).
+pub fn blend_rgb(base: Rgb, target: Rgb, weight_pct: u8) -> Rgb {
+    let w = f32::from(weight_pct.min(100)) / 100.0;
+    target.over(w, base)
+}
+
+/// Synthesize a hue-preserving active-row tint over `bg` for text color `fg`.
+///
+/// Reuses `ansi8` directly if it already satisfies `contrast(bg, c) >= 1.3` and
+/// `contrast(fg, c) >= 4.5`. Otherwise sweeps `w` in `{10%, 15%, ..., 95%}`
+/// blending `bg` toward `fg`, choosing the first candidate with
+/// `contrast(bg, c) >= 1.3` AND `contrast(fg, c) >= 4.5` (relaxing to `3.0`
+/// only if `4.5` is unattainable across the sweep).
+pub fn synthesize_active_row_tint(bg: Rgb, fg: Rgb, ansi8: Option<Rgb>) -> Rgb {
+    if let Some(c) = ansi8
+        && wcag_contrast_ratio(bg, c) >= 1.3
+        && wcag_contrast_ratio(fg, c) >= 4.5
+    {
+        return c;
+    }
+    for min_fg in [4.5_f64, 3.0_f64] {
+        for w in (10u8..=95).step_by(5) {
+            let candidate = blend_rgb(bg, fg, w);
+            if wcag_contrast_ratio(bg, candidate) >= 1.3
+                && wcag_contrast_ratio(fg, candidate) >= min_fg
+            {
+                return candidate;
+            }
+        }
+    }
+    let fallback_target = if wcag_relative_luminance(bg) < 0.5 {
+        WHITE
+    } else {
+        BLACK
+    };
+    blend_rgb(bg, fallback_target, 20)
+}
+
+/// Pick a high-contrast foreground color on `fill`: prefers `preferred` when
+/// `wcag_contrast_ratio(preferred, fill) >= 4.5`, else picks `#000000` or
+/// `#ffffff` whichever achieves the higher WCAG contrast ratio.
+pub fn contrasting_foreground(fill: Rgb, preferred: Rgb) -> Rgb {
+    if wcag_contrast_ratio(preferred, fill) >= 4.5 {
+        return preferred;
+    }
+    if wcag_contrast_ratio(BLACK, fill) >= wcag_contrast_ratio(WHITE, fill) {
+        BLACK
+    } else {
+        WHITE
+    }
+}
+
+/// Compute host-adaptive selection `(fg, bg)` colors by blending `bg` 28%
+/// toward `#ffffff` (when luminance `< 0.5`) or `#000000` (when `>= 0.5`),
+/// then choosing `#000000` or `#ffffff` foreground maximizing WCAG contrast.
+pub fn host_adaptive_selection(bg: Rgb) -> (Rgb, Rgb) {
+    let target = if wcag_relative_luminance(bg) < 0.5 {
+        WHITE
+    } else {
+        BLACK
+    };
+    let sel_bg = blend_rgb(bg, target, 28);
+    let sel_fg = if wcag_contrast_ratio(BLACK, sel_bg) >= wcag_contrast_ratio(WHITE, sel_bg) {
+        BLACK
+    } else {
+        WHITE
+    };
+    (sel_fg, sel_bg)
+}
 
 /// Semantic status tone for pane headers, agent dots, and tab indicators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +127,93 @@ impl StatusTone {
     }
 }
 
+/// Unified 5-state calm agent attention taxonomy (`Blocked > DoneUnseen > Working > IdleSeen > Unknown`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Attention {
+    Blocked,
+    DoneUnseen,
+    Working,
+    IdleSeen,
+    #[default]
+    Unknown,
+}
+
+impl Attention {
+    /// Attention escalation priority (`Blocked=4 > DoneUnseen=3 > Working=2 > IdleSeen=1 > Unknown=0`).
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Blocked => 4,
+            Self::DoneUnseen => 3,
+            Self::Working => 2,
+            Self::IdleSeen => 1,
+            Self::Unknown => 0,
+        }
+    }
+
+    /// Return the higher-priority state between `self` and `other` (for collapsed group bubbling).
+    pub const fn escalate(self, other: Self) -> Self {
+        if other.priority() > self.priority() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Canonical lowercase label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::DoneUnseen => "done",
+            Self::Working => "working",
+            Self::IdleSeen => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Map a live [`AgentStatus`] plus whether the user has already seen its
+    /// completion (`seen`) onto the 5-state calm attention taxonomy.
+    pub const fn from_agent_status(status: AgentStatus, seen: bool) -> Self {
+        match status {
+            AgentStatus::WaitingApproval | AgentStatus::Red => Self::Blocked,
+            AgentStatus::Running => Self::Working,
+            AgentStatus::Idle | AgentStatus::Green => {
+                if seen {
+                    Self::IdleSeen
+                } else {
+                    Self::DoneUnseen
+                }
+            }
+            AgentStatus::Disconnected => Self::Unknown,
+        }
+    }
+}
+
+/// Glyph palette for [`Attention`] badges (`Dots` default vs colorblind-safe `Symbols`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttentionGlyphSet {
+    #[default]
+    Dots,
+    Symbols,
+}
+
+/// Renderable glyph for a calm [`Attention`] state in the chosen glyph set.
+pub const fn badge_glyph(attention: Attention, set: AttentionGlyphSet) -> &'static str {
+    match set {
+        AttentionGlyphSet::Dots => match attention {
+            Attention::Blocked | Attention::DoneUnseen | Attention::Working => "●",
+            Attention::IdleSeen => "○",
+            Attention::Unknown => "·",
+        },
+        AttentionGlyphSet::Symbols => match attention {
+            Attention::Blocked => "×",
+            Attention::DoneUnseen => "✓",
+            Attention::Working => "◐",
+            Attention::IdleSeen => "○",
+            Attention::Unknown => "·",
+        },
+    }
+}
+
 /// Visual role of a compact chrome pill or badge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BadgeKind {
@@ -57,12 +231,180 @@ pub enum BadgeKind {
     Action,
 }
 
+/// Host-adapted, WCAG-repaired Ratatui color palette layered onto [`TuiTheme`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdaptivePalette {
+    pub native_canvas: bool,
+    pub canvas_bg: Color,
+    pub sidebar_bg: Color,
+    pub text_fg: Color,
+    pub active_row_bg: Color,
+    pub active_row_rgb: Rgb,
+    pub accent: Color,
+    pub accent_rgb: Rgb,
+    pub accent_fg: Color,
+    pub accent_fg_rgb: Rgb,
+    pub fill_fg: Color,
+    pub fill_fg_rgb: Rgb,
+    pub overlay0: Color,
+    pub overlay1: Color,
+    pub surface_dim: Color,
+    pub selection_fg: Color,
+    pub selection_fg_rgb: Rgb,
+    pub selection_bg: Color,
+    pub selection_bg_rgb: Rgb,
+    pub resize_accent: Color,
+    pub attention_blocked: Color,
+    pub attention_done: Color,
+    pub attention_working: Color,
+    pub attention_idle: Color,
+    pub attention_unknown: Color,
+    pub host_bg_rgb: Rgb,
+    pub host_fg_rgb: Rgb,
+}
+
+impl AdaptivePalette {
+    fn from_tokens(tokens: &DesignTokens, depth: ColorDepth, native_canvas: bool) -> Self {
+        Self::from_host(
+            tokens,
+            depth,
+            &HostTerminalPalette::default(),
+            native_canvas,
+        )
+    }
+
+    fn from_host(
+        tokens: &DesignTokens,
+        depth: ColorDepth,
+        host: &HostTerminalPalette,
+        native_canvas: bool,
+    ) -> Self {
+        let resolve = |rgb: Rgb| TuiTheme::resolved_to_color(tokens.resolve(rgb, depth));
+        let bg_rgb = host.bg.unwrap_or(tokens.bg_canvas);
+        let fg_rgb = host.fg.unwrap_or(tokens.text);
+
+        let (canvas_bg, sidebar_bg, text_fg) = if native_canvas || depth == ColorDepth::Mono {
+            (Color::Reset, Color::Reset, Color::Reset)
+        } else {
+            (resolve(bg_rgb), resolve(tokens.bg_rail), resolve(fg_rgb))
+        };
+
+        let active_row_rgb = synthesize_active_row_tint(bg_rgb, fg_rgb, host.ansi[8]);
+        let active_row_bg = resolve(active_row_rgb);
+
+        let accent_rgb = host.ansi[4].unwrap_or(tokens.accent);
+        let accent = resolve(accent_rgb);
+        let accent_fg_rgb = contrasting_foreground(accent_rgb, bg_rgb);
+        let accent_fg = resolve(accent_fg_rgb);
+
+        let warn_rgb = pick_readable(host.ansi[3], tokens.warn, bg_rgb);
+        let fill_fg_rgb = contrasting_foreground(warn_rgb, bg_rgb);
+        let fill_fg = resolve(fill_fg_rgb);
+
+        let muted0_candidate = host.ansi[7].unwrap_or(tokens.text_muted);
+        let muted1_candidate = host.ansi[15].unwrap_or(tokens.text_secondary);
+        let overlay0 = rescue_muted(
+            muted0_candidate,
+            bg_rgb,
+            fg_rgb,
+            native_canvas,
+            depth,
+            tokens,
+        );
+        let overlay1 = rescue_muted(
+            muted1_candidate,
+            bg_rgb,
+            fg_rgb,
+            native_canvas,
+            depth,
+            tokens,
+        );
+        let surface_dim_rgb = if host.bg.is_some() {
+            blend_rgb(bg_rgb, fg_rgb, 14)
+        } else {
+            tokens.hairline_strong
+        };
+        let surface_dim = resolve(surface_dim_rgb);
+
+        let (selection_fg_rgb, selection_bg_rgb) = host_adaptive_selection(bg_rgb);
+        let selection_fg = resolve(selection_fg_rgb);
+        let selection_bg = resolve(selection_bg_rgb);
+
+        let resize_rgb = pick_readable(
+            host.ansi[5],
+            tokens.accent_token(AccentToken::Orchid),
+            bg_rgb,
+        );
+        let blocked_rgb = pick_readable(host.ansi[1], tokens.error, bg_rgb);
+        let done_rgb = pick_readable(host.ansi[6], tokens.accent_token(AccentToken::Teal), bg_rgb);
+        let idle_rgb = pick_readable(host.ansi[2], tokens.ok, bg_rgb);
+
+        Self {
+            native_canvas,
+            canvas_bg,
+            sidebar_bg,
+            text_fg,
+            active_row_bg,
+            active_row_rgb,
+            accent,
+            accent_rgb,
+            accent_fg,
+            accent_fg_rgb,
+            fill_fg,
+            fill_fg_rgb,
+            overlay0,
+            overlay1,
+            surface_dim,
+            selection_fg,
+            selection_fg_rgb,
+            selection_bg,
+            selection_bg_rgb,
+            resize_accent: resolve(resize_rgb),
+            attention_blocked: resolve(blocked_rgb),
+            attention_done: resolve(done_rgb),
+            attention_working: resolve(warn_rgb),
+            attention_idle: resolve(idle_rgb),
+            attention_unknown: overlay0,
+            host_bg_rgb: bg_rgb,
+            host_fg_rgb: fg_rgb,
+        }
+    }
+}
+
+fn pick_readable(host_candidate: Option<Rgb>, fallback: Rgb, bg: Rgb) -> Rgb {
+    host_candidate
+        .filter(|&c| wcag_contrast_ratio(c, bg) >= 3.0)
+        .unwrap_or(fallback)
+}
+
+fn rescue_muted(
+    candidate: Rgb,
+    bg: Rgb,
+    readable_fg: Rgb,
+    native_canvas: bool,
+    depth: ColorDepth,
+    tokens: &DesignTokens,
+) -> Color {
+    if depth == ColorDepth::Mono {
+        return Color::Reset;
+    }
+    if wcag_contrast_ratio(candidate, bg) >= 3.0 {
+        return TuiTheme::resolved_to_color(tokens.resolve(candidate, depth));
+    }
+    if native_canvas {
+        Color::Reset
+    } else {
+        TuiTheme::resolved_to_color(tokens.resolve(readable_fg, depth))
+    }
+}
+
 /// Ratatui-ready theme resolved from [`DesignTokens`] for a specific mode and depth.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TuiTheme {
     mode: ThemeMode,
     depth: ColorDepth,
     tokens: DesignTokens,
+    adaptive: AdaptivePalette,
 }
 
 impl Default for TuiTheme {
@@ -74,10 +416,13 @@ impl Default for TuiTheme {
 impl TuiTheme {
     /// Build a theme for the given polarity and terminal color depth.
     pub fn new(mode: ThemeMode, depth: ColorDepth) -> Self {
+        let tokens = DesignTokens::for_mode(mode);
+        let adaptive = AdaptivePalette::from_tokens(&tokens, depth, false);
         Self {
             mode,
             depth,
-            tokens: DesignTokens::for_mode(mode),
+            tokens,
+            adaptive,
         }
     }
 
@@ -88,6 +433,21 @@ impl TuiTheme {
         let no_color = std::env::var("NO_COLOR").ok();
         let depth = detect_color_depth(colorterm.as_deref(), term.as_deref(), no_color.as_deref());
         Self::new(mode, depth)
+    }
+
+    /// Adapt this theme to a probed [`HostTerminalPalette`] using WCAG 2.1 contrast
+    /// repair. When `native_canvas` is `true`, canvas and sidebar backgrounds use
+    /// `Color::Reset` so panes float seamlessly on the host terminal background.
+    pub fn adapt_to_host(&self, host: &HostTerminalPalette, native_canvas: bool) -> Self {
+        let mode = host.bg.map(infer_polarity_bt601).unwrap_or(self.mode);
+        let tokens = DesignTokens::for_mode(mode);
+        let adaptive = AdaptivePalette::from_host(&tokens, self.depth, host, native_canvas);
+        Self {
+            mode,
+            depth: self.depth,
+            tokens,
+            adaptive,
+        }
     }
 
     /// Active polarity (`Dark` or `Light`).
@@ -105,10 +465,22 @@ impl TuiTheme {
         &self.tokens
     }
 
+    /// WCAG-repaired host-adaptive color palette.
+    pub const fn adaptive(&self) -> &AdaptivePalette {
+        &self.adaptive
+    }
+
+    /// Whether canvas & sidebar inherit the host terminal background (`Color::Reset`).
+    pub const fn is_native_canvas(&self) -> bool {
+        self.adaptive.native_canvas
+    }
+
     /// Explicitly switch polarity and recompute tokens.
     pub fn set_mode(&mut self, mode: ThemeMode) {
         self.mode = mode;
         self.tokens = DesignTokens::for_mode(mode);
+        self.adaptive =
+            AdaptivePalette::from_tokens(&self.tokens, self.depth, self.adaptive.native_canvas);
     }
 
     /// Flip between Dark and Light polarity and return the new mode.
@@ -123,7 +495,11 @@ impl TuiTheme {
 
     /// Return a copy of this theme adapted to a different [`ColorDepth`].
     pub fn with_depth(&self, depth: ColorDepth) -> Self {
-        Self::new(self.mode, depth)
+        let mut next = Self::new(self.mode, depth);
+        if self.adaptive.native_canvas {
+            next.adaptive = AdaptivePalette::from_tokens(&next.tokens, depth, true);
+        }
+        next
     }
 
     /// Convert a [`ResolvedColor`] into a Ratatui [`Color`].
@@ -150,6 +526,99 @@ impl TuiTheme {
         self.resolve_color(self.tokens.accent_token(token))
     }
 
+    /// High-contrast foreground intended for text on the active accent fill.
+    pub const fn accent_foreground(&self) -> Color {
+        self.adaptive.accent_fg
+    }
+
+    /// High-contrast foreground intended for warning/semantic banners (never white-on-yellow).
+    pub const fn fill_foreground(&self) -> Color {
+        self.adaptive.fill_fg
+    }
+
+    /// High-contrast foreground computed for an arbitrary banner fill `Rgb`.
+    pub fn fill_foreground_for(&self, fill: Rgb) -> Color {
+        self.resolve_color(contrasting_foreground(fill, self.adaptive.host_bg_rgb))
+    }
+
+    /// Canvas background color (`Color::Reset` when `native_canvas == true`).
+    pub const fn canvas_bg(&self) -> Color {
+        self.adaptive.canvas_bg
+    }
+
+    /// Sidebar background color (`Color::Reset` when `native_canvas == true`).
+    pub const fn sidebar_bg(&self) -> Color {
+        self.adaptive.sidebar_bg
+    }
+
+    /// Quiet border / muted metadata color (rescued when contrast `< 3.0`).
+    pub const fn overlay0_color(&self) -> Color {
+        self.adaptive.overlay0
+    }
+
+    /// Secondary text / focused scrollbar thumb color (rescued when contrast `< 3.0`).
+    pub const fn overlay1_color(&self) -> Color {
+        self.adaptive.overlay1
+    }
+
+    /// Subtle hairline / unfocused scrollbar track color.
+    pub const fn surface_dim_color(&self) -> Color {
+        self.adaptive.surface_dim
+    }
+
+    /// Focused pane border and mode pill accent color.
+    pub const fn focus_accent_color(&self) -> Color {
+        self.adaptive.accent
+    }
+
+    /// Resize mode pill accent color.
+    pub const fn resize_accent_color(&self) -> Color {
+        self.adaptive.resize_accent
+    }
+
+    /// Hue-preserving active-row highlight style (`contrast(bg) >= 1.3`, `contrast(fg) >= 4.5`).
+    pub fn active_row_style(&self) -> Style {
+        if self.depth == ColorDepth::Mono {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+                .fg(self.adaptive.text_fg)
+                .bg(self.adaptive.active_row_bg)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Calm uniform host-adaptive selection band (`28%` blend, strips noisy syntax modifiers).
+    pub fn selection_style(&self) -> Style {
+        if self.depth == ColorDepth::Mono {
+            Style::reset().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::reset()
+                .fg(self.adaptive.selection_fg)
+                .bg(self.adaptive.selection_bg)
+        }
+    }
+
+    /// Style for a unified 5-state calm [`Attention`] indicator.
+    pub fn attention_style(&self, attention: Attention) -> Style {
+        let (fg, modifier) = match attention {
+            Attention::Blocked => (self.adaptive.attention_blocked, Modifier::BOLD),
+            Attention::DoneUnseen => (self.adaptive.attention_done, Modifier::BOLD),
+            Attention::Working => (self.adaptive.attention_working, Modifier::empty()),
+            Attention::IdleSeen => (self.adaptive.attention_idle, Modifier::empty()),
+            Attention::Unknown => (self.adaptive.attention_unknown, Modifier::empty()),
+        };
+        let mut style = Style::default().fg(fg).add_modifier(modifier);
+        if self.depth == ColorDepth::Mono {
+            match attention {
+                Attention::Blocked => style = style.add_modifier(Modifier::UNDERLINED),
+                Attention::Unknown => style = style.add_modifier(Modifier::DIM),
+                _ => {}
+            }
+        }
+        style
+    }
+
     /// Background style for the outer window gutter.
     pub fn window_style(&self) -> Style {
         self.surface_pair(self.tokens.text, self.tokens.bg_window)
@@ -167,7 +636,13 @@ impl TuiTheme {
 
     /// Background style for the primary canvas surface.
     pub fn canvas_style(&self) -> Style {
-        self.surface_pair(self.tokens.text, self.tokens.bg_canvas)
+        if self.adaptive.native_canvas {
+            Style::default()
+                .fg(self.adaptive.text_fg)
+                .bg(self.adaptive.canvas_bg)
+        } else {
+            self.surface_pair(self.tokens.text, self.tokens.bg_canvas)
+        }
     }
 
     /// Background style for standard pane surfaces.
@@ -327,9 +802,9 @@ impl TuiTheme {
         self.surface_pair(self.tokens.text_secondary, self.tokens.bg_surface)
     }
 
-    /// Muted/secondary hint text style.
+    /// Muted/secondary hint text style (rescued automatically when host contrast `< 3.0`).
     pub fn dim_style(&self) -> Style {
-        let mut style = Style::default().fg(self.resolve_color(self.tokens.text_muted));
+        let mut style = Style::default().fg(self.adaptive.overlay0);
         if self.depth == ColorDepth::Mono {
             style = style.add_modifier(Modifier::DIM);
         }
@@ -554,5 +1029,135 @@ mod tests {
             ansi.status_style(StatusTone::Info).fg,
             Some(Color::Indexed(_))
         ));
+    }
+
+    #[test]
+    fn wcag_host_adaptation_repairs_active_row_muted_fill_and_selection() {
+        // Hostile light terminal: bright yellow warn, nearly-invisible ANSI 7 gray,
+        // dark blue accent, broken ANSI 8 bright-black colliding with text.
+        let mut light_host = HostTerminalPalette {
+            fg: Some(Rgb::hex(0x14171a)),
+            bg: Some(Rgb::hex(0xfbfcfd)),
+            ansi: [None; 16],
+        };
+        light_host.ansi[3] = Some(Rgb::hex(0xfacc15)); // yellow warning banner
+        light_host.ansi[4] = Some(Rgb::hex(0x1d4ed8)); // deep cobalt accent
+        light_host.ansi[7] = Some(Rgb::hex(0xe5e7eb)); // invisible gray on light bg (< 3.0)
+        light_host.ansi[8] = Some(Rgb::hex(0x1f2328)); // colliding dark gray
+
+        let base = TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor);
+        let adapted = base.adapt_to_host(&light_host, true);
+
+        // Polarity flips to Light and native canvas inherits Color::Reset.
+        assert_eq!(adapted.mode(), ThemeMode::Light);
+        assert!(adapted.is_native_canvas());
+        assert_eq!(adapted.canvas_bg(), Color::Reset);
+        assert_eq!(adapted.sidebar_bg(), Color::Reset);
+        assert_eq!(adapted.canvas_style().bg, Some(Color::Reset));
+
+        // Active-row tint preserves hue & meets contrast(bg) >= 1.3 and contrast(fg) >= 4.5.
+        let row_rgb = adapted.adaptive().active_row_rgb;
+        assert!(wcag_contrast_ratio(light_host.bg.unwrap(), row_rgb) >= 1.3);
+        assert!(wcag_contrast_ratio(light_host.fg.unwrap(), row_rgb) >= 4.5);
+
+        // Decoupled accent_fg (light on cobalt) vs fill_fg (dark on yellow — never white-on-yellow).
+        let accent_fg_rgb = adapted.adaptive().accent_fg_rgb;
+        let fill_fg_rgb = adapted.adaptive().fill_fg_rgb;
+        assert!(wcag_contrast_ratio(accent_fg_rgb, Rgb::hex(0x1d4ed8)) >= 4.5);
+        assert!(wcag_contrast_ratio(fill_fg_rgb, adapted.tokens().warn) >= 4.5);
+        assert_ne!(accent_fg_rgb, fill_fg_rgb);
+        // Explicit yellow fill also yields dark foreground.
+        assert_eq!(
+            adapted.fill_foreground_for(Rgb::hex(0xfacc15)),
+            Color::Rgb(0, 0, 0)
+        );
+
+        // Invisible muted ANSI 7 (< 3.0 contrast on light bg) is rescued to Color::Reset.
+        assert_eq!(adapted.overlay0_color(), Color::Reset);
+        assert_eq!(adapted.dim_style().fg, Some(Color::Reset));
+
+        // 28%-blend selection highlight maximizes WCAG contrast on both Light and Dark.
+        let sel_bg = adapted.adaptive().selection_bg_rgb;
+        let sel_fg = adapted.adaptive().selection_fg_rgb;
+        assert_eq!(sel_bg, blend_rgb(light_host.bg.unwrap(), BLACK, 28));
+        assert!(wcag_contrast_ratio(sel_fg, sel_bg) >= 7.0);
+
+        let dark_host = HostTerminalPalette {
+            fg: Some(Rgb::hex(0xe6e8ec)),
+            bg: Some(Rgb::hex(0x16181d)),
+            ansi: [None; 16],
+        };
+        let dark_adapted = base.adapt_to_host(&dark_host, false);
+        let dark_sel_bg = dark_adapted.adaptive().selection_bg_rgb;
+        let dark_sel_fg = dark_adapted.adaptive().selection_fg_rgb;
+        assert_eq!(dark_sel_bg, blend_rgb(dark_host.bg.unwrap(), WHITE, 28));
+        assert!(wcag_contrast_ratio(dark_sel_fg, dark_sel_bg) >= 4.5);
+    }
+
+    #[test]
+    fn active_row_tint_relaxes_to_3_0_only_when_4_5_impossible() {
+        // Low-contrast host pair (contrast ~4.65): 4.5 with >=1.3 bg band is impossible,
+        // so sweep cleanly falls back to >= 3.0.
+        let bg = Rgb::hex(0xfdf6e3);
+        let fg = Rgb::hex(0x657b83);
+        let tint = synthesize_active_row_tint(bg, fg, None);
+        assert!(wcag_contrast_ratio(bg, tint) >= 1.3);
+        assert!(wcag_contrast_ratio(fg, tint) >= 3.0);
+    }
+
+    #[test]
+    fn attention_taxonomy_priorities_glyphs_and_status_mapping() {
+        assert_eq!(
+            [
+                Attention::Blocked.priority(),
+                Attention::DoneUnseen.priority(),
+                Attention::Working.priority(),
+                Attention::IdleSeen.priority(),
+                Attention::Unknown.priority(),
+            ],
+            [4, 3, 2, 1, 0]
+        );
+        assert_eq!(
+            Attention::IdleSeen.escalate(Attention::DoneUnseen),
+            Attention::DoneUnseen
+        );
+        assert_eq!(
+            Attention::DoneUnseen.escalate(Attention::Blocked),
+            Attention::Blocked
+        );
+
+        for (status, seen, expected) in [
+            (AgentStatus::WaitingApproval, true, Attention::Blocked),
+            (AgentStatus::Red, false, Attention::Blocked),
+            (AgentStatus::Idle, false, Attention::DoneUnseen),
+            (AgentStatus::Idle, true, Attention::IdleSeen),
+            (AgentStatus::Running, false, Attention::Working),
+            (AgentStatus::Disconnected, true, Attention::Unknown),
+        ] {
+            assert_eq!(Attention::from_agent_status(status, seen), expected);
+        }
+
+        for (att, dot, sym) in [
+            (Attention::Blocked, "●", "×"),
+            (Attention::DoneUnseen, "●", "✓"),
+            (Attention::Working, "●", "◐"),
+            (Attention::IdleSeen, "○", "○"),
+            (Attention::Unknown, "·", "·"),
+        ] {
+            assert_eq!(badge_glyph(att, AttentionGlyphSet::Dots), dot);
+            assert_eq!(badge_glyph(att, AttentionGlyphSet::Symbols), sym);
+        }
+
+        let theme = TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor);
+        assert_ne!(
+            theme.attention_style(Attention::DoneUnseen).fg,
+            theme.attention_style(Attention::IdleSeen).fg
+        );
+        assert!(
+            theme
+                .attention_style(Attention::Blocked)
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
     }
 }
