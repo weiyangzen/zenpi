@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::layout::{PaneId, TabId};
+use crate::synergy::bento::{PaneId, TabId};
 
 /// Maximum UTF-8 bytes accepted for one slash command.
 pub const MAX_SLASH_INPUT_BYTES: usize = 16 * 1024;

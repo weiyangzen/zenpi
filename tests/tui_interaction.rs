@@ -4,9 +4,9 @@ use crossterm::event::{
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use zenpi::{
     core::Agent,
-    layout::{LayoutPreferences, PaneId, TabId},
     session::SessionStore,
     slash::{self, SlashCommand},
+    synergy::bento::{LayoutPreferences, PaneId, TabId},
     tui::{
         BentoBoxLayoutAdapter, HotZone, LeftPrompt, MessageRole, MessageTarget, TuiAction,
         TuiState, dispatch_slash_command,
@@ -585,8 +585,8 @@ fn clicking_the_arch_prompt_focuses_the_master_console() {
         .unwrap();
     let adapter = BentoBoxLayoutAdapter::new(state.workspace_layout(), Rect::new(0, 5, 140, 31));
     let arch = adapter.pane(PaneId::Arch).unwrap().rect;
-    let (_, arch_prompt) = zenpi::layout::arch_prompt_group(
-        zenpi::layout::PaneRect::new(arch.x, arch.y, arch.width, arch.height),
+    let (_, arch_prompt) = zenpi::synergy::bento::arch_prompt_group(
+        zenpi::synergy::bento::PaneRect::new(arch.x, arch.y, arch.width, arch.height),
         zenpi::tui::ARCH_PROMPT_PANE_ROWS,
     );
     state.handle_mouse(mouse(
@@ -599,8 +599,8 @@ fn clicking_the_arch_prompt_focuses_the_master_console() {
     assert_eq!(state.arch_input(), "x");
 
     let conversation = adapter.pane(PaneId::ProjectConversation).unwrap().rect;
-    let (_, discussion_prompt) = zenpi::layout::conversation_prompt_group(
-        zenpi::layout::PaneRect::new(
+    let (_, discussion_prompt) = zenpi::synergy::bento::conversation_prompt_group(
+        zenpi::synergy::bento::PaneRect::new(
             conversation.x,
             conversation.y,
             conversation.width,

@@ -111,7 +111,7 @@ fn display_only_ticks_do_not_schedule_project_writes_but_layout_changes_do() {
     state.focus_next_workspace_pane();
     assert!(state.layout_dirty());
     state.clear_layout_dirty();
-    state.set_workspace_pane_collapsed(zenpi::layout::PaneId::Resources, true);
+    state.set_workspace_pane_collapsed(zenpi::synergy::bento::PaneId::Resources, true);
     assert!(state.layout_dirty());
 }
 
@@ -462,7 +462,7 @@ fn stale_resume_writer_and_busy_owner_leave_the_tui_checkpoint_unchanged() {
 
 #[test]
 fn canonical_project_checkpoint_restores_session_projection_without_feature_tabs() {
-    use zenpi::layout::{PaneId, TabId};
+    use zenpi::synergy::bento::{PaneId, TabId};
     let root = tempdir().unwrap();
     let (mut state, _host) = host(root.path());
     state.set_workspace_tab(TabId::Session);
@@ -492,8 +492,8 @@ fn session_selection_fixture() -> (
     let owner = SessionStore::open(root.path().join("session-00.jsonl")).unwrap();
     let mut state = TuiState::default();
     state.refresh_session_snapshot(&owner);
-    state.set_workspace_tab(zenpi::layout::TabId::Session);
-    state.focus_workspace_pane(zenpi::layout::PaneId::SessionList);
+    state.set_workspace_tab(zenpi::synergy::bento::TabId::Session);
+    state.focus_workspace_pane(zenpi::synergy::bento::PaneId::SessionList);
     let rows = zenpi::session::list_sessions(root.path()).unwrap();
     assert_eq!(rows.len(), 20);
     (root, state, rows)
@@ -512,7 +512,7 @@ fn draw_session_selection(
     let workspace = ratatui::layout::Rect::new(0, 5, area.width, area.height - 9);
     zenpi::tui::BentoBoxLayoutAdapter::new(state.workspace_layout(), workspace)
         .visible_panes()
-        .find(|pane| pane.id == zenpi::layout::PaneId::SessionList)
+        .find(|pane| pane.id == zenpi::synergy::bento::PaneId::SessionList)
         .expect("visible session list")
         .rect
 }

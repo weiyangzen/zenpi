@@ -3,8 +3,8 @@ use std::time::Instant;
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 use zenpi::{
-    layout::{LayoutModel, TabId},
     runtime::{BackgroundRunner, JobOutcome, RuntimeConfig, RuntimeEvent},
+    synergy::bento::{LayoutModel, TabId},
     tui::{MessageRole, RenderScheduler, TuiState},
 };
 

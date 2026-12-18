@@ -9,7 +9,7 @@
 //!   bypass) plus a live dimension tooltip (`WxH | WxH (XX%)`).
 //! - **Preset Auto-Format BentoBox**: all five named presets (`Project`,
 //!   `Goal`, `Learn`, `Review`, `Session`) across `Narrow`/`Compact`/`Standard`
-//!   /`Wide` breakpoints via `crate::layout::LayoutModel`, parking unmapped or
+//!   /`Wide` breakpoints via `crate::synergy::bento::LayoutModel`, parking unmapped or
 //!   breakpoint-hidden live slots in a compact bottom **Overflow Dock**.
 //!
 //! Mode switching (`Freeform <-> Preset <-> Dashboard`) is strictly
@@ -26,15 +26,11 @@ use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::layout::{
-    Breakpoint, ColumnRatios, FocusDirection, LayoutModel, LayoutPreset, PaneCapabilities, PaneId,
-    TabId, Visibility,
-};
 use crate::synergy::bento::{
-    Axis, BentoError, BentoLayoutSpec, DashboardLayoutSpec, Direction, EPHEMERAL_SCALE,
-    FreeformLayout, FreeformNode, GridOptions, GridPlan, MAX_RATIO, MIN_RATIO, NodeId,
-    PageViewMode, PresetKind, PresetLayoutSpec, PresetMapping, Rect as BentoRect,
-    map_blocks_to_preset, optimize_grid_dims, snap,
+    Axis, BentoError, BentoLayoutSpec, Breakpoint, DashboardLayoutSpec, Direction, EPHEMERAL_SCALE,
+    FocusDirection, FreeformLayout, FreeformNode, GridOptions, GridPlan, LayoutModel, LayoutPreset,
+    NodeId, PageViewMode, PaneCapabilities, PaneId, PresetKind, PresetLayoutSpec, PresetMapping,
+    Rect as BentoRect, TabId, Visibility, optimize_grid_dims, snap, switch_preset_kind,
 };
 use crate::synergy::tokens::ColorDepth;
 use crate::tui::chrome::truncate_end_width;
@@ -124,56 +120,20 @@ impl BentoSlotRecord {
     }
 }
 
-/// Ordered preset slot names for `kind`, delegated to `crate::layout`.
+/// Ordered preset slot names for `kind`.
 pub fn preset_slot_names(kind: PresetKind) -> Vec<&'static str> {
-    LayoutPreset::for_tab(TabId::from_preset_kind(kind)).slot_names()
-}
-
-/// Build a [`LayoutModel`] synchronized with `preset`, `capabilities`, and optional focus.
-fn build_preset_model(
-    preset: &PresetLayoutSpec,
-    capabilities: PaneCapabilities,
-    focused: Option<PaneId>,
-) -> LayoutModel {
-    let tab = TabId::from_preset_kind(preset.kind);
-    let valid_panes: BTreeMap<&'static str, PaneId> = LayoutPreset::for_tab(tab)
-        .panes
-        .into_iter()
-        .map(|spec| (spec.id.as_str(), spec.id))
-        .collect();
-    let mut model = LayoutModel::new(tab).with_capabilities(capabilities);
-    model.set_ratios(ColumnRatios::from_preset_ratios(preset.ratios));
-    if valid_panes.contains_key(PaneId::Gantt.as_str()) {
-        model
-            .row_weights
-            .insert(PaneId::Gantt, preset.row_weights.gantt.clamp(1, 1000));
-    }
-    if valid_panes.contains_key(PaneId::Execution.as_str()) {
-        model.row_weights.insert(
-            PaneId::Execution,
-            preset.row_weights.execution.clamp(1, 1000),
-        );
-    }
-    for name in &preset.collapsed {
-        if let Some(&pane_id) = valid_panes.get(name.as_str()) {
-            model.collapsed.insert(pane_id);
-        }
-    }
-    if let Some(pane) = focused.filter(|p| valid_panes.values().any(|v| v == p)) {
-        model.set_focused(Some(pane));
-    }
-    model
+    LayoutPreset::for_tab(kind).slot_names()
 }
 
 /// Compute responsive terminal-cell rectangles for a `PresetLayoutSpec` inside `area`,
-/// reusing `crate::layout::LayoutModel::compute` for all breakpoint rules.
+/// reusing `crate::synergy::bento::LayoutModel::compute` for all breakpoint rules.
 pub fn compute_preset_rects(
     preset: &PresetLayoutSpec,
     area: Rect,
     capabilities: PaneCapabilities,
     focused: Option<PaneId>,
 ) -> (Breakpoint, Vec<(String, Rect, Visibility)>) {
-    let model = build_preset_model(preset, capabilities, focused);
+    let model = LayoutModel::from_preset_spec(preset, capabilities, focused);
     let snapshot = model.compute(area.width, area.height);
     let panes = snapshot
         .panes
@@ -289,6 +249,7 @@ impl DividerHitMap {
 pub struct DividerDragState {
     pub node: NodeId,
     pub axis: Axis,
+    pub topology_signature: u64,
     pub start_pos: f32,
     pub current_pos: f32,
     pub current_ratio: f32,
@@ -594,20 +555,29 @@ impl BentoController {
     }
 
     /// Switch preset kind in place without dropping or restarting live slots.
+    ///
+    /// Normalizes `collapsed` slot names for `kind` via [`switch_preset_kind`]
+    /// so `to_spec()` / `PresetLayoutSpec::validate()` never fails after a switch.
     pub fn set_preset_kind(&mut self, kind: PresetKind) -> PresetMapping {
-        self.preset.kind = kind;
+        let slots = self.live_slot_ids();
+        let mapping = switch_preset_kind(&mut self.preset, kind, &slots, None);
         self.focused_preset_pane = None;
-        self.recompute_preset_mapping()
+        self.last_mapping = mapping.clone();
+        self.overflow_dock = mapping.overflow.clone();
+        mapping
     }
 
     /// Toggle collapse state for a preset pane slot.
     pub fn toggle_preset_collapsed(&mut self, pane_id: PaneId) -> bool {
-        let name = pane_id.as_str().to_owned();
-        if let Some(idx) = self.preset.collapsed.iter().position(|c| c == &name) {
+        let name = pane_id.as_str();
+        if !preset_slot_names(self.preset.kind).contains(&name) {
+            return false;
+        }
+        if let Some(idx) = self.preset.collapsed.iter().position(|c| c == name) {
             self.preset.collapsed.remove(idx);
             false
         } else {
-            self.preset.collapsed.push(name);
+            self.preset.collapsed.push(name.to_owned());
             true
         }
     }
@@ -653,12 +623,12 @@ impl BentoController {
         }
     }
 
-    /// Re-run `map_blocks_to_preset` against all live slots while preserving valid bindings.
+    /// Re-run preset slot mapping against all live slots while preserving valid bindings
+    /// and normalizing collapsed slots for the active preset kind.
     pub fn recompute_preset_mapping(&mut self) -> PresetMapping {
         let slots = self.live_slot_ids();
-        let preset_slots = preset_slot_names(self.preset.kind);
-        let mapping = map_blocks_to_preset(&slots, &preset_slots, &self.preset.slot_bindings);
-        self.preset.slot_bindings = mapping.bound.clone();
+        let kind = self.preset.kind;
+        let mapping = switch_preset_kind(&mut self.preset, kind, &slots, None);
         self.last_mapping = mapping.clone();
         self.overflow_dock = mapping.overflow.clone();
         mapping
@@ -826,31 +796,9 @@ impl BentoController {
             return false;
         }
         match self.mode {
-            PageViewMode::Freeform => {
-                let (Some(root), Some(focused)) = (self.freeform.root(), self.freeform.focused())
-                else {
-                    return false;
-                };
-                if self.freeform.magnified().is_some() {
-                    return false;
-                }
-                let axis = match dir {
-                    FocusDirection::Left | FocusDirection::Right => Axis::Horizontal,
-                    FocusDirection::Up | FocusDirection::Down => Axis::Vertical,
-                };
-                let Some((split_id, is_first, cur_ratio)) =
-                    find_ancestor_split_for_axis(root, focused, axis)
-                else {
-                    return false;
-                };
-                let grow = matches!(dir, FocusDirection::Right | FocusDirection::Down);
-                let delta = if grow == is_first { step } else { -step };
-                let next = (cur_ratio + delta).clamp(MIN_RATIO, MAX_RATIO);
-                if (next - cur_ratio).abs() < 1e-4 {
-                    return false;
-                }
-                self.freeform.set_ratio(split_id, next).is_ok()
-            }
+            PageViewMode::Freeform => self
+                .freeform
+                .resize_focused(Direction::from_focus_direction(dir), step),
             PageViewMode::Preset => {
                 let area = self.last_hits.content_area();
                 let (w, h) = if area.width > 0 && area.height > 0 {
@@ -858,8 +806,11 @@ impl BentoController {
                 } else {
                     (140, 40)
                 };
-                let mut model =
-                    build_preset_model(&self.preset, self.capabilities, self.focused_preset_pane);
+                let mut model = LayoutModel::from_preset_spec(
+                    &self.preset,
+                    self.capabilities,
+                    self.focused_preset_pane,
+                );
                 if !model.adjust_focused_split(dir, w, h) {
                     return false;
                 }
@@ -879,21 +830,35 @@ impl BentoController {
                     return self.freeform.focused().map(str::to_owned);
                 }
                 let bounds = to_bento_rect(area);
-                let eph = self.freeform.ephemeral();
-                let rects: Vec<(String, Rect)> = self
+                if let Some(next) = self.freeform.focus_in_direction(
+                    Direction::from_focus_direction(dir),
+                    bounds,
+                    self.gap,
+                ) {
+                    return Some(next);
+                }
+                let slots = self.freeform.slots();
+                if slots.is_empty() {
+                    return None;
+                }
+                let next = match self
                     .freeform
-                    .compute_rects(bounds, self.gap)
-                    .into_iter()
-                    .filter(|(id, _)| Some(id.as_str()) != eph)
-                    .map(|(id, r)| (id, to_cell_rect(r, area)))
-                    .collect();
-                let next = pick_directional_target(self.freeform.focused(), &rects, dir)?;
-                let _ = self.freeform.focus(&next);
+                    .focused()
+                    .and_then(|cur| slots.iter().position(|id| id == cur))
+                {
+                    Some(idx) if dir.is_forward() => slots[(idx + 1) % slots.len()].clone(),
+                    Some(idx) => slots[(idx + slots.len() - 1) % slots.len()].clone(),
+                    None => slots[0].clone(),
+                };
+                let _ = self.freeform.set_focus(&next);
                 Some(next)
             }
             PageViewMode::Preset => {
-                let mut model =
-                    build_preset_model(&self.preset, self.capabilities, self.focused_preset_pane);
+                let mut model = LayoutModel::from_preset_spec(
+                    &self.preset,
+                    self.capabilities,
+                    self.focused_preset_pane,
+                );
                 let next = model.focus_direction(dir, area.width, area.height)?;
                 self.focused_preset_pane = Some(next);
                 Some(
@@ -947,6 +912,7 @@ impl BentoController {
                     self.active_drag = Some(DividerDragState {
                         node: hit.node,
                         axis: hit.axis,
+                        topology_signature: self.freeform.topology_signature(),
                         start_pos: pos,
                         current_pos: pos,
                         current_ratio: cur_ratio,
@@ -991,6 +957,10 @@ impl BentoController {
                 if !drag.button_held {
                     self.active_drag = None;
                     return BentoMouseOutcome::None;
+                }
+                if self.freeform.topology_signature() != drag.topology_signature {
+                    self.active_drag = None;
+                    return BentoMouseOutcome::Cancelled;
                 }
                 let bounds = to_bento_rect(area);
                 let raw_pos = match drag.axis {
@@ -2062,101 +2032,6 @@ fn split_child_dims(
     ((0, 0), (0, 0))
 }
 
-fn find_ancestor_split_for_axis(
-    root: &FreeformNode,
-    slot_id: &str,
-    want_axis: Axis,
-) -> Option<(NodeId, bool, f32)> {
-    let mut path: Vec<(NodeId, Axis, bool, f32)> = Vec::new();
-    fn walk(node: &FreeformNode, slot_id: &str, path: &mut Vec<(NodeId, Axis, bool, f32)>) -> bool {
-        match node {
-            FreeformNode::Leaf { slot_id: s } => s == slot_id,
-            FreeformNode::Split {
-                id,
-                axis,
-                ratio,
-                first,
-                second,
-            } => {
-                path.push((*id, *axis, true, *ratio));
-                if walk(first, slot_id, path) {
-                    return true;
-                }
-                path.pop();
-                path.push((*id, *axis, false, *ratio));
-                if walk(second, slot_id, path) {
-                    return true;
-                }
-                path.pop();
-                false
-            }
-        }
-    }
-    if !walk(root, slot_id, &mut path) {
-        return None;
-    }
-    path.into_iter()
-        .rev()
-        .find(|(_, axis, _, _)| *axis == want_axis)
-        .map(|(id, _, is_first, ratio)| (id, is_first, ratio))
-}
-
-fn pick_directional_target(
-    current_id: Option<&str>,
-    rects: &[(String, Rect)],
-    dir: FocusDirection,
-) -> Option<String> {
-    if rects.is_empty() {
-        return None;
-    }
-    let Some(cur_id) = current_id else {
-        return rects.first().map(|(id, _)| id.clone());
-    };
-    let Some((_, cur_rect)) = rects.iter().find(|(id, _)| id == cur_id) else {
-        return rects.first().map(|(id, _)| id.clone());
-    };
-    let cx = i32::from(cur_rect.x) + i32::from(cur_rect.width) / 2;
-    let cy = i32::from(cur_rect.y) + i32::from(cur_rect.height) / 2;
-    let mut best: Option<((u8, u32, u32), &str)> = None;
-    for (id, rect) in rects {
-        if id == cur_id || rect.width == 0 || rect.height == 0 {
-            continue;
-        }
-        let tx = i32::from(rect.x) + i32::from(rect.width) / 2;
-        let ty = i32::from(rect.y) + i32::from(rect.height) / 2;
-        let (primary, secondary) = match dir {
-            FocusDirection::Left if tx < cx => (cx - tx, (ty - cy).unsigned_abs()),
-            FocusDirection::Right if tx > cx => (tx - cx, (ty - cy).unsigned_abs()),
-            FocusDirection::Up if ty < cy => (cy - ty, (tx - cx).unsigned_abs()),
-            FocusDirection::Down if ty > cy => (ty - cy, (tx - cx).unsigned_abs()),
-            _ => continue,
-        };
-        let overlap = if dir.is_horizontal() {
-            cur_rect.y < rect.bottom() && rect.y < cur_rect.bottom()
-        } else {
-            cur_rect.x < rect.right() && rect.x < cur_rect.right()
-        };
-        let score = (
-            u8::from(!overlap),
-            u32::try_from(primary).unwrap_or(u32::MAX),
-            secondary,
-        );
-        if best.is_none_or(|(b, _)| score < b) {
-            best = Some((score, id.as_str()));
-        }
-    }
-    if let Some((_, id)) = best {
-        return Some(id.to_owned());
-    }
-    let idx = rects.iter().position(|(id, _)| id == cur_id).unwrap_or(0);
-    let next = if dir.is_forward() {
-        (idx + 1) % rects.len()
-    } else {
-        (idx + rects.len() - 1) % rects.len()
-    };
-    Some(rects[next].0.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2687,5 +2562,48 @@ mod tests {
             ),
             BentoMouseOutcome::FocusOverflow(chip_id)
         );
+    }
+
+    #[test]
+    fn preset_switch_normalizes_collapsed_and_topology_change_cancels_drag() {
+        let theme = TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor);
+        let mut ctrl = BentoController::new(PageViewMode::Preset, PresetKind::Learn);
+        assert!(ctrl.toggle_preset_collapsed(PaneId::LearnQueue));
+        assert!(ctrl.toggle_preset_collapsed(PaneId::Browser));
+        ctrl.set_preset_kind(PresetKind::Project);
+        let spec = ctrl.to_spec().expect("switched preset must validate");
+        assert_eq!(spec.preset.unwrap().collapsed, vec!["browser"]);
+
+        let mut ff = seeded_freeform(2);
+        let area = Rect::new(0, 0, 120, 36);
+        render_to_terminal(&mut ff, &theme, area.width, area.height);
+        let div = ff.last_hits().dividers()[0];
+        assert!(matches!(
+            ff.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: div.gutter.x,
+                    row: div.gutter.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                area,
+            ),
+            BentoMouseOutcome::DragStart { .. }
+        ));
+        // Concurrent tree mutation changes topology_signature -> drag aborts cleanly.
+        ff.split_v("blk-concurrent").expect("concurrent split");
+        assert_eq!(
+            ff.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: div.gutter.x + 4,
+                    row: div.gutter.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                area,
+            ),
+            BentoMouseOutcome::Cancelled
+        );
+        assert!(ff.active_drag().is_none());
     }
 }
