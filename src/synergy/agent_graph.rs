@@ -29,6 +29,8 @@ pub const MAX_AGENT_GRAPH_BYTES: usize = 1024 * 1024;
 pub const MAX_GRAPH_NODES: usize = 1024;
 /// Maximum edges retained in a merged or partitioned graph snapshot.
 pub const MAX_GRAPH_EDGES: usize = 4096;
+/// Node-ID prefix used for infrastructural remote-host anchor nodes.
+pub const INFRA_HOST_NODE_PREFIX: &str = "ssh-host:";
 
 /// Canonical logical geometry constants for layered DAG rendering.
 pub const DAG_CARD_W: f32 = 220.0;
@@ -47,6 +49,19 @@ pub enum AgentKind {
     Claude,
     Codex,
     Shell,
+}
+
+impl AgentKind {
+    /// Wire-format snake_case label matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ZenpiHeadless => "zenpi_headless",
+            Self::ZentermJob => "zenterm_job",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Shell => "shell",
+        }
+    }
 }
 
 /// How the agent is currently attached or executed.
@@ -257,13 +272,118 @@ pub struct PartitionedAgentGraph {
     pub dag_clusters: Vec<DagClusterLayout>,
 }
 
+/// Options controlling how [`partition_agent_graph_with_options`] separates
+/// infrastructural host-membership edges from logical agent-relation clusters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartitionOptions {
+    /// When `true`, exclude host-membership edges incident to `ssh-host:*`
+    /// infrastructure nodes so unrelated agents on the same host stay in
+    /// `independent_cards` instead of collapsing into one DAG cluster.
+    pub separate_host_membership: bool,
+    /// When `true`, omit `ssh-host:*` infrastructure anchor nodes from the
+    /// partitioned agent cards/clusters (their host identity remains on each
+    /// agent's `host` field).
+    pub exclude_infra_host_nodes: bool,
+    /// Optional allowlist of edge kinds participating in DAG clustering.
+    /// `None` keeps all five [`AgentEdgeKind`] variants.
+    pub include_edge_kinds: Option<BTreeSet<AgentEdgeKind>>,
+}
+
+impl PartitionOptions {
+    /// Preset separating purely infrastructural host-membership nodes/edges
+    /// from logical agent-relation DAG clusters.
+    pub fn logical_only() -> Self {
+        Self {
+            separate_host_membership: true,
+            exclude_infra_host_nodes: true,
+            include_edge_kinds: None,
+        }
+    }
+}
+
+/// Returns `true` if `id` is an infrastructural host anchor (`ssh-host:*`).
+pub fn is_infra_host_node_id(id: &str) -> bool {
+    id.starts_with(INFRA_HOST_NODE_PREFIX)
+}
+
+/// Returns `true` if `edge` connects an infrastructural host anchor to an agent.
+pub fn is_host_membership_edge(edge: &AgentEdgeDto) -> bool {
+    is_infra_host_node_id(&edge.from) || is_infra_host_node_id(&edge.to)
+}
+
+/// Produce a filtered [`AgentGraphSnapshot`] v1 containing only logical agent
+/// nodes and logical agent-to-agent relation edges (dropping `ssh-host:*`
+/// infrastructure anchors and host-membership edges).
+pub fn filter_logical_agent_graph(snapshot: &AgentGraphSnapshot) -> AgentGraphSnapshot {
+    let agents: Vec<AgentNodeDto> = snapshot
+        .agents
+        .iter()
+        .filter(|node| !is_infra_host_node_id(&node.id))
+        .cloned()
+        .collect();
+    let edges: Vec<AgentEdgeDto> = snapshot
+        .edges
+        .iter()
+        .filter(|edge| !is_host_membership_edge(edge))
+        .cloned()
+        .collect();
+    AgentGraphSnapshot {
+        schema_version: snapshot.schema_version,
+        project_root: snapshot.project_root.clone(),
+        generated_ms: snapshot.generated_ms,
+        agents,
+        edges,
+    }
+}
+
+/// Project a bounded [`AgentGraphSnapshot`] v1 window from a host [`AgentRegistry`].
+pub fn from_registry_window(
+    registry: &crate::synergy::bridge::AgentRegistry,
+    project_root: &str,
+    generated_ms: u64,
+    offset: usize,
+    limit: usize,
+) -> crate::synergy::bridge::AgentWindowProjection {
+    registry.project_window(project_root, generated_ms, offset, limit)
+}
+
+/// Project a bounded filtered/sorted [`AgentGraphSnapshot`] v1 window from a
+/// host [`AgentRegistry`].
+pub fn from_registry_query(
+    registry: &crate::synergy::bridge::AgentRegistry,
+    project_root: &str,
+    generated_ms: u64,
+    query: &crate::synergy::bridge::AgentViewQuery,
+    context: &crate::synergy::bridge::AgentQueryContext,
+    offset: usize,
+    limit: usize,
+) -> Result<
+    crate::synergy::bridge::AgentWindowProjection,
+    crate::synergy::bridge::QueryValidationError,
+> {
+    registry.project_window_with_query(project_root, generated_ms, query, context, offset, limit)
+}
+
 /// Partition `snapshot` into standalone cards vs deterministic layered Sugiyama DAG clusters.
 pub fn partition_agent_graph(snapshot: &AgentGraphSnapshot) -> PartitionedAgentGraph {
+    partition_agent_graph_with_options(snapshot, &PartitionOptions::default())
+}
+
+/// Partition `snapshot` into standalone cards vs deterministic layered Sugiyama
+/// DAG clusters according to `options`.
+pub fn partition_agent_graph_with_options(
+    snapshot: &AgentGraphSnapshot,
+    options: &PartitionOptions,
+) -> PartitionedAgentGraph {
     let mut node_map: BTreeMap<&str, &AgentNodeDto> = BTreeMap::new();
     for a in snapshot.agents.iter().take(MAX_GRAPH_NODES) {
-        if !a.id.is_empty() {
-            node_map.entry(a.id.as_str()).or_insert(a);
+        if a.id.is_empty() {
+            continue;
         }
+        if options.exclude_infra_host_nodes && is_infra_host_node_id(&a.id) {
+            continue;
+        }
+        node_map.entry(a.id.as_str()).or_insert(a);
     }
 
     // Deduplicate valid edges whose endpoints both exist and drop self-loops for clustering.
@@ -274,6 +394,14 @@ pub fn partition_agent_graph(snapshot: &AgentGraphSnapshot) -> PartitionedAgentG
         undir.entry(*id).or_default();
     }
     for e in snapshot.edges.iter().take(MAX_GRAPH_EDGES) {
+        if options.separate_host_membership && is_host_membership_edge(e) {
+            continue;
+        }
+        if let Some(allowed) = &options.include_edge_kinds
+            && !allowed.contains(&e.kind)
+        {
+            continue;
+        }
         if e.from == e.to
             || !node_map.contains_key(e.from.as_str())
             || !node_map.contains_key(e.to.as_str())
@@ -1452,5 +1580,100 @@ mod tests {
         );
         assert_eq!(DagRelation::Sibling.edge_kind(), AgentEdgeKind::SharedGoal);
         assert_eq!(DagRelation::All.edge_kind(), AgentEdgeKind::Handoff);
+    }
+
+    #[test]
+    fn logical_partition_separates_infra_host_membership_from_agent_clusters() {
+        let snap = AgentGraphSnapshot {
+            schema_version: AGENT_GRAPH_SCHEMA_VERSION,
+            project_root: "/proj".into(),
+            generated_ms: 500,
+            agents: vec![
+                agent("ssh-host:gpu-1", AgentStatus::Running, 0),
+                agent("solo-1", AgentStatus::Running, 0),
+                agent("solo-2", AgentStatus::Idle, 0),
+                agent("lead", AgentStatus::Running, 0),
+                agent("sub", AgentStatus::Green, 0),
+            ],
+            edges: vec![
+                AgentEdgeDto {
+                    from: "ssh-host:gpu-1".into(),
+                    to: "solo-1".into(),
+                    kind: AgentEdgeKind::SharedGoal,
+                    ..Default::default()
+                },
+                AgentEdgeDto {
+                    from: "ssh-host:gpu-1".into(),
+                    to: "solo-2".into(),
+                    kind: AgentEdgeKind::SharedGoal,
+                    ..Default::default()
+                },
+                AgentEdgeDto {
+                    from: "ssh-host:gpu-1".into(),
+                    to: "lead".into(),
+                    kind: AgentEdgeKind::SharedGoal,
+                    ..Default::default()
+                },
+                AgentEdgeDto {
+                    from: "ssh-host:gpu-1".into(),
+                    to: "sub".into(),
+                    kind: AgentEdgeKind::SharedGoal,
+                    ..Default::default()
+                },
+                AgentEdgeDto {
+                    from: "lead".into(),
+                    to: "sub".into(),
+                    kind: AgentEdgeKind::Spawn,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        // Default partition preserves backward-compatible connected-component behavior.
+        let legacy = partition_agent_graph(&snap);
+        assert!(legacy.independent_cards.is_empty());
+        assert_eq!(legacy.dag_clusters.len(), 1);
+        assert_eq!(legacy.dag_clusters[0].nodes.len(), 5);
+
+        // Logical-only partition keeps solo-1 and solo-2 as standalone cards and
+        // isolates lead -> sub into a clean 2-node DAG cluster.
+        let logical = partition_agent_graph_with_options(&snap, &PartitionOptions::logical_only());
+        let solo_ids: Vec<&str> = logical
+            .independent_cards
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(solo_ids, vec!["solo-1", "solo-2"]);
+        assert_eq!(logical.dag_clusters.len(), 1);
+        assert_eq!(logical.dag_clusters[0].nodes.len(), 2);
+        assert_eq!(logical.dag_clusters[0].edges.len(), 1);
+        assert_eq!(
+            logical.dag_clusters[0].edges[0].edge.kind,
+            AgentEdgeKind::Spawn
+        );
+
+        let filtered = filter_logical_agent_graph(&snap);
+        assert_eq!(filtered.agents.len(), 4);
+        assert_eq!(filtered.edges.len(), 1);
+    }
+
+    #[test]
+    fn registry_window_helper_projects_valid_v1_snapshot() {
+        use crate::synergy::bridge::AgentRegistry;
+
+        let mut reg = AgentRegistry::new();
+        for i in 0..1_200_usize {
+            reg.upsert_agent(
+                "ws-main",
+                agent(&format!("ag-{i:04}"), AgentStatus::Running, 0),
+            );
+        }
+        let proj = from_registry_window(&reg, "/repo", 42, 0, 128);
+        assert_eq!(proj.total_agents, 1_200);
+        assert_eq!(proj.snapshot.schema_version, AGENT_GRAPH_SCHEMA_VERSION);
+        assert_eq!(proj.snapshot.agents.len(), 128);
+        assert!(proj.truncated);
+        let bytes = to_json_bytes(&proj.snapshot).unwrap();
+        assert_eq!(parse_agent_graph_bytes(&bytes).unwrap(), proj.snapshot);
     }
 }
