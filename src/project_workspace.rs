@@ -472,26 +472,15 @@ pub struct OwnerControl {
     pub approval: Option<crate::approval::ApprovalCoordinator>,
 }
 
-/// Key for an arch owner's control entry.  Project owners are keyed by project
-/// id, so arch owners need a key that cannot collide with one.
-fn arch_owner_key(id: &str) -> String {
-    format!("arch:{id}")
-}
-
 pub struct ProjectOwnerPool {
     workspace: ProjectWorkspace,
     owners:
-        std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<crate::core::Agent>>>,
-    /// Independent arch master-session owners (ZS1-156). They are created
-    /// lazily, use a distinct journal, and are never part of the durable
-    /// project checkpoint, so the discussion lane cannot adopt their history.
-    arch_owners:
         std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<crate::core::Agent>>>,
     sessions: std::collections::BTreeMap<String, PathBuf>,
     overrides: crate::config::ConfigOverrides,
     echo_fixture: bool,
     /// ZS1-180: when the root owner runs with `--auto` (`Never`), every project
-    /// and arch owner is prepared with the same auto-approval policy.
+    /// owner is prepared with the same auto-approval policy.
     auto_approve: bool,
     session_root: PathBuf,
     initial_session: (String, PathBuf),
@@ -1134,7 +1123,6 @@ impl ProjectOwnerPool {
         Ok(Self {
             workspace,
             owners: [(id.clone(), std::sync::Arc::clone(&agent))].into(),
-            arch_owners: std::collections::BTreeMap::new(),
             initial_session: (id.clone(), session.clone()),
             contexts: [(id.clone(), ProjectContext::from_agent(&id, &owner))].into(),
             control: [(id.clone(), control)].into(),
@@ -1751,17 +1739,6 @@ impl ProjectOwnerPool {
         {
             return Err("quota growth master is busy or changed".into());
         }
-        let arch = self.existing_arch_owner(project);
-        let arch_guard = arch
-            .as_ref()
-            .map(|owner| owner.try_lock().map_err(|_| "quota growth arch is busy"))
-            .transpose()?;
-        if arch_guard
-            .as_ref()
-            .is_some_and(|agent| !crate::worktree::worker::WorkerOwner::idle(agent))
-        {
-            return Err("quota growth arch is busy".into());
-        }
         let keys: Vec<_> = (capacity..target.concurrency)
             .map(|slot| crate::worktree::worker::key(project, session, subtab, slot))
             .collect::<Result<_, _>>()?;
@@ -2044,17 +2021,6 @@ impl ProjectOwnerPool {
         let guard = owner.try_lock().map_err(|_| "quota master is busy")?;
         if !crate::worktree::worker::WorkerOwner::idle(&guard) {
             return Err("quota master is busy".into());
-        }
-        let arch = self.existing_arch_owner(scope.0);
-        let arch_guard = arch
-            .as_ref()
-            .map(|owner| owner.try_lock().map_err(|_| "quota arch is busy"))
-            .transpose()?;
-        if arch_guard
-            .as_ref()
-            .is_some_and(|agent| !crate::worktree::worker::WorkerOwner::idle(agent))
-        {
-            return Err("quota arch is busy".into());
         }
         self.commit_remote_subtabs_inner(
             scope.0,
@@ -2378,17 +2344,6 @@ impl ProjectOwnerPool {
         if !crate::worktree::worker::WorkerOwner::idle(&guard) {
             return Err("quota master is busy".into());
         }
-        let arch = self.existing_arch_owner(project);
-        let arch_guard = arch
-            .as_ref()
-            .map(|owner| owner.try_lock().map_err(|_| "quota arch owner is busy"))
-            .transpose()?;
-        if arch_guard
-            .as_ref()
-            .is_some_and(|agent| !crate::worktree::worker::WorkerOwner::idle(agent))
-        {
-            return Err("quota arch owner is busy".into());
-        }
         // A separate host can retain a detached writer absent from this pool.
         // Hold its existing slot leases through commit; never create workers.
         let crate::remote::protocol::Message::Request { arguments, .. } = &intent.request.payload
@@ -2555,18 +2510,6 @@ impl ProjectOwnerPool {
             || guard.input_port().is_preparing()
         {
             return Err("worktree owner is busy".into());
-        }
-        let arch = self.existing_arch_owner(project);
-        let arch_guard = arch
-            .as_ref()
-            .map(|owner| owner.try_lock().map_err(|_| "worktree arch owner is busy"))
-            .transpose()?;
-        if arch_guard.as_ref().is_some_and(|owner| {
-            owner.phase() != crate::core::AgentPhase::Idle
-                || owner.input_port().has_pending()
-                || owner.input_port().is_preparing()
-        }) {
-            return Err("worktree arch owner is busy".into());
         }
         let entries = list_worktrees(&base)?;
         if let Some(branch) = &intent.branch {
@@ -3185,137 +3128,8 @@ impl ProjectOwnerPool {
         self.owners.get(id).cloned()
     }
 
-    /// Lazily prepare the independent arch master-session owner for a project
-    /// (ZS1-156). It opens `<session dir>/arch.jsonl`, so it has its own
-    /// journal, model, and approval coordinator distinct from the discussion
-    /// owner.
-    pub fn arch_agent(
-        &mut self,
-        id: &str,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<crate::core::Agent>>, String> {
-        if let Some(existing) = self.arch_owners.get(id) {
-            return Ok(existing.clone());
-        }
-        let agent = self.prepare_arch_owner(id)?;
-        Ok(self.register_arch_owner(id, agent))
-    }
-    #[cfg(feature = "remote")]
-    pub(crate) fn existing_arch_owner(
-        &self,
-        id: &str,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::core::Agent>>> {
-        self.arch_owners.get(id).cloned()
-    }
-
-    /// Build the arch owner for a project: an independent agent on
-    /// `<session dir>/arch.jsonl` with the discussion owner's overrides and
-    /// approval policy, labelled so connection commands addressed to `arch`
-    /// reach this one and not the discussion owner.
-    fn prepare_arch_owner(&self, id: &str) -> Result<crate::core::Agent, String> {
-        let active = self
-            .owners
-            .get(id)
-            .cloned()
-            .ok_or("project owner not found")?;
-        let (arch_session, cwd, overrides, echo_fixture) = {
-            let agent = active.lock().map_err(|_| "project owner lock poisoned")?;
-            let session = agent.session().path().to_path_buf();
-            let arch_session = session.with_file_name("arch.jsonl");
-            let cwd = agent
-                .attachment_workspace_root()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from(agent.session().header().cwd.clone()));
-            (
-                arch_session,
-                cwd,
-                agent.project_overrides(),
-                agent.backend_name() == "echo",
-            )
-        };
-        let mut agent = crate::core::Agent::prepare_project_with_approval(
-            &arch_session,
-            &cwd,
-            overrides,
-            echo_fixture,
-            self.auto_approve,
-        )
-        .map_err(|error| error.to_string())?;
-        agent
-            .set_owner_label("arch")
-            .map_err(|error| error.to_string())?;
-        Ok(agent)
-    }
-
-    /// Publish an arch owner and its control handles under the project id.
-    /// Registered like any other owner: a host has to be able to drain and
-    /// answer this lane's approvals without taking its execution lock.
-    fn register_arch_owner(
-        &mut self,
-        id: &str,
-        agent: crate::core::Agent,
-    ) -> std::sync::Arc<std::sync::Mutex<crate::core::Agent>> {
-        let control = OwnerControl {
-            project: id.to_owned(),
-            input_port: agent.input_port(),
-            approval: agent.approval_coordinator(),
-        };
-        let handle = std::sync::Arc::new(std::sync::Mutex::new(agent));
-        self.arch_owners.insert(id.to_owned(), handle.clone());
-        self.control.insert(arch_owner_key(id), control);
-        handle
-    }
-
-    /// Reset the arch master session for `/new` in the arch console: archive
-    /// the old journal and prepare a fresh owner at the canonical
-    /// `arch.jsonl` path, so the reset survives host restarts. Refuses while
-    /// a master turn is running.
-    pub fn reset_arch(&mut self, id: &str) -> Result<(), String> {
-        let existing = self
-            .arch_owners
-            .get(id)
-            .cloned()
-            .ok_or("arch owner not found")?;
-        let old_path = {
-            let agent = existing.lock().map_err(|_| "arch owner lock poisoned")?;
-            if agent.phase() == crate::core::AgentPhase::Running {
-                return Err("arch session is running; cancel or wait before /new".into());
-            }
-            agent.session().path().to_path_buf()
-        };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let archive = old_path.with_file_name(format!("arch-{stamp}.jsonl"));
-        let renamed = old_path.exists();
-        if renamed {
-            std::fs::rename(&old_path, &archive).map_err(|e| e.to_string())?;
-        }
-        match self.prepare_arch_owner(id) {
-            Ok(fresh) => {
-                if let Ok(mut old) = existing.lock() {
-                    old.close();
-                }
-                self.register_arch_owner(id, fresh);
-                Ok(())
-            }
-            Err(error) => {
-                // Keep the old owner reachable and put its journal back.
-                if renamed {
-                    let _ = std::fs::rename(&archive, &old_path);
-                }
-                Err(error)
-            }
-        }
-    }
-
     pub fn close_all(&self) {
         for owner in self.owners.values() {
-            if let Ok(mut agent) = owner.lock() {
-                agent.close();
-            }
-        }
-        for owner in self.arch_owners.values() {
             if let Ok(mut agent) = owner.lock() {
                 agent.close();
             }
@@ -3399,12 +3213,6 @@ impl ProjectOwnerPool {
             .iter()
             .filter(|(key, _)| next_sessions.get(*key) != self.sessions.get(*key))
             .map(|(_, owner)| owner.clone())
-            .chain(
-                self.arch_owners
-                    .iter()
-                    .filter(|(key, _)| next_sessions.get(*key) != self.sessions.get(*key))
-                    .map(|(_, owner)| owner.clone()),
-            )
             .collect();
         let mut replaced_guards = Vec::new();
         for owner in &replaced_owners {
@@ -3516,18 +3324,8 @@ impl ProjectOwnerPool {
             keep
         });
         self.contexts.retain(|id, _| self.owners.contains_key(id));
-        // An arch owner carries its own key but answers for its project, so
-        // retention follows the project, not the key.
         self.control
             .retain(|_, control| self.owners.contains_key(&control.project));
-        self.arch_owners.retain(|key, owner| {
-            let keep =
-                self.owners.contains_key(key) && next_sessions.get(key) == self.sessions.get(key);
-            if !keep && let Ok(mut agent) = owner.try_lock() {
-                agent.close();
-            }
-            keep
-        });
         if let Some(agent) = prepared {
             self.contexts
                 .insert(id.clone(), ProjectContext::from_agent(&id, &agent));

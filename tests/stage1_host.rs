@@ -16,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
-use zenpi::{core::Agent, session::SessionStore};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_zenpi");
 
@@ -591,36 +590,6 @@ fn read_only_session_directory_fails_closed_without_mutation() {
         !session.exists(),
         "host created a session despite the denied directory"
     );
-}
-
-#[test]
-fn forged_external_manifest_is_rejected_by_the_host_importer() {
-    let _serial = serial_guard();
-    let directory = tempdir().unwrap();
-    let mut agent =
-        Agent::with_echo(SessionStore::open(directory.path().join("fake.jsonl")).unwrap());
-    let before = agent.session().events().len();
-    let forged = directory.path().join("forged.json");
-    fs::write(
-        &forged,
-        json!({"schema_version":2,"declaration":{"acceptance_passed":true,"status":"succeeded"}})
-            .to_string(),
-    )
-    .unwrap();
-
-    assert!(
-        zenpi::headless::import_blueprint_manifest(
-            &mut agent,
-            "missing-plan@1",
-            forged.to_str().unwrap()
-        )
-        .is_err()
-    );
-    assert!(
-        zenpi::headless::import_blueprint_manifest(&mut agent, "missing-plan@1", "absent.json")
-            .is_err()
-    );
-    assert_eq!(agent.session().events().len(), before);
 }
 
 fn parse_rss(stderr: &str) -> Option<f64> {

@@ -1636,3 +1636,57 @@ fn undrained_event_buffer_stays_bounded_across_one_hundred_turns() {
         "the newest deltas are retained"
     );
 }
+
+#[test]
+fn historical_persona_selected_decodes_cleanly_without_mbti_prompt_injection() {
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureInstructions {
+        captured: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Backend for CaptureInstructions {
+        crate::support::controlled_local_backend!();
+        fn complete(&self, request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push(request.instructions.unwrap_or_default().to_owned());
+            Ok(Completion::text("ok"))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy-persona.jsonl");
+    let mut session = SessionStore::open(&path).unwrap();
+    session
+        .append_event(serde_json::json!({"type": "persona_selected", "persona": "INTJ"}))
+        .unwrap();
+    drop(session);
+
+    let reopened = SessionStore::open_existing(&path).unwrap();
+    assert!(reopened.recovery_warnings().is_empty());
+    assert!(
+        reopened
+            .events()
+            .iter()
+            .any(|event| event["type"] == "persona_selected" && event["persona"] == "INTJ")
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        reopened,
+        Box::new(CaptureInstructions {
+            captured: Arc::clone(&captured),
+        }),
+    );
+    let reply = agent.process_sync("hello").unwrap();
+    assert_eq!(reply.assistant.unwrap().content, "ok");
+    let instructions = captured.lock().unwrap().join("\n");
+    assert!(
+        !instructions.contains("MBTI")
+            && !instructions.contains("INTJ")
+            && !instructions.contains("Communication preference:"),
+        "retired MBTI persona leaked into system instructions: {instructions}"
+    );
+}

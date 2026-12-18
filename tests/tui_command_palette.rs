@@ -582,7 +582,7 @@ fn tab_selects_the_visible_highlight_without_guessing_an_unpainted_menu() {
 fn idle_queue_refresh_preserves_the_painted_keyboard_selection() {
     use zenpi::input_queue::{InputQueueReply, QueueMode};
     let mut s = TuiState::default();
-    s.set_input("/persona ");
+    s.set_input("/approval ");
     render(&mut s);
     s.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     render(&mut s);
@@ -598,14 +598,14 @@ fn idle_queue_refresh_preserves_the_painted_keyboard_selection() {
     }
     // Tab must still choose the row the user actually saw, even before another paint.
     s.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(s.input(), "/persona INTP ");
+    assert_eq!(s.input(), "/approval always ");
 }
 
 #[test]
 fn queue_changes_keep_unrelated_selection_and_require_paint_for_changed_choices() {
     use zenpi::input_queue::{InputKind, InputQueueReply, InputStatus, QueuedInput};
     let mut s = TuiState::default();
-    s.set_input("/persona ");
+    s.set_input("/approval ");
     render(&mut s);
     s.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     render(&mut s);
@@ -625,7 +625,7 @@ fn queue_changes_keep_unrelated_selection_and_require_paint_for_changed_choices(
         duplicate: false,
     });
     s.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert_eq!(s.input(), "/persona INTP ");
+    assert_eq!(s.input(), "/approval always ");
 
     s.set_input("/input ");
     let choices = s.slash_choices();

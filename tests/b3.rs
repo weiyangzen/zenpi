@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use zenpi::b3::*;
 
 #[test]
@@ -35,7 +34,7 @@ fn signed_handoff_and_artifact_policy_are_fail_closed() {
 }
 
 #[test]
-fn accounting_evidence_and_gate_records_validate() {
+fn accounting_and_route_records_validate() {
     let limit = ResourceBudget {
         tokens: 10,
         wall_clock_ms: 20,
@@ -49,35 +48,6 @@ fn accounting_evidence_and_gate_records_validate() {
             ..ResourceBudget::default()
         })
         .unwrap();
-    let lease = ResourceLease {
-        lease_id: "lease".into(),
-        owner: "worker".into(),
-        workspace: "work".into(),
-        issued_at_ms: 1,
-        expires_at_ms: 10,
-        budget: limit,
-        spent: ResourceBudget::default(),
-        status: LeaseStatus::Leased,
-        parent: Some(ParentLeaseRef {
-            parent_lease_id: "parent".into(),
-            nested_run_id: "run".into(),
-            max_tokens: 1,
-        }),
-    };
-    assert!(lease.validate().is_ok());
-    assert!(lease.validate_at(10).is_err());
-    assert!(
-        EvidenceRecord {
-            evidence_id: "e".into(),
-            claim_id: "c".into(),
-            changed_paths: vec!["src/lib.rs".into()],
-            commands: vec!["cargo test".into()],
-            validation: "passed".into(),
-            master_state: "self_tested".into()
-        }
-        .validate()
-        .is_ok()
-    );
     assert!(
         RouteDecision {
             route_id: "r".into(),
@@ -89,51 +59,6 @@ fn accounting_evidence_and_gate_records_validate() {
         .validate()
         .is_ok()
     );
-    assert!(
-        EstimatorPolicy {
-            estimate_id: "est".into(),
-            task_ref: "task".into(),
-            estimated_parameters: BTreeMap::new(),
-            hard_caps: limit,
-            rationale: "bounded".into()
-        }
-        .validate()
-        .is_ok()
-    );
-    assert!(
-        LooperLog {
-            log_id: "log".into(),
-            grain: LogGrain::Task,
-            target_ref: "target".into(),
-            instrument_ref: "tool".into(),
-            observed_effect: ObservedEffect::Helped,
-            target_movement: "forward".into(),
-            evidence_refs: vec!["e".into()],
-            master_state: "self_tested".into()
-        }
-        .validate()
-        .is_ok()
-    );
-    let gate =
-        SideEffectGate::deny("g", SideEffectKind::PushOrPublish, "master", "wait", 1).unwrap();
-    assert_eq!(
-        gate.authorize(SideEffectKind::PushOrPublish),
-        Err(B3Error::SideEffectDenied)
-    );
-}
-
-#[test]
-fn manifest_requires_worker_self_test_then_master() {
-    let check = ValidationRecord::new("cargo test", ValidationOutcome::Passed).unwrap();
-    let mut manifest =
-        ResultManifest::new("claim", "worker", vec!["src/lib.rs".into()], vec![check]).unwrap();
-    assert_eq!(
-        manifest.accept_by("worker"),
-        Err(B3Error::MasterAuthorityRequired)
-    );
-    manifest.mark_self_tested().unwrap();
-    manifest.accept_by("master").unwrap();
-    assert!(manifest.is_accepted());
 }
 
 #[test]

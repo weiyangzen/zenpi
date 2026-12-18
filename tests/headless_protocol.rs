@@ -16,16 +16,13 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tempfile::tempdir;
 use zenpi::{
     approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy},
-    b3::ResourceBudget,
     backend::{Backend, BackendError, Completion, CompletionRequest, ProviderEvent},
     core::{Agent, Turn, TurnRole},
-    domain_store::DomainStore,
-    domains::{Blueprint, BlueprintItem, Goal, Learn},
     protocol::parse_line,
     session::{InterruptedOperation, OperationKind, SessionStore},
     tools::{SideEffectPolicy, ToolCall, ToolContext, ToolRegistry},
@@ -620,30 +617,6 @@ fn checkpoint_pages_and_mailbox_are_local_durable_and_addressed() {
         reply_records[0]["data"]["messages"][0]["message"]["payload"]["in_reply_to"],
         message_id
     );
-}
-
-/// Create a domain input under the process workspace so the host's
-/// workspace-relative path policy is exercised rather than bypassed with an
-/// absolute temporary path.
-fn workspace_domain_fixture(stem: &str, value: &str) -> (PathBuf, String) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let workspace = std::env::current_dir().unwrap();
-    let directory = workspace.join("target").join(format!(
-        "zenpi-domain-command-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(format!("{stem}.json"));
-    fs::write(&path, value).unwrap();
-    let relative = path
-        .strip_prefix(workspace)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    (directory, relative)
 }
 
 /// Keep the first provider call open until the host sends a cancellation. The
@@ -1584,7 +1557,7 @@ fn headless_slash_commands_are_control_plane_only() {
     let mut output = Vec::new();
     run_headless_sequential(agent, input.as_bytes(), &mut output).unwrap();
     let records = json_lines(&output);
-    for id in ["m", "s", "h", "c", "r", "l", "after", "q"] {
+    for id in ["m", "s", "h", "c", "after", "q"] {
         assert!(
             records.iter().any(|record| {
                 record["id"] == id && record["type"] == "response" && record["success"] == true
@@ -1592,14 +1565,17 @@ fn headless_slash_commands_are_control_plane_only() {
             "missing successful response for {id}"
         );
     }
-    for id in ["g", "e"] {
+    for id in ["g", "r", "l"] {
         let response = records.iter().find(|record| record["id"] == id).unwrap();
         assert_eq!(
             response["success"], false,
-            "unsupported {id} was reported as success"
+            "retired {id} was reported as success"
         );
-        assert_eq!(response["code"], "unsupported_command");
+        assert_eq!(response["code"], "retired_command");
     }
+    let unsupported_session = records.iter().find(|record| record["id"] == "e").unwrap();
+    assert_eq!(unsupported_session["success"], false);
+    assert_eq!(unsupported_session["code"], "unsupported_command");
     assert!(records.iter().any(|record| {
         record["id"] == "bad"
             && record["type"] == "response"
@@ -1611,7 +1587,6 @@ fn headless_slash_commands_are_control_plane_only() {
                 .as_str()
                 .is_some_and(|error| error.contains("unknown resource slash command"))
     }));
-    let unsupported_session = records.iter().find(|record| record["id"] == "e").unwrap();
     assert!(
         unsupported_session["error"]
             .as_str()
@@ -1625,15 +1600,7 @@ fn headless_slash_commands_are_control_plane_only() {
     );
     let session = SessionStore::open_existing(&path).unwrap();
     assert_eq!(session.turns().len(), 0, "slash input reached the model");
-    assert_eq!(session.runtime_intents().len(), 2);
-    for id in ["r", "l"] {
-        let response = records.iter().find(|record| record["id"] == id).unwrap();
-        assert_eq!(response["data"]["durable"], true);
-        assert_eq!(response["data"]["persisted"], true);
-        assert_eq!(response["data"]["delivery"], "journal_only");
-        assert_eq!(response["data"]["zenpi_started"], false);
-        assert_eq!(response["data"]["execution_state"], "untracked");
-    }
+    assert_eq!(session.runtime_intents().len(), 0);
     let status = records.iter().find(|record| record["id"] == "s").unwrap();
     assert_eq!(status["data"]["model"], "fixture");
 }
@@ -1810,14 +1777,14 @@ fn headless_session_lifecycle_and_queue_slash_commands_use_typed_owner() {
 }
 
 #[test]
-fn inspection_responses_redact_paths_and_reject_domain_escape() {
+fn inspection_responses_redact_paths_and_reject_retired_domain_commands() {
     let dir = tempdir().unwrap();
     let session_path = dir.path().join("inspection.jsonl");
     let agent = Agent::with_echo(SessionStore::open(&session_path).unwrap());
-    let domain_path = zenpi::domain_store::path_for_session(&session_path);
+    let domain_path = dir.path().join(zenpi::session::DOMAIN_STORE_FILE_NAME);
     assert!(
         !domain_path.exists(),
-        "read-only domain inspection must start without a snapshot"
+        "inspection must start without a legacy domain snapshot"
     );
     let input = concat!(
         "{\"type\":\"command\",\"id\":\"bp\",\"text\":\"/blueprint show\"}\n",
@@ -1830,8 +1797,8 @@ fn inspection_responses_redact_paths_and_reject_domain_escape() {
     let records = json_lines(&output);
 
     let blueprint = records.iter().find(|record| record["id"] == "bp").unwrap();
-    assert_eq!(blueprint["success"], true);
-    assert_eq!(blueprint["data"]["store"]["path"], "<domain-store>");
+    assert_eq!(blueprint["success"], false);
+    assert_eq!(blueprint["code"], "retired_command");
 
     let resources = records.iter().find(|record| record["id"] == "res").unwrap();
     assert_eq!(resources["success"], true);
@@ -1842,131 +1809,11 @@ fn inspection_responses_redact_paths_and_reject_domain_escape() {
         .find(|record| record["id"] == "escape")
         .unwrap();
     assert_eq!(escape["success"], false);
-    assert_eq!(escape["code"], "domain_input_path_denied");
+    assert_eq!(escape["code"], "retired_command");
     assert!(
         !domain_path.exists(),
-        "show/validate commands must not create a missing domain snapshot"
+        "retired commands must not create a legacy domain snapshot"
     );
-}
-
-#[test]
-fn headless_domain_put_commands_persist_and_round_trip() {
-    let blueprint = Blueprint::new(
-        "headless-plan",
-        "1",
-        vec![
-            BlueprintItem::new("build", 100),
-            BlueprintItem::new("verify", 200).with_dependencies(["build"]),
-        ],
-    )
-    .unwrap();
-    let goal = Goal::new("headless-goal", &blueprint, ResourceBudget::default(), None).unwrap();
-    let learn = Learn::new(
-        "headless-learn",
-        "src/core.rs",
-        "Docs/learn/core.md",
-        vec!["tests/headless_protocol.rs".into()],
-    )
-    .unwrap();
-    let (blueprint_dir, blueprint_path) =
-        workspace_domain_fixture("blueprint", &blueprint.encode_json().unwrap());
-    let (goal_dir, goal_path) =
-        workspace_domain_fixture("goal", &serde_json::to_string(&goal).unwrap());
-    let (learn_dir, learn_path) =
-        workspace_domain_fixture("learn", &serde_json::to_string(&learn).unwrap());
-
-    let session_path = blueprint_dir.join("session.jsonl");
-    let agent = Agent::with_echo(SessionStore::open(&session_path).unwrap());
-    let input = [
-        serde_json::json!({
-            "type": "command",
-            "id": "bp-put",
-            "text": format!("/blueprint put {blueprint_path}"),
-        }),
-        serde_json::json!({
-            "type": "command",
-            "id": "goal-put",
-            "text": format!("/goal put {goal_path}"),
-        }),
-        serde_json::json!({
-            "type": "command",
-            "id": "learn-put",
-            "text": format!("/learn put {learn_path}"),
-        }),
-        serde_json::json!({"type": "command", "id": "bp-show", "text": "/blueprint show"}),
-        serde_json::json!({"type": "command", "id": "goal-show", "text": "/goal show"}),
-        serde_json::json!({"type": "command", "id": "learn-show", "text": "/learn show"}),
-        serde_json::json!({"type": "shutdown", "id": "shutdown"}),
-    ]
-    .into_iter()
-    .map(|value| serde_json::to_string(&value).unwrap())
-    .collect::<Vec<_>>()
-    .join("\n")
-        + "\n";
-    let mut output = Vec::new();
-    run_headless_sequential(agent, input.into_bytes(), &mut output).unwrap();
-    let records = json_lines(&output);
-
-    for id in [
-        "bp-put",
-        "goal-put",
-        "learn-put",
-        "bp-show",
-        "goal-show",
-        "learn-show",
-    ] {
-        let response = records
-            .iter()
-            .find(|record| record["id"] == id)
-            .unwrap_or_else(|| panic!("missing response for {id}"));
-        assert_eq!(response["success"], true, "command {id} failed: {response}");
-        assert_eq!(
-            response["data"]["accepted"], true,
-            "command {id}: {response}"
-        );
-    }
-    assert_eq!(
-        records.iter().find(|r| r["id"] == "bp-put").unwrap()["data"]["change"],
-        "inserted"
-    );
-    assert_eq!(
-        records.iter().find(|r| r["id"] == "goal-put").unwrap()["data"]["change"],
-        "inserted"
-    );
-    assert_eq!(
-        records.iter().find(|r| r["id"] == "learn-put").unwrap()["data"]["change"],
-        "inserted"
-    );
-
-    let blueprint_view = records.iter().find(|r| r["id"] == "bp-show").unwrap();
-    assert_eq!(
-        blueprint_view["data"]["blueprints"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let goal_view = records.iter().find(|r| r["id"] == "goal-show").unwrap();
-    assert_eq!(goal_view["data"]["goals"].as_array().unwrap().len(), 1);
-    let learn_view = records.iter().find(|r| r["id"] == "learn-show").unwrap();
-    assert_eq!(learn_view["data"]["learns"].as_array().unwrap().len(), 1);
-
-    let store_path = zenpi::domain_store::path_for_session(&session_path);
-    let store = DomainStore::open(store_path).unwrap();
-    assert_eq!(store.blueprints().len(), 1);
-    assert_eq!(store.goals().len(), 1);
-    assert_eq!(store.learns().len(), 1);
-    assert_eq!(
-        SessionStore::open_existing(&session_path)
-            .unwrap()
-            .turns()
-            .len(),
-        0,
-        "domain control commands must not become provider turns"
-    );
-    let _ = fs::remove_dir_all(blueprint_dir);
-    let _ = fs::remove_dir_all(goal_dir);
-    let _ = fs::remove_dir_all(learn_dir);
 }
 
 #[cfg(unix)]

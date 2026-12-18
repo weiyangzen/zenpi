@@ -31,6 +31,9 @@ pub const MAX_SESSION_RECORD_BYTES: usize = 1024 * 1024;
 /// enough for long interactive histories while keeping untrusted paths from
 /// causing an unbounded allocation before JSON validation begins.
 pub const MAX_SESSION_BYTES: usize = 256 * 1024 * 1024;
+/// Historical domain-store filename retained solely so session discovery, GC,
+/// and remote catalogs never mistake legacy `domains.jsonl` files for sessions.
+pub const DOMAIN_STORE_FILE_NAME: &str = "domains.jsonl";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionHeader {
@@ -2649,8 +2652,7 @@ fn session_paths(directory: &Path) -> Result<Vec<PathBuf>, SessionError> {
         // A workspace-local domain store may live beside its session journal.
         // It is JSONL too, but it is not a session and opening it through
         // `SessionStore` would append a session header and corrupt the store.
-        if path.file_name().and_then(|name| name.to_str())
-            != Some(crate::domain_store::DOMAIN_STORE_FILE_NAME)
+        if path.file_name().and_then(|name| name.to_str()) != Some(DOMAIN_STORE_FILE_NAME)
             && path.extension().and_then(|value| value.to_str()) == Some("jsonl")
         {
             paths.push(path);
@@ -2859,8 +2861,7 @@ pub fn garbage_collect_sessions_with_active(
         // Domain snapshots use JSONL too, but are not sessions. Never let a
         // retention command remove the store that owns Blueprint/Goal/Learn
         // records.
-        if path.file_name().and_then(|name| name.to_str())
-            == Some(crate::domain_store::DOMAIN_STORE_FILE_NAME)
+        if path.file_name().and_then(|name| name.to_str()) == Some(DOMAIN_STORE_FILE_NAME)
             || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
         {
             continue;
@@ -3337,8 +3338,7 @@ pub fn latest_session_for_cwd(sessions_dir: &Path, cwd: &Path) -> Option<PathBuf
     {
         let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) != Some("jsonl")
-            || path.file_name().and_then(|name| name.to_str())
-                == Some(crate::domain_store::DOMAIN_STORE_FILE_NAME)
+            || path.file_name().and_then(|name| name.to_str()) == Some(DOMAIN_STORE_FILE_NAME)
         {
             continue;
         }

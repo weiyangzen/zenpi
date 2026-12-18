@@ -213,8 +213,7 @@ fn new_keeps_project_and_preferences_but_has_empty_history_and_durable_replay() 
     let temp = tempdir().unwrap();
     let root = temp.path().join("项目 space");
     fs::create_dir(&root).unwrap();
-    let mut initial = agent(&root);
-    initial.set_persona("ESFP").unwrap();
+    let initial = agent(&root);
     let old_port = initial.input_port();
     let old_id = initial.session().session_id().to_owned();
     let mut wire = Wire::new(initial);
@@ -244,12 +243,6 @@ fn new_keeps_project_and_preferences_but_has_empty_history_and_durable_replay() 
     let new_path = Path::new(new["data"]["new_session_path"].as_str().unwrap());
     let session = SessionStore::open_existing(new_path).unwrap();
     assert!(session.turns().is_empty());
-    assert!(
-        session
-            .events()
-            .iter()
-            .any(|e| e["type"] == "persona_selected" && e["persona"] == "ESFP")
-    );
     assert!(
         fs::read(root.join("initial.jsonl"))
             .unwrap()

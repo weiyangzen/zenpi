@@ -333,13 +333,18 @@ fn shared_resume_checkpoint_failure_preserves_actual_owner_draft_layout_and_meta
     let target = root.path().join("alternate.jsonl");
     let mut replacement =
         Agent::with_echo(SessionStore::open_in_workspace(&target, root.path()).unwrap());
-    replacement.set_persona("ISTJ").unwrap();
+    replacement.session_mut().rename("target-session").unwrap();
     let target_id = replacement.session().session_id().to_owned();
     drop(replacement);
     let (mut state, mut host) = host(root.path());
     host.restore_shared_workspace(&mut state).unwrap();
     let owner = host.active(&state);
-    owner.lock().unwrap().set_persona("ESFP").unwrap();
+    owner
+        .lock()
+        .unwrap()
+        .session_mut()
+        .rename("initial-session")
+        .unwrap();
     let old_session = owner.lock().unwrap().session().session_id().to_owned();
     #[cfg(feature = "remote")]
     let old_signal = zenpi::remote::wakeup::watch(&old_session).unwrap();
@@ -367,7 +372,10 @@ fn shared_resume_checkpoint_failure_preserves_actual_owner_draft_layout_and_meta
     assert_eq!(fs::read(&checkpoint).unwrap(), saved);
     assert!(Arc::ptr_eq(&owner, &host.active(&state)));
     assert_eq!(owner.lock().unwrap().session().session_id(), old_session);
-    assert_eq!(owner.lock().unwrap().persona(), "ESFP");
+    assert_eq!(
+        owner.lock().unwrap().session().session_name(),
+        Some("initial-session")
+    );
     host.resume_session(
         &mut state,
         &zenpi::slash::SessionAction::Open {
@@ -380,7 +388,10 @@ fn shared_resume_checkpoint_failure_preserves_actual_owner_draft_layout_and_meta
     #[cfg(feature = "remote")]
     assert_ne!(target_signal.revision(), observed.1);
     assert_eq!(owner.lock().unwrap().session().session_id(), target_id);
-    assert_eq!(owner.lock().unwrap().persona(), "ISTJ");
+    assert_eq!(
+        owner.lock().unwrap().session().session_name(),
+        Some("target-session")
+    );
     assert_eq!(state.input(), "keep unsent draft 世界");
     assert_eq!(
         state
