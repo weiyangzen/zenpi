@@ -141,6 +141,11 @@ pub enum SlashCommand {
     Pane {
         action: PaneAction,
     },
+    /// Switch the live TUI into or out of the Synergy shell (`freeform`,
+    /// `preset [project|goal|learn|review|session]`, `dashboard`, or `off`).
+    Synergy {
+        action: SynergyAction,
+    },
     /// Navigate the durable session owner. Parsing never touches the file
     /// system; hosts must execute supported actions explicitly.
     Session {
@@ -213,6 +218,18 @@ pub enum SlashCommand {
     Explore {
         args: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SynergyAction {
+    Freeform,
+    Preset {
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    Dashboard,
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +514,7 @@ impl SlashCommand {
             Self::Resources { .. } => "resources",
             Self::Layout { .. } => "layout",
             Self::Pane { .. } => "pane",
+            Self::Synergy { .. } => "synergy",
             Self::Session {
                 action: SessionAction::New,
             } => "new",
@@ -545,6 +563,7 @@ impl SlashCommand {
                 | Self::LearnResume { .. }
                 | Self::Layout { .. }
                 | Self::Pane { .. }
+                | Self::Synergy { .. }
                 | Self::Session { .. }
                 | Self::Mailbox { .. }
                 | Self::Recovery { .. }
@@ -708,6 +727,13 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         route: SlashRoute::Local,
         usage: "/pane [name|focus|collapse|expand|toggle NAME]",
         summary: "focus or change visibility of a BentoBox pane",
+    },
+    SlashCommandSpec {
+        name: "synergy",
+        aliases: NO_ALIASES,
+        route: SlashRoute::Local,
+        usage: "/synergy <freeform|preset [project|goal|learn|review|session]|dashboard|off>",
+        summary: "switch the Synergy shell mode or return to the legacy view",
     },
     SlashCommandSpec {
         name: "session",
@@ -1198,6 +1224,9 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
         "pane" => SlashCommand::Pane {
             action: parse_pane(args)?,
         },
+        "synergy" => SlashCommand::Synergy {
+            action: parse_synergy(args)?,
+        },
         "session" if command_lower != "agents" => SlashCommand::Session {
             action: parse_session(args)?,
         },
@@ -1572,6 +1601,28 @@ fn parse_layout(args: &[String]) -> Result<LayoutAction, SlashError> {
         value => Ok(LayoutAction::Preset {
             tab: Some(parse_tab(value)?),
         }),
+    }
+}
+
+fn parse_synergy(args: &[String]) -> Result<SynergyAction, SlashError> {
+    let Some(mode) = args.first() else {
+        return Err(SlashError::MissingArgument { command: "synergy" });
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "freeform" if args.len() == 1 => Ok(SynergyAction::Freeform),
+        "dashboard" if args.len() == 1 => Ok(SynergyAction::Dashboard),
+        "off" if args.len() == 1 => Ok(SynergyAction::Off),
+        "preset" if args.len() == 1 => Ok(SynergyAction::Preset { kind: None }),
+        "preset" if args.len() == 2 => {
+            let kind = args[1].to_ascii_lowercase();
+            match kind.as_str() {
+                "project" | "goal" | "learn" | "review" | "session" => {
+                    Ok(SynergyAction::Preset { kind: Some(kind) })
+                }
+                _ => Err(SlashError::UnexpectedArgument { command: "synergy" }),
+            }
+        }
+        _ => Err(SlashError::UnexpectedArgument { command: "synergy" }),
     }
 }
 

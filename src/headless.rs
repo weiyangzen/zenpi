@@ -436,9 +436,22 @@ impl ReplayState {
 
     fn cache_event(&mut self, sequence: u64, line: String) {
         const MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+        if self.replay_floor.is_some_and(|floor| sequence < floor) {
+            return;
+        }
         self.next_sequence = self.next_sequence.max(sequence.saturating_add(1));
-        self.event_bytes = self.event_bytes.saturating_add(line.len());
-        self.events.push_back((sequence, line));
+        if self.events.back().is_none_or(|(last, _)| sequence > *last) {
+            self.event_bytes = self.event_bytes.saturating_add(line.len());
+            self.events.push_back((sequence, line));
+        } else if let Err(index) = self
+            .events
+            .binary_search_by_key(&sequence, |(existing, _)| *existing)
+        {
+            self.event_bytes = self.event_bytes.saturating_add(line.len());
+            self.events.insert(index, (sequence, line));
+        } else {
+            return;
+        }
         while self.events.len() > MAX_REPLAY_EVENTS || self.event_bytes > MAX_REPLAY_BYTES {
             if let Some((evicted_sequence, evicted)) = self.events.pop_front() {
                 self.event_bytes = self.event_bytes.saturating_sub(evicted.len());
@@ -474,6 +487,7 @@ impl ReplayState {
             output.write_all(line.as_bytes())?;
             replayed += 1;
         }
+        gap |= expected < self.next_sequence;
         output.flush()?;
         Ok(ReplayReport {
             first_available,
@@ -587,7 +601,16 @@ impl ReplayState {
                 next.request_projects.insert(id.clone(), project.clone());
             }
         }
+        while let Some((seq, _)) = next.events.front() {
+            if *seq >= sequence_floor {
+                break;
+            }
+            if let Some((_, evicted)) = next.events.pop_front() {
+                next.event_bytes = next.event_bytes.saturating_sub(evicted.len());
+            }
+        }
         next.replay_floor = Some(next.replay_floor.unwrap_or(0).max(sequence_floor));
+        next.next_sequence = next.next_sequence.max(sequence_floor);
         next.emission_project = self.emission_project.clone();
         *self = next;
         Ok(())
@@ -8350,6 +8373,11 @@ fn execute_headless_slash(
         }
         SlashCommand::Layout { action } => headless_layout_action(action),
         SlashCommand::Pane { action } => headless_pane_action(action),
+        SlashCommand::Synergy { action } => Ok(SlashExecution::Response(json!({
+            "command": "synergy",
+            "action": action,
+            "tui_only": true,
+        }))),
         SlashCommand::Clear => Ok(SlashExecution::Response(json!({
             "command": "clear",
             "cleared": true,
@@ -9895,6 +9923,76 @@ mod replay_session_tests {
             replay.journal.as_ref().unwrap().session_path,
             fs::canonicalize(old.path()).unwrap()
         );
+    }
+
+    #[test]
+    fn replay_state_deduplicates_orders_and_detects_tail_and_reset_gaps() {
+        let mut state = ReplayState::default();
+        state.cache_event(0, "{\"seq\":0}\n".into());
+        state.cache_event(2, "{\"seq\":2}\n".into());
+        // Duplicate and out-of-order recovery entries keep strict ascending order.
+        state.cache_event(2, "{\"seq\":2-dup}\n".into());
+        state.cache_event(1, "{\"seq\":1}\n".into());
+        state.cache_event(0, "{\"seq\":0-dup}\n".into());
+        let mut out = Vec::new();
+        let report = state.replay_from(0, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"seq\":0}\n{\"seq\":1}\n{\"seq\":2}\n"
+        );
+        assert_eq!(report.replayed, 3);
+        assert!(!report.gap);
+        assert_eq!(report.first_available, Some(0));
+        assert_eq!(report.last_available, Some(2));
+
+        // Caught-up cursor has no gap; ahead cursor reports a gap.
+        let mut out = Vec::new();
+        let caught_up = state.replay_from(3, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(caught_up.replayed, 0);
+        assert!(!caught_up.gap);
+        let ahead = state.replay_from(4, &mut out).unwrap();
+        assert!(ahead.gap);
+
+        // Tail gap (missing sequence 3 before next_sequence 4) is reported.
+        let mut tail_gap_state = ReplayState::default();
+        tail_gap_state.cache_event(0, "{\"seq\":0}\n".into());
+        tail_gap_state.next_sequence = 2;
+        let mut out = Vec::new();
+        let tail = tail_gap_state.replay_from(0, &mut out).unwrap();
+        assert_eq!(tail.replayed, 1);
+        assert!(tail.gap);
+
+        // Events below replay_floor are ignored instead of appended out of order.
+        state.replay_floor = Some(2);
+        state.events.retain(|(seq, _)| *seq >= 2);
+        state.cache_event(1, "{\"seq\":1-late}\n".into());
+        let mut out = Vec::new();
+        let floored = state.replay_from(2, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "{\"seq\":2}\n");
+        assert_eq!(floored.replayed, 1);
+        assert!(!floored.gap);
+        let mut out = Vec::new();
+        let below_floor = state.replay_from(1, &mut out).unwrap();
+        assert!(below_floor.gap);
+
+        // Session reset aligns next_sequence with replay_floor and drops stale pre-floor events.
+        let dir = tempfile::tempdir().unwrap();
+        let old = SessionStore::open(dir.path().join("old.jsonl")).unwrap();
+        let new = SessionStore::open(dir.path().join("new.jsonl")).unwrap();
+        let mut target = ReplayState::open(&new).unwrap();
+        target
+            .remember_event(0, "{\"seq\":\"stale-0\"}\n".into())
+            .unwrap();
+        target.close().unwrap();
+        let mut switched = ReplayState::open(&old).unwrap();
+        switched.reset_for_session(&new, None, 42).unwrap();
+        assert_eq!(switched.next_sequence, 42);
+        assert!(switched.events.is_empty());
+        let mut out = Vec::new();
+        assert!(switched.replay_from(41, &mut out).unwrap().gap);
+        assert!(!switched.replay_from(42, &mut out).unwrap().gap);
+        assert!(switched.replay_from(43, &mut out).unwrap().gap);
     }
 }
 

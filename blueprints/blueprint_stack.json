@@ -1,0 +1,63 @@
+{
+  "schema_version": "b3ehive-blueprint-stack/v1",
+  "stack_id": "zenkit-labs-zenpi-synergy-v3",
+  "parent_master_entry": "../zenterm/blueprints/00_Master_Blueprint.md#MST-020",
+  "parent_federated_manifest": "../zenterm/blueprints/federated_synergy_stack.json",
+  "owned_paths_policy": "dag_ordered",
+  "budget_enforcement": "empirical",
+  "default_budget_loc_cap": 5000,
+  "layers": [
+    "L0",
+    "L1",
+    "L2",
+    "L3",
+    "L4"
+  ],
+  "blueprints": [
+    {
+      "blueprint_id": "zpm",
+      "role": "master",
+      "path": "blueprints/00_Zenpi_Master_Blueprint.md",
+      "gantt": "blueprints/00_Zenpi_Master_Gantt.md",
+      "stable_id_pattern": "^ZPM-[0-9]{3}$"
+    },
+    {
+      "blueprint_id": "zpp",
+      "role": "platform",
+      "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
+      "gantt": "blueprints/01_Platform_PiCore_Contracts_Gantt.md",
+      "stable_id_pattern": "^ZPP-[0-9]{3}$"
+    },
+    {
+      "blueprint_id": "zpt",
+      "role": "leaf",
+      "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
+      "gantt": "blueprints/02_Leaf_TuiCraft_Bento_Gantt.md",
+      "stable_id_pattern": "^ZPT-[0-9]{3}$"
+    },
+    {
+      "blueprint_id": "zpo",
+      "role": "leaf",
+      "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
+      "gantt": "blueprints/03_Leaf_SshRecovery_Ops_Gantt.md",
+      "stable_id_pattern": "^ZPO-[0-9]{3}$"
+    }
+  ],
+  "mandatory_leaf_deps": [
+    "zpm#ZPM-001",
+    "zpp#ZPP-001"
+  ],
+  "promoted_capabilities": [
+    "synergy-bento-tokens",
+    "agent-relation-dag",
+    "pi-core-parity",
+    "durable-session-recovery"
+  ],
+  "boundaries": {
+    "platform_root": "src/synergy",
+    "leaf_roots": {
+      "tui": "src/tui",
+      "ops": "src/ssh"
+    }
+  }
+}

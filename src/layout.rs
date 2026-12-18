@@ -50,6 +50,26 @@ impl TabId {
             Self::Session => "session",
         }
     }
+
+    pub const fn to_preset_kind(self) -> crate::synergy::bento::PresetKind {
+        match self {
+            Self::Project => crate::synergy::bento::PresetKind::Project,
+            Self::Goal => crate::synergy::bento::PresetKind::Goal,
+            Self::Learn => crate::synergy::bento::PresetKind::Learn,
+            Self::Review => crate::synergy::bento::PresetKind::Review,
+            Self::Session => crate::synergy::bento::PresetKind::Session,
+        }
+    }
+
+    pub const fn from_preset_kind(kind: crate::synergy::bento::PresetKind) -> Self {
+        match kind {
+            crate::synergy::bento::PresetKind::Project => Self::Project,
+            crate::synergy::bento::PresetKind::Goal => Self::Goal,
+            crate::synergy::bento::PresetKind::Learn => Self::Learn,
+            crate::synergy::bento::PresetKind::Review => Self::Review,
+            crate::synergy::bento::PresetKind::Session => Self::Session,
+        }
+    }
 }
 
 impl std::fmt::Display for TabId {
@@ -685,6 +705,18 @@ impl ColumnRatios {
         Self::new(values[0], values[1], values[2])
     }
 
+    pub const fn to_preset_ratios(self) -> crate::synergy::bento::PresetRatios {
+        crate::synergy::bento::PresetRatios {
+            left: self.left,
+            center: self.center,
+            right: self.right,
+        }
+    }
+
+    pub const fn from_preset_ratios(ratios: crate::synergy::bento::PresetRatios) -> Self {
+        Self::new(ratios.left, ratios.center, ratios.right)
+    }
+
     /// Nudge one column while preserving the 100-point total and bounded
     /// floors/ceilings.  Positive deltas grow the selected column; negative
     /// deltas shrink it.  The nearest neighbouring column supplies/receives
@@ -889,6 +921,11 @@ impl LayoutPreset {
     pub fn session() -> Self {
         Self::for_tab(TabId::Session)
     }
+
+    /// Stable slot names belonging to this preset in preset order.
+    pub fn slot_names(&self) -> Vec<&'static str> {
+        self.panes.iter().map(|spec| spec.id.as_str()).collect()
+    }
 }
 
 fn pane(
@@ -945,6 +982,76 @@ impl LayoutModel {
 
     pub fn preset(&self) -> LayoutPreset {
         LayoutPreset::for_tab(self.tab)
+    }
+
+    /// Export this preset model as a shared `BentoLayoutSpec` v1 document.
+    pub fn to_bento_spec(&self) -> crate::synergy::bento::BentoLayoutSpec {
+        let preset_spec = crate::synergy::bento::PresetLayoutSpec {
+            kind: self.tab.to_preset_kind(),
+            ratios: self.ratios.bounded().to_preset_ratios(),
+            row_weights: crate::synergy::bento::RowWeights {
+                gantt: self.row_weights.get(&PaneId::Gantt).copied().unwrap_or(70),
+                execution: self
+                    .row_weights
+                    .get(&PaneId::Execution)
+                    .copied()
+                    .unwrap_or(30),
+            },
+            collapsed: self
+                .collapsed
+                .iter()
+                .map(|pane| pane.as_str().to_owned())
+                .collect(),
+            slot_bindings: BTreeMap::new(),
+        };
+        crate::synergy::bento::BentoLayoutSpec {
+            schema_version: crate::synergy::bento::BENTO_SCHEMA_VERSION,
+            mode: crate::synergy::bento::PageViewMode::Preset,
+            preset: Some(preset_spec),
+            freeform: None,
+            dashboard: None,
+        }
+    }
+
+    /// Import a validated `BentoLayoutSpec` v1 preset into a [`LayoutModel`].
+    pub fn from_bento_spec(
+        spec: &crate::synergy::bento::BentoLayoutSpec,
+    ) -> Result<Self, LayoutError> {
+        spec.validate()
+            .map_err(|err| LayoutError::Json(err.to_string()))?;
+        let preset = spec
+            .preset
+            .as_ref()
+            .ok_or_else(|| LayoutError::Json("bento spec is missing `preset` section".into()))?;
+        let tab = TabId::from_preset_kind(preset.kind);
+        let valid_panes: BTreeMap<&'static str, PaneId> = LayoutPreset::for_tab(tab)
+            .panes
+            .into_iter()
+            .map(|p| (p.id.as_str(), p.id))
+            .collect();
+        let mut model = Self::new(tab);
+        model.ratios = ColumnRatios::from_preset_ratios(preset.ratios);
+        if valid_panes.contains_key(PaneId::Gantt.as_str()) {
+            model
+                .row_weights
+                .insert(PaneId::Gantt, preset.row_weights.gantt);
+        }
+        if valid_panes.contains_key(PaneId::Execution.as_str()) {
+            model
+                .row_weights
+                .insert(PaneId::Execution, preset.row_weights.execution);
+        }
+        for name in &preset.collapsed {
+            let Some(&pane_id) = valid_panes.get(name.as_str()) else {
+                return Err(LayoutError::Json(format!(
+                    "collapsed slot `{name}` does not belong to preset `{tab}`"
+                )));
+            };
+            model.collapsed.insert(pane_id);
+        }
+        let persisted = PersistedTabLayout::from_model(&model);
+        validate_tab_state(tab, &persisted)?;
+        Ok(model)
     }
 
     pub fn with_capabilities(mut self, capabilities: PaneCapabilities) -> Self {
@@ -1614,4 +1721,47 @@ fn weighted_partition(total: u32, weights: Vec<u16>) -> Vec<u16> {
         index += 1;
     }
     result
+}
+
+#[cfg(test)]
+mod synergy_bridge_tests {
+    use super::*;
+    use crate::synergy::bento::{BentoLayoutSpec, PageViewMode, PresetKind};
+
+    #[test]
+    fn bento_spec_round_trips_all_five_presets() {
+        for tab in TabId::ALL {
+            let mut model = LayoutModel::new(tab);
+            model.set_ratios(ColumnRatios::new(28, 42, 30));
+            model.set_collapsed(PaneId::Browser, true);
+            let spec = model.to_bento_spec();
+            assert_eq!(spec.mode, PageViewMode::Preset);
+            assert_eq!(spec.preset.as_ref().unwrap().kind, tab.to_preset_kind());
+            let bytes = spec.to_json_bytes().expect("encode");
+            let back = BentoLayoutSpec::from_json_bytes(&bytes).expect("decode");
+            let imported = LayoutModel::from_bento_spec(&back).expect("import");
+            assert_eq!(imported.tab, tab);
+            assert_eq!(imported.ratios, ColumnRatios::new(28, 42, 30));
+            assert!(imported.collapsed.contains(&PaneId::Browser));
+        }
+    }
+
+    #[test]
+    fn bento_spec_import_rejects_unknown_collapsed_slot() {
+        let mut spec = BentoLayoutSpec::preset_default(PresetKind::Review);
+        spec.preset
+            .as_mut()
+            .unwrap()
+            .collapsed
+            .push("nonexistent_pane".into());
+        assert!(LayoutModel::from_bento_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn slot_names_match_preset_panes() {
+        let names = LayoutPreset::project().slot_names();
+        assert!(names.contains(&"project_conversation"));
+        assert!(names.contains(&"gantt"));
+        assert!(names.contains(&"terminal"));
+    }
 }

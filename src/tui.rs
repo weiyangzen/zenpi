@@ -7,7 +7,11 @@
 //! cells; resize notifications are coalesced by [`RenderScheduler`] so a
 //! resize drag or a burst of stream chunks does not cause a draw per event.
 
+pub mod bento;
 pub(crate) mod bootstrap;
+pub mod chrome;
+pub mod dashboard;
+pub mod theme;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -119,13 +123,14 @@ impl MessageRole {
         }
     }
     fn style(self) -> Style {
+        let theme = theme::TuiTheme::default();
         let color = match self {
-            Self::User => Color::Cyan,
-            Self::Assistant => Color::Green,
-            Self::Reasoning => Color::DarkGray,
-            Self::Tool => Color::Magenta,
-            Self::System => Color::Blue,
-            Self::Error => Color::Red,
+            Self::User => theme.resolve_color(theme.tokens().info),
+            Self::Assistant => theme.resolve_color(theme.tokens().ok),
+            Self::Reasoning => theme.resolve_color(theme.tokens().text_muted),
+            Self::Tool => theme.accent_token_color(crate::synergy::tokens::AccentToken::Orchid),
+            Self::System => theme.accent_token_color(crate::synergy::tokens::AccentToken::Cobalt),
+            Self::Error => theme.resolve_color(theme.tokens().error),
         };
         Style::default().fg(color).add_modifier(Modifier::BOLD)
     }
@@ -1550,6 +1555,7 @@ impl TuiState {
     }
     fn render_approval(&mut self, frame: &mut Frame<'_>) {
         let project = self.active_project().to_owned();
+        let fg_warn = self.synergy_fg_warn();
         let Some(view) = self.approval_views.get_mut(&project) else {
             return;
         };
@@ -1575,7 +1581,7 @@ impl TuiState {
                 view.requests.len(),
                 if view.allow { "ALLOW" } else { "DENY" }
             ))
-            .border_style(Style::default().fg(Color::Yellow));
+            .border_style(Style::default().fg(fg_warn));
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
         let r = &view.requests[view.index];
@@ -1667,7 +1673,7 @@ impl TuiState {
             Paragraph::new(format!(
                 "{decision_hint}\nTab next · PgUp/PgDn scroll · Esc draft · Ctrl-C cancel"
             ))
-            .style(Style::default().fg(Color::Yellow)),
+            .style(Style::default().fg(fg_warn)),
             Rect::new(
                 inner.x,
                 inner.y + height,
@@ -3009,6 +3015,12 @@ pub struct TuiState {
     /// Rendered rows per transcript message (ZE-309); a streaming delta
     /// re-renders only its own message when the window is reassembled.
     message_rows: MessageRowCache,
+    /// Synergy v3 shell combining token theme, 2-row Chrome, dual BentoBox,
+    /// headless Agent Dashboard + DAG, and transport-agnostic recovery banners.
+    synergy_shell: SynergyTuiShell,
+    /// Whether the live TUI renders and routes input through `synergy_shell`
+    /// (`false` by default so legacy BentoBox behavior and tests are unchanged).
+    pub synergy_mode_active: bool,
     dirty: bool,
 }
 
@@ -3147,6 +3159,8 @@ impl TuiState {
             last_area: Rect::default(),
             cached_transcript: None,
             message_rows: MessageRowCache::default(),
+            synergy_shell: SynergyTuiShell::default(),
+            synergy_mode_active: false,
             dirty: true,
         }
     }
@@ -7333,6 +7347,7 @@ impl TuiState {
                 | "project"
                 | "layout"
                 | "pane"
+                | "synergy"
                 | "resources"
                 | "resource"
                 | "skills"
@@ -7681,11 +7696,11 @@ impl TuiState {
                 Line::from(Span::styled(
                     inline_token(&text, usize::from(area.width.saturating_sub(2))),
                     if i == selected {
-                        Style::default().fg(Color::Black).bg(Color::Cyan)
+                        self.synergy_shell.theme().tab_style(true, false)
                     } else if enabled {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(self.synergy_fg_text())
                     } else {
-                        Style::default().fg(Color::DarkGray)
+                        Style::default().fg(self.synergy_fg_muted())
                     },
                 ))
             })
@@ -7745,7 +7760,7 @@ impl TuiState {
         for text in [detail, source] {
             lines.push(Line::from(Span::styled(
                 menu_prefix(&text, source_width),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(self.synergy_fg_muted()),
             )));
         }
         if let Some((status, guidance)) = notice {
@@ -7755,7 +7770,7 @@ impl TuiState {
             {
                 lines.push(Line::from(Span::styled(
                     menu_prefix(text, source_width),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(self.synergy_fg_warn()),
                 )));
             }
         }
@@ -7831,6 +7846,13 @@ impl TuiState {
             }
             self.dirty = true;
             return TuiAction::Redraw;
+        }
+        if self.synergy_mode_active {
+            if self.synergy_shell.handle_mouse(mouse) {
+                self.dirty = true;
+                return TuiAction::Redraw;
+            }
+            return TuiAction::None;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && self
@@ -8519,6 +8541,23 @@ impl TuiState {
         // Shell PTY, so y/n decisions can never be typed into a child process.
         if let Some(action) = self.approval_key(key) {
             return action;
+        }
+        if self.synergy_mode_active {
+            if self.synergy_shell.handle_key(key) {
+                self.dirty = true;
+                return TuiAction::Redraw;
+            }
+            if key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && self.synergy_shell.chrome.rename.is_none()
+                && !self.synergy_shell.dashboard.drawer_open()
+            {
+                self.synergy_mode_active = false;
+                self.set_status("Synergy shell off");
+                self.dirty = true;
+                return TuiAction::Redraw;
+            }
+            return TuiAction::None;
         }
         if key.code == KeyCode::F(3) && key.modifiers.is_empty() && !self.modal_active() {
             return TuiAction::OpenPairing;
@@ -9751,16 +9790,16 @@ impl TuiState {
             ' '
         };
         let style = if self.busy {
-            Style::default().fg(Color::Yellow)
+            Style::default().fg(self.synergy_fg_warn())
         } else {
-            Style::default().fg(Color::DarkGray)
+            Style::default().fg(self.synergy_fg_muted())
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!(" {title} "),
                     Style::default()
-                        .fg(Color::White)
+                        .fg(self.synergy_fg_text())
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!(" {marker} "), style),
@@ -9783,7 +9822,7 @@ impl TuiState {
                         .filter(|(_, t)| t.elapsed() < COPY_NOTICE_TTL)
                         .map(|(text, _)| format!(" | {text}"))
                         .unwrap_or_default(),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(self.synergy_fg_info()),
                 ),
                 Span::styled(
                     self.transcript_ux
@@ -9800,14 +9839,14 @@ impl TuiState {
                             format!(" | model {}{}", inline_token(m, 64), actual)
                         })
                         .unwrap_or_default(),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(self.synergy_fg_info()),
                 ),
                 Span::styled(
                     self.transcript_ux
                         .usage
                         .map(|u| format!(" | in {} out {}", u.input_tokens, u.output_tokens))
                         .unwrap_or_else(|| " | tokens —".into()),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(self.synergy_fg_muted()),
                 ),
                 Span::styled(
                     self.transcript_ux
@@ -9815,7 +9854,7 @@ impl TuiState {
                         .zip(self.transcript_ux.context_limit)
                         .map(|(used, budget)| format!(" | history ~{used}/{budget}"))
                         .unwrap_or_default(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(self.synergy_fg_muted()),
                 ),
                 Span::styled(
                     {
@@ -9826,14 +9865,14 @@ impl TuiState {
                             String::new()
                         }
                     },
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(self.synergy_fg_warn()),
                 ),
                 Span::styled(
                     self.project_metadata(self.active_project())
                         .filter(|m| !m.cwd.is_empty())
                         .map(|m| format!(" | {}", m.cwd))
                         .unwrap_or_default(),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(self.synergy_fg_muted()),
                 ),
             ])),
             area,
@@ -9870,7 +9909,7 @@ impl TuiState {
                 {
                     crate::persona::color(&self.persona)
                 } else {
-                    Color::DarkGray
+                    self.synergy_fg_muted()
                 },
             ))
             .title(title);
@@ -9964,7 +10003,7 @@ impl TuiState {
             let width = (UnicodeWidthStr::width(label.as_str()) as u16).min(area.width - 2);
             let rect = Rect::new(area.right() - width - 1, area.y, width, 1);
             frame.render_widget(
-                Paragraph::new(label).style(Style::default().fg(Color::Yellow)),
+                Paragraph::new(label).style(Style::default().fg(self.synergy_fg_warn())),
                 rect,
             );
             self.follow_hit = Some(rect);
@@ -10018,9 +10057,9 @@ impl TuiState {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(if self.busy {
-                Color::Yellow
+                self.synergy_fg_warn()
             } else {
-                Color::Cyan
+                self.synergy_fg_focus()
             }))
             .title(if self.busy {
                 format!(
@@ -10153,7 +10192,7 @@ impl TuiState {
             .unwrap_or_default();
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(Style::default().fg(self.synergy_fg_warn()))
             .title(" Goal · Enter save · Esc cancel ");
         let inner = block.inner(area);
         let width = usize::from(inner.width).max(1);
@@ -10200,9 +10239,9 @@ impl TuiState {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(if focused {
-                Color::Cyan
+                self.synergy_fg_focus()
             } else {
-                Color::DarkGray
+                self.synergy_fg_muted()
             }))
             .title(if self.master_busy {
                 format!(" Arch · {} 思考中 ", self.spinner_frame())
@@ -10223,9 +10262,9 @@ impl TuiState {
                     Span::styled(
                         format!("{}: ", message.role.label()),
                         Style::default().fg(match message.role {
-                            MessageRole::User => Color::Cyan,
-                            MessageRole::Error => Color::Red,
-                            _ => Color::Gray,
+                            MessageRole::User => self.synergy_fg_info(),
+                            MessageRole::Error => self.synergy_fg_error(),
+                            _ => self.synergy_fg_secondary(),
                         }),
                     ),
                     Span::raw(message.text.clone()),
@@ -10235,7 +10274,7 @@ impl TuiState {
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
                 "arch console idle · !cmd bash · text steer",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(self.synergy_fg_muted()),
             )));
         }
         frame.render_widget(
@@ -10256,7 +10295,11 @@ impl TuiState {
         let focused = self.arch_prompt_focused();
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if focused { Color::Cyan } else { Color::Magenta }))
+            .border_style(Style::default().fg(if focused {
+                self.synergy_fg_focus()
+            } else {
+                self.synergy_accent_orchid()
+            }))
             .title(if focused {
                 " Arch prompt · !cmd bash · text steer · Enter send "
             } else {
@@ -10346,9 +10389,9 @@ impl TuiState {
                     if unsaved.is_none()
                         && (pending_approval.is_some() || background_approval.is_some())
                     {
-                        Color::Yellow
+                        self.synergy_fg_warn()
                     } else {
-                        Color::DarkGray
+                        self.synergy_fg_muted()
                     },
                 ),
             )),
@@ -10385,7 +10428,7 @@ impl TuiState {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_to_width(hint, usize::from(area.width)),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(self.synergy_fg_muted()),
             )),
             area,
         );
@@ -10401,6 +10444,10 @@ impl TuiState {
     pub fn render_bentobox(&mut self, frame: &mut Frame<'_>, _title: &str) {
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
+            return;
+        }
+        if self.synergy_mode_active {
+            self.render_synergy(frame);
             return;
         }
         if area != self.last_area {
@@ -10504,39 +10551,16 @@ impl TuiState {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        // Left: a six-row pixel-art ZENPI banner. Right: the double-row tab
-        // block, side by side with no gap. There is no narrow-screen fallback:
-        // if the banner does not fit, it disappears entirely.
-        let banner = zenpi_banner();
-        let banner_width = banner.first().map(|line| line.chars().count()).unwrap_or(0) as u16;
-        let logo_width = if banner_width > 0 && area.width >= banner_width + 40 {
-            banner_width
-        } else {
-            0
-        };
-        if logo_width > 0 {
-            for (row, line) in zenpi_banner_lines().into_iter().enumerate() {
-                let y = area.y + row as u16;
-                if y >= area.bottom() {
-                    break;
-                }
-                frame.render_widget(Paragraph::new(line), Rect::new(area.x, y, banner_width, 1));
-            }
-        }
-        let info = Rect::new(
-            area.x + logo_width,
-            area.y,
-            area.width.saturating_sub(logo_width),
-            area.height,
-        );
-        // Layer-1 workspaces get up to three rows; layer-2 Worktrees up to two.
-        let top_height = 2u16.min(info.height);
-        let top = Rect::new(info.x, info.y, info.width, top_height);
+        // Replace the legacy 5-row ASCII block banner with full-width
+        // token-styled L1/L2 chrome rows while keeping session/worktree hit
+        // targets intact for existing callers.
+        let top_height = 2u16.min(area.height);
+        let top = Rect::new(area.x, area.y, area.width, top_height);
         let bottom = Rect::new(
-            info.x,
-            info.y + top_height,
-            info.width,
-            info.height.saturating_sub(top_height),
+            area.x,
+            area.y + top_height,
+            area.width,
+            area.height.saturating_sub(top_height),
         );
         self.render_tab_layer(frame, top, true);
         self.render_tab_layer(frame, bottom, false);
@@ -10567,7 +10591,7 @@ impl TuiState {
         let shown_len = shown.chars().count();
         let mut text = String::from(prefix);
         frame.render_widget(
-            Paragraph::new(prefix).style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(prefix).style(Style::default().fg(self.synergy_fg_muted())),
             Rect::new(area.x, area.y, prefix_len.min(width) as u16, 1),
         );
         if prefix_len + shown_len < width {
@@ -10579,9 +10603,9 @@ impl TuiState {
             );
             frame.render_widget(
                 Paragraph::new(shown.clone()).style(Style::default().fg(if editing {
-                    Color::Yellow
+                    self.synergy_fg_warn()
                 } else {
-                    Color::White
+                    self.synergy_fg_text()
                 })),
                 label_rect,
             );
@@ -10590,7 +10614,8 @@ impl TuiState {
             let suffix_available = width - prefix_len - shown_len;
             let suffix_shown = truncate_chars(suffix, suffix_available);
             frame.render_widget(
-                Paragraph::new(suffix_shown.clone()).style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(suffix_shown.clone())
+                    .style(Style::default().fg(self.synergy_fg_muted())),
                 Rect::new(
                     area.x + (prefix_len + shown_len) as u16,
                     area.y,
@@ -10667,7 +10692,7 @@ impl TuiState {
         } else {
             let shown = truncate_chars(&header, width);
             frame.render_widget(
-                Paragraph::new(shown.clone()).style(Style::default().fg(Color::DarkGray)),
+                Paragraph::new(shown.clone()).style(Style::default().fg(self.synergy_fg_muted())),
                 Rect::new(area.x, area.y, width as u16, 1),
             );
             shown
@@ -10697,19 +10722,20 @@ impl TuiState {
                 let shown = truncate_chars(text, available);
                 let shown_len = shown.chars().count();
                 let colour = if *kind == 0 && *index == active {
-                    Color::Cyan
+                    self.synergy_fg_info()
                 } else if *kind == 1 {
-                    Color::Red
+                    self.synergy_fg_error()
                 } else if *kind == 2 || *kind == 3 {
-                    Color::Yellow
+                    self.synergy_fg_warn()
                 } else if *kind == 5 {
-                    Color::LightGreen
+                    self.synergy_fg_ok()
                 } else if *kind == 4 {
-                    Color::White
+                    self.synergy_fg_text()
                 } else if layer1 {
-                    self.project_style_color(*index).unwrap_or(Color::White)
+                    self.project_style_color(*index)
+                        .unwrap_or_else(|| self.synergy_fg_text())
                 } else {
-                    Color::Gray
+                    self.synergy_fg_secondary()
                 };
                 let rect = Rect::new(
                     area.x + column as u16,
@@ -10730,7 +10756,7 @@ impl TuiState {
             let sep_len = separator.chars().count();
             if column + sep_len <= width && row < max_rows {
                 frame.render_widget(
-                    Paragraph::new(separator).style(Style::default().fg(Color::DarkGray)),
+                    Paragraph::new(separator).style(Style::default().fg(self.synergy_fg_muted())),
                     Rect::new(
                         area.x + column as u16,
                         area.y + row as u16,
@@ -10939,9 +10965,9 @@ impl TuiState {
             .borders(Borders::ALL)
             .border_style(
                 Style::default().fg(if self.workspace_layout.focused == Some(id) {
-                    Color::Cyan
+                    self.synergy_fg_focus()
                 } else {
-                    Color::DarkGray
+                    self.synergy_fg_muted()
                 }),
             )
             .title(title);
@@ -10956,7 +10982,7 @@ impl TuiState {
             _ => ratatui::text::Text::from(content),
         };
         let paragraph = Paragraph::new(text)
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(self.synergy_fg_muted()))
             .block(block)
             .scroll((scroll.min(usize::from(u16::MAX)) as u16, 0));
         // Session selection and mouse hits address items, so every item must
@@ -11569,6 +11595,12 @@ impl TuiState {
         let summary = self.resource_zoom_summary();
         let project = self.active_project().to_owned();
         let blink_on = self.spinner_tick.is_multiple_of(2);
+        let fg_focus = self.synergy_fg_focus();
+        let fg_info = self.synergy_fg_info();
+        let fg_warn = self.synergy_fg_warn();
+        let fg_muted = self.synergy_fg_muted();
+        let fg_orchid = self.synergy_accent_orchid();
+        let fg_cobalt = self.synergy_accent_cobalt();
         let Some(zoom) = self.resources_zoom.as_mut() else {
             return;
         };
@@ -11581,7 +11613,7 @@ impl TuiState {
         zoom.area = area;
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(Style::default().fg(fg_focus))
             .title(" Resources \u{b7} headless \u{89c2}\u{5bdf}\u{6a21}\u{5f0f} \u{b7} \u{2190}\u{2191}\u{2193}\u{2192} \u{9009}\u{62e9} \u{b7} Enter \u{8be6}\u{60c5} \u{b7} r \u{5237}\u{65b0} \u{b7} \u{53cc}\u{51fb}/Esc \u{8fd4}\u{56de} ");
         let inner = block.inner(area);
         frame.render_widget(Clear, area);
@@ -11591,7 +11623,7 @@ impl TuiState {
         }
         frame.render_widget(
             Paragraph::new(truncate_cells(&summary, usize::from(inner.width)))
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(fg_muted)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
         let body = Rect {
@@ -11665,19 +11697,15 @@ impl TuiState {
                 );
                 zoom.tile_rects.push(rect);
                 let accent = match slot.kind {
-                    WorkerSlotKind::MasterPm => Color::Yellow,
-                    WorkerSlotKind::MasterArch => Color::Magenta,
-                    WorkerSlotKind::Worktree => Color::Blue,
+                    WorkerSlotKind::MasterPm => fg_warn,
+                    WorkerSlotKind::MasterArch => fg_orchid,
+                    WorkerSlotKind::Worktree => fg_cobalt,
                 };
-                // ZS1-185: a busy worker blinks; the selected tile stays cyan.
+                // ZS1-185: a busy worker blinks; the selected tile stays accented.
                 let colour = if index == zoom.selected {
-                    Color::Cyan
+                    fg_focus
                 } else if slot.busy {
-                    if blink_on {
-                        Color::LightYellow
-                    } else {
-                        Color::DarkGray
-                    }
+                    if blink_on { fg_warn } else { fg_muted }
                 } else {
                     accent
                 };
@@ -11753,7 +11781,7 @@ impl TuiState {
                     slot.kind.label(),
                     truncate_cells(&slot.worktree, 80),
                 ),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(fg_info),
             ))];
             let width = usize::from(detail.width).saturating_sub(4).max(8);
             let budget = (usize::from(detail.height).saturating_sub(1) / 2).max(1);
@@ -11777,7 +11805,7 @@ impl TuiState {
                 Paragraph::new(Text::from(lines)).block(
                     Block::default()
                         .borders(Borders::TOP)
-                        .border_style(Style::default().fg(Color::DarkGray)),
+                        .border_style(Style::default().fg(fg_muted)),
                 ),
                 detail,
             );
@@ -12133,75 +12161,661 @@ impl TuiState {
     }
 }
 
-/// Five-row block-glyph pixel banner for the header's left logo column.
-/// Each letter is a 5x5 bitmap joined by a single space (29 columns wide).
-const ZENPI_LETTERS: [[&str; 5]; 5] = [
-    ["█████", "    █", "  █  ", "█    ", "█████"], // Z
-    ["█████", "█    ", "████ ", "█    ", "█████"], // E
-    ["█   █", "██  █", "█ █ █", "█  ██", "█   █"], // N
-    ["████ ", "█   █", "████ ", "█    ", "█    "], // P
-    ["█████", "  █  ", "  █  ", "  █  ", "█████"], // I
-];
-
-fn zenpi_banner() -> Vec<String> {
-    (0..5)
-        .map(|row| {
-            ZENPI_LETTERS
-                .iter()
-                .map(|letter| letter[row])
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect()
+/// Unified Synergy v3 TUI shell integrating [`theme::TuiTheme`], the 2-row
+/// [`chrome::ChromeBar`], the dual [`bento::BentoView`] (Freeform + 5 Presets),
+/// and the headless [`dashboard::DashboardWidget`] + Unicode Relation DAG.
+///
+/// Transport-agnostic: remote host status and disconnect recovery banners come
+/// strictly from [`crate::synergy::RemoteHostSummary`] and
+/// [`crate::synergy::SessionRecoverySnapshot`] (zero SSH leaf imports).
+#[derive(Clone, Debug)]
+pub struct SynergyTuiShell {
+    theme: theme::TuiTheme,
+    pub chrome: chrome::ChromeState,
+    pub chrome_hits: chrome::ChromeHitMap,
+    pub bento: bento::BentoController,
+    pub dashboard: dashboard::DashboardState,
+    pub dashboard_hits: dashboard::DashboardHitMap,
+    remote_hosts: Vec<crate::synergy::RemoteHostSummary>,
+    recovery_snapshot: Option<crate::synergy::SessionRecoverySnapshot>,
+    active_cwd: String,
+    hot_cwd_preview: Option<String>,
+    unicode: bool,
 }
 
-/// The banner with a right-edge drop shadow (`▓`, dark cyan) composited inline
-/// so it stays within the five header rows. One unified cyan colour family.
-fn zenpi_banner_lines() -> Vec<ratatui::text::Line<'static>> {
-    use ratatui::text::Span;
-    let main = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
-    let shadow = Style::default().fg(Color::Rgb(0, 90, 102));
-    let mut lines = Vec::new();
-    for row in zenpi_banner() {
-        let chars: Vec<char> = row.chars().collect();
-        let mut shadow_marks = vec![false; chars.len()];
-        for index in 0..chars.len() {
-            if chars[index] == '█'
-                && index + 1 < chars.len()
-                && chars[index + 1] != '█'
-                && !shadow_marks[index]
-            {
-                shadow_marks[index + 1] = true;
-            }
-        }
-        let mut spans: Vec<Span> = Vec::new();
-        let mut index = 0;
-        while index < chars.len() {
-            if chars[index] == '█' {
-                let start = index;
-                while index < chars.len() && chars[index] == '█' {
-                    index += 1;
-                }
-                spans.push(Span::styled(
-                    chars[start..index].iter().collect::<String>(),
-                    main,
-                ));
-            } else if shadow_marks[index] {
-                let start = index;
-                while index < chars.len() && shadow_marks[index] && chars[index] != '█' {
-                    index += 1;
-                }
-                spans.push(Span::styled("▓".repeat(index - start), shadow));
-            } else {
-                spans.push(Span::raw(chars[index].to_string()));
-                index += 1;
-            }
-        }
-        lines.push(ratatui::text::Line::from(spans));
+impl Default for SynergyTuiShell {
+    fn default() -> Self {
+        Self::new(
+            crate::synergy::bento::PageViewMode::Preset,
+            crate::synergy::bento::PresetKind::Project,
+            theme::TuiTheme::default(),
+        )
     }
-    lines
+}
+
+impl SynergyTuiShell {
+    /// Construct a shell with the given view mode, preset kind, and token theme.
+    pub fn new(
+        mode: crate::synergy::bento::PageViewMode,
+        preset: crate::synergy::bento::PresetKind,
+        theme: theme::TuiTheme,
+    ) -> Self {
+        let mut chrome = chrome::ChromeState::default();
+        chrome.mode = chrome::ChromeModeBadge::from_page_view(mode, Some(preset));
+        let bento = bento::BentoController::new(mode, preset);
+        let dashboard = dashboard::DashboardState::default();
+        Self {
+            theme,
+            chrome,
+            chrome_hits: chrome::ChromeHitMap::default(),
+            bento,
+            dashboard,
+            dashboard_hits: dashboard::DashboardHitMap::default(),
+            remote_hosts: Vec::new(),
+            recovery_snapshot: None,
+            active_cwd: String::new(),
+            hot_cwd_preview: None,
+            unicode: true,
+        }
+    }
+
+    /// Hydrate a shell from a validated [`crate::view_model::SynergyViewProjection`].
+    pub fn from_projection(
+        proj: &crate::view_model::SynergyViewProjection,
+        theme: theme::TuiTheme,
+    ) -> Self {
+        let mut shell = Self::new(proj.mode, proj.preset, theme);
+        shell.set_agent_graph(proj.agent_graph.clone());
+        shell.set_remote_hosts(proj.remote_hosts.clone());
+        shell.set_recovery_snapshot(proj.recovery_snapshot.clone());
+        shell.active_cwd = proj.active_cwd.clone();
+        shell.chrome.cwd = proj.active_cwd.clone();
+        shell.hot_cwd_preview = proj.hot_cwd_preview.clone();
+        shell
+    }
+
+    /// Export the current shell state into a bounded [`crate::view_model::SynergyViewProjection`].
+    pub fn to_projection(&self) -> crate::view_model::SynergyViewProjection {
+        crate::view_model::SynergyViewProjection {
+            mode: self.mode(),
+            preset: self.preset_kind(),
+            agent_graph: self.dashboard.snapshot().clone(),
+            remote_hosts: self.remote_hosts.clone(),
+            recovery_snapshot: self.recovery_snapshot.clone(),
+            active_cwd: self.active_cwd.clone(),
+            hot_cwd_preview: self.hot_cwd_preview.clone(),
+        }
+    }
+
+    pub const fn theme(&self) -> &theme::TuiTheme {
+        &self.theme
+    }
+
+    pub fn theme_mut(&mut self) -> &mut theme::TuiTheme {
+        &mut self.theme
+    }
+
+    pub fn set_theme_mode(&mut self, mode: crate::synergy::tokens::ThemeMode) {
+        self.theme.set_mode(mode);
+    }
+
+    pub fn toggle_theme_mode(&mut self) -> crate::synergy::tokens::ThemeMode {
+        self.theme.toggle_mode()
+    }
+
+    pub fn set_color_depth(&mut self, depth: crate::synergy::tokens::ColorDepth) {
+        self.theme = self.theme.with_depth(depth);
+    }
+
+    pub fn set_unicode(&mut self, unicode: bool) {
+        self.unicode = unicode;
+        self.chrome.unicode = unicode;
+        self.bento.set_unicode(unicode);
+        self.dashboard.set_unicode(unicode);
+    }
+
+    pub const fn unicode(&self) -> bool {
+        self.unicode
+    }
+
+    pub const fn mode(&self) -> crate::synergy::bento::PageViewMode {
+        self.bento.mode()
+    }
+
+    pub const fn preset_kind(&self) -> crate::synergy::bento::PresetKind {
+        self.bento.preset_kind()
+    }
+
+    /// Zero-restart mode switch across `Freeform`, `Preset`, and `Dashboard`.
+    pub fn switch_mode(&mut self, next: crate::synergy::bento::PageViewMode) {
+        self.bento.switch_mode(next);
+        self.chrome.mode =
+            chrome::ChromeModeBadge::from_page_view(next, Some(self.bento.preset_kind()));
+    }
+
+    /// Switch the active Preset layout kind without dropping live Bento slots.
+    pub fn set_preset_kind(&mut self, kind: crate::synergy::bento::PresetKind) {
+        self.bento.set_preset_kind(kind);
+        self.chrome.mode = chrome::ChromeModeBadge::from_page_view(self.bento.mode(), Some(kind));
+    }
+
+    /// Cycle through `Freeform -> Preset -> Dashboard -> Freeform`.
+    pub fn cycle_mode(&mut self) -> crate::synergy::bento::PageViewMode {
+        let next = match self.mode() {
+            crate::synergy::bento::PageViewMode::Freeform => {
+                crate::synergy::bento::PageViewMode::Preset
+            }
+            crate::synergy::bento::PageViewMode::Preset => {
+                crate::synergy::bento::PageViewMode::Dashboard
+            }
+            crate::synergy::bento::PageViewMode::Dashboard => {
+                crate::synergy::bento::PageViewMode::Freeform
+            }
+        };
+        self.switch_mode(next);
+        next
+    }
+
+    pub fn set_agent_graph(&mut self, snapshot: crate::synergy::agent_graph::AgentGraphSnapshot) {
+        self.dashboard.set_snapshot(snapshot);
+    }
+
+    pub fn set_remote_hosts(&mut self, hosts: Vec<crate::synergy::RemoteHostSummary>) {
+        self.dashboard.set_remote_hosts(hosts.clone());
+        self.remote_hosts = hosts;
+    }
+
+    pub fn remote_hosts(&self) -> &[crate::synergy::RemoteHostSummary] {
+        &self.remote_hosts
+    }
+
+    pub fn set_recovery_snapshot(
+        &mut self,
+        snapshot: Option<crate::synergy::SessionRecoverySnapshot>,
+    ) {
+        self.recovery_snapshot = snapshot;
+    }
+
+    pub const fn recovery_snapshot(&self) -> Option<&crate::synergy::SessionRecoverySnapshot> {
+        self.recovery_snapshot.as_ref()
+    }
+
+    /// Update the active CWD shown in Chrome Row 2 and arm a hot-CWD preview trigger.
+    pub fn set_active_cwd(&mut self, cwd: impl Into<String>) -> bool {
+        let next = cwd.into();
+        if self.active_cwd == next {
+            return false;
+        }
+        self.active_cwd = next.clone();
+        self.chrome.cwd = next.clone();
+        if !next.is_empty() {
+            self.hot_cwd_preview = Some(next);
+            true
+        } else {
+            self.hot_cwd_preview = None;
+            false
+        }
+    }
+
+    pub fn active_cwd(&self) -> &str {
+        &self.active_cwd
+    }
+
+    pub fn hot_cwd_preview(&self) -> Option<&str> {
+        self.hot_cwd_preview.as_deref()
+    }
+
+    pub fn take_hot_cwd_preview(&mut self) -> Option<String> {
+        self.hot_cwd_preview.take()
+    }
+
+    /// Project Layer-1 workspaces, Layer-2 worktrees, `!N` attention counts,
+    /// `ssh:` display host pills, and active CWD from `TuiState` strictly via
+    /// transport-agnostic metadata (zero SSH leaf imports).
+    pub fn sync_chrome_from_tui(&mut self, state: &TuiState) {
+        let (workspaces, active_workspace, pages, active_page, active_cwd) =
+            collect_synergy_chrome_parts(state);
+        self.apply_chrome_parts(workspaces, active_workspace, pages, active_page, active_cwd);
+    }
+
+    fn apply_chrome_parts(
+        &mut self,
+        mut workspaces: Vec<chrome::ChromeWorkspace>,
+        active_workspace: usize,
+        pages: Vec<chrome::ChromePage>,
+        active_page: usize,
+        active_cwd: Option<String>,
+    ) {
+        for workspace in &mut workspaces {
+            workspace.connection_phase = workspace.ssh_host.as_deref().and_then(|host| {
+                self.remote_hosts
+                    .iter()
+                    .find(|r| r.alias == host || r.host == host || r.id == host)
+                    .map(|r| r.phase)
+            });
+        }
+        self.chrome.workspaces = workspaces;
+        self.chrome.active_workspace =
+            active_workspace.min(self.chrome.workspaces.len().saturating_sub(1));
+        self.chrome.pages = pages;
+        self.chrome.active_page = active_page.min(self.chrome.pages.len().saturating_sub(1));
+        self.chrome.mode =
+            chrome::ChromeModeBadge::from_page_view(self.mode(), Some(self.preset_kind()));
+        if let Some(cwd) = active_cwd {
+            self.set_active_cwd(cwd);
+        }
+    }
+
+    /// Build a compact transport-agnostic reconnect/recovery banner from
+    /// [`crate::synergy::RemoteHostSummary`] and
+    /// [`crate::synergy::SessionRecoverySnapshot`].
+    pub fn reconnect_banner(&self) -> Option<(theme::BadgeKind, String)> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut severity = theme::BadgeKind::Info;
+        for host in &self.remote_hosts {
+            let entry = match host.phase {
+                crate::synergy::ConnectionPhase::Connected => continue,
+                crate::synergy::ConnectionPhase::Reconnecting {
+                    attempt,
+                    next_retry_ms,
+                } => {
+                    if !matches!(severity, theme::BadgeKind::Error) {
+                        severity = theme::BadgeKind::Warn;
+                    }
+                    format!(
+                        "SSH {} reconnecting (#{}, {}ms)",
+                        host.alias, attempt, next_retry_ms
+                    )
+                }
+                crate::synergy::ConnectionPhase::HostKeyPrompt => {
+                    if !matches!(severity, theme::BadgeKind::Error) {
+                        severity = theme::BadgeKind::Warn;
+                    }
+                    format!("SSH {} host key verification required", host.alias)
+                }
+                crate::synergy::ConnectionPhase::Failed => {
+                    severity = theme::BadgeKind::Error;
+                    match host.last_error.as_deref() {
+                        Some(err) if !err.trim().is_empty() => {
+                            format!("SSH {} failed: {err}", host.alias)
+                        }
+                        _ => format!("SSH {} failed", host.alias),
+                    }
+                }
+                crate::synergy::ConnectionPhase::Disconnected => {
+                    if !matches!(severity, theme::BadgeKind::Error) {
+                        severity = theme::BadgeKind::Warn;
+                    }
+                    format!("SSH {} disconnected", host.alias)
+                }
+                crate::synergy::ConnectionPhase::Connecting
+                | crate::synergy::ConnectionPhase::Handshaking => {
+                    format!("SSH {} connecting", host.alias)
+                }
+            };
+            parts.push(entry);
+        }
+        if let Some(recovery) = self.recovery_snapshot.as_ref() {
+            parts.push(format!(
+                "Recovery ready: {}/{} ({} pty, cwd {})",
+                recovery.workspace_id,
+                recovery.page_id,
+                recovery.pty_ids.len(),
+                recovery.cwd
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            let sep = if self.unicode { " · " } else { " | " };
+            Some((severity, parts.join(sep)))
+        }
+    }
+
+    /// Render the shell into a Ratatui [`Frame`].
+    pub fn render(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        self.render_to_buffer(area, frame.buffer_mut());
+        if let Some((col, row)) = self.chrome_hits.rename_cursor_pos {
+            frame.set_cursor_position(Position::new(col, row));
+        }
+    }
+
+    /// Render Chrome L1/L2, optional reconnect/recovery banner, active mode
+    /// (`Freeform` Bento, `Preset` Bento, or `Dashboard`+DAG), and footer strip.
+    pub fn render_to_buffer(&mut self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        self.chrome_hits.clear();
+        self.dashboard_hits.clear();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let canvas_style = self.theme.canvas_style();
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol(" ");
+                    cell.set_style(canvas_style);
+                }
+            }
+        }
+
+        let chrome_h = self.chrome.desired_height().min(area.height);
+        let chrome_area = Rect::new(area.x, area.y, area.width, chrome_h);
+        ratatui::widgets::StatefulWidget::render(
+            chrome::ChromeBar::new(&self.chrome, &self.theme),
+            chrome_area,
+            buf,
+            &mut self.chrome_hits,
+        );
+
+        let mut cursor_y = area.y.saturating_add(chrome_h);
+        let mut remaining_h = area.bottom().saturating_sub(cursor_y);
+
+        if let Some((badge_kind, banner_text)) = self.reconnect_banner()
+            && remaining_h >= 1
+        {
+            let banner_style = self.theme.badge_style(badge_kind);
+            let row_area = Rect::new(area.x, cursor_y, area.width, 1);
+            for x in row_area.x..row_area.right() {
+                if let Some(cell) = buf.cell_mut((x, row_area.y)) {
+                    cell.set_symbol(" ");
+                    cell.set_style(banner_style);
+                }
+            }
+            let prefix = if self.unicode { "↻ " } else { "! " };
+            let shown = chrome::truncate_end_width(
+                &format!(" {prefix}{banner_text}"),
+                usize::from(area.width),
+                self.unicode,
+            );
+            buf.set_string(row_area.x, row_area.y, shown, banner_style);
+            cursor_y = cursor_y.saturating_add(1);
+            remaining_h = remaining_h.saturating_sub(1);
+        }
+
+        if remaining_h == 0 {
+            return;
+        }
+
+        let show_footer = remaining_h >= 4;
+        let body_h = if show_footer {
+            remaining_h.saturating_sub(1)
+        } else {
+            remaining_h
+        };
+        let body_area = Rect::new(area.x, cursor_y, area.width, body_h);
+        match self.mode() {
+            crate::synergy::bento::PageViewMode::Freeform
+            | crate::synergy::bento::PageViewMode::Preset => {
+                ratatui::widgets::StatefulWidget::render(
+                    bento::BentoView::new(&self.theme),
+                    body_area,
+                    buf,
+                    &mut self.bento,
+                );
+            }
+            crate::synergy::bento::PageViewMode::Dashboard => {
+                ratatui::widgets::StatefulWidget::render(
+                    dashboard::DashboardWidget::new(&self.dashboard, &self.theme),
+                    body_area,
+                    buf,
+                    &mut self.dashboard_hits,
+                );
+            }
+        }
+
+        if show_footer {
+            let footer_y = cursor_y.saturating_add(body_h);
+            let footer_style = self.theme.l2_style();
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, footer_y)) {
+                    cell.set_symbol(" ");
+                    cell.set_style(footer_style);
+                }
+            }
+            let hint = if let Some(preview) = self.hot_cwd_preview.as_deref() {
+                format!(" preview: {preview} · {} ", self.chrome.mode.label())
+            } else {
+                let polarity = match self.theme.mode() {
+                    crate::synergy::tokens::ThemeMode::Dark => "dark",
+                    crate::synergy::tokens::ThemeMode::Light => "light",
+                };
+                format!(" {} · theme:{polarity} ", self.chrome.mode.label())
+            };
+            let shown = chrome::truncate_end_width(&hint, usize::from(area.width), self.unicode);
+            buf.set_string(area.x, footer_y, shown, footer_style);
+        }
+    }
+
+    /// Route a keyboard event to active Chrome rename, BentoBox, or Dashboard.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.chrome.rename.is_some() {
+            return self.chrome.handle_rename_key(key).is_some();
+        }
+        match self.mode() {
+            crate::synergy::bento::PageViewMode::Freeform
+            | crate::synergy::bento::PageViewMode::Preset => {
+                let viewport = self.bento.last_hits().content_area();
+                !matches!(
+                    self.bento.handle_key(key, viewport),
+                    bento::BentoKeyOutcome::Ignored
+                )
+            }
+            crate::synergy::bento::PageViewMode::Dashboard => !matches!(
+                self.dashboard.handle_key(key),
+                dashboard::DashboardAction::None
+            ),
+        }
+    }
+
+    /// Route a pointer event across Chrome L1/L2, BentoBox, or Dashboard.
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        let outcome = self.chrome.drag.on_mouse_event(event, &self.chrome_hits);
+        match outcome {
+            chrome::ChromeMouseOutcome::Click(chrome::ChromeHitTarget::ModeChip) => {
+                self.cycle_mode();
+                return true;
+            }
+            chrome::ChromeMouseOutcome::Click(chrome::ChromeHitTarget::WorkspaceTab(idx)) => {
+                if idx < self.chrome.workspaces.len() {
+                    self.chrome.active_workspace = idx;
+                    return true;
+                }
+            }
+            chrome::ChromeMouseOutcome::Click(chrome::ChromeHitTarget::PageTab(idx)) => {
+                if idx < self.chrome.pages.len() {
+                    self.chrome.active_page = idx;
+                    return true;
+                }
+            }
+            chrome::ChromeMouseOutcome::Hover(target) => {
+                self.chrome.hovered = target;
+            }
+            chrome::ChromeMouseOutcome::DragStart { .. }
+            | chrome::ChromeMouseOutcome::DragMove { .. }
+            | chrome::ChromeMouseOutcome::DragDrop { .. }
+            | chrome::ChromeMouseOutcome::Click(_)
+            | chrome::ChromeMouseOutcome::Cancelled => return true,
+            chrome::ChromeMouseOutcome::None => {}
+        }
+        match self.mode() {
+            crate::synergy::bento::PageViewMode::Freeform
+            | crate::synergy::bento::PageViewMode::Preset => {
+                let viewport = self.bento.last_hits().content_area();
+                !matches!(
+                    self.bento.handle_mouse(event, viewport),
+                    bento::BentoMouseOutcome::None
+                )
+            }
+            crate::synergy::bento::PageViewMode::Dashboard => !matches!(
+                self.dashboard.handle_mouse(event, &self.dashboard_hits),
+                dashboard::DashboardAction::None
+            ),
+        }
+    }
+}
+
+fn collect_synergy_chrome_parts(
+    state: &TuiState,
+) -> (
+    Vec<chrome::ChromeWorkspace>,
+    usize,
+    Vec<chrome::ChromePage>,
+    usize,
+    Option<String>,
+) {
+    let workspaces = state
+        .project_tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            let meta = state.project_metadata.get(name);
+            let ssh_host = meta
+                .and_then(|m| m.source.as_deref())
+                .and_then(|src| src.strip_prefix("ssh:"))
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned);
+            chrome::ChromeWorkspace {
+                id: name.clone(),
+                label: state.project_label(idx),
+                accent_index: idx,
+                ssh_host,
+                connection_phase: None,
+                env_tag: None,
+                attention_count: state.project_approval_count(idx),
+                closable: state.project_tabs.len() > 1,
+            }
+        })
+        .collect();
+    let pages = state
+        .subtabs()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, tab)| {
+            let kind = match tab.kind {
+                SubTabKind::Main => chrome::ChromePageKind::Main,
+                SubTabKind::Worktree => chrome::ChromePageKind::Worktree,
+                SubTabKind::InPlace => chrome::ChromePageKind::Term,
+            };
+            chrome::ChromePage {
+                id: format!("subtab-{idx}"),
+                label: tab.name.clone(),
+                kind,
+                branch: matches!(tab.kind, SubTabKind::Worktree).then_some(tab.name),
+                dirty: false,
+                status: theme::StatusTone::Idle,
+                attention_count: 0,
+                closable: !matches!(tab.kind, SubTabKind::Main),
+            }
+        })
+        .collect();
+    let active_cwd = state
+        .project_metadata(state.active_project())
+        .filter(|meta| !meta.cwd.is_empty())
+        .map(|meta| meta.cwd.clone());
+    (
+        workspaces,
+        state.active_project,
+        pages,
+        state.active_subtab(),
+        active_cwd,
+    )
+}
+
+impl TuiState {
+    pub fn synergy_shell(&self) -> &SynergyTuiShell {
+        &self.synergy_shell
+    }
+
+    pub fn synergy_shell_mut(&mut self) -> &mut SynergyTuiShell {
+        &mut self.synergy_shell
+    }
+
+    pub fn synergy_projection(&self) -> crate::view_model::SynergyViewProjection {
+        self.synergy_shell.to_projection()
+    }
+
+    pub fn apply_synergy_projection(&mut self, proj: &crate::view_model::SynergyViewProjection) {
+        let theme = self.synergy_shell.theme().clone();
+        self.synergy_shell = SynergyTuiShell::from_projection(proj, theme);
+    }
+
+    /// Synchronize Chrome L1/L2 metadata from `TuiState` project/subtab state.
+    pub fn sync_synergy_chrome(&mut self) {
+        let (workspaces, active_workspace, pages, active_page, active_cwd) =
+            collect_synergy_chrome_parts(self);
+        self.synergy_shell.apply_chrome_parts(
+            workspaces,
+            active_workspace,
+            pages,
+            active_page,
+            active_cwd,
+        );
+    }
+
+    /// Render the Synergy v3 shell and overlay active approvals or command palette.
+    pub fn render_synergy(&mut self, frame: &mut Frame<'_>) {
+        self.synergy_shell.render(frame);
+        let area = frame.area();
+        if area.height >= 4 {
+            let prompt_anchor = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+            self.render_slash_choices(frame, prompt_anchor);
+        }
+        self.render_approval(frame);
+    }
+
+    fn synergy_fg_focus(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().focus_ring)
+    }
+
+    fn synergy_fg_info(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().info)
+    }
+
+    fn synergy_fg_warn(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().warn)
+    }
+
+    fn synergy_fg_error(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().error)
+    }
+
+    fn synergy_fg_ok(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().ok)
+    }
+
+    fn synergy_fg_text(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().text)
+    }
+
+    fn synergy_fg_secondary(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().text_secondary)
+    }
+
+    fn synergy_fg_muted(&self) -> Color {
+        let th = self.synergy_shell.theme();
+        th.resolve_color(th.tokens().text_muted)
+    }
+
+    fn synergy_accent_orchid(&self) -> Color {
+        self.synergy_shell
+            .theme()
+            .accent_token_color(crate::synergy::tokens::AccentToken::Orchid)
+    }
+
+    fn synergy_accent_cobalt(&self) -> Color {
+        self.synergy_shell
+            .theme()
+            .accent_token_color(crate::synergy::tokens::AccentToken::Cobalt)
+    }
 }
 
 /// Colour the blueprint three-state marks with a soft, low-glare red/yellow/
@@ -13401,6 +14015,52 @@ pub fn dispatch_slash_command(
         }
         SlashCommand::Pane { action } => {
             dispatch_pane_command(state, action);
+        }
+        SlashCommand::Synergy { action } => {
+            use crate::slash::SynergyAction;
+            use crate::synergy::bento::{PageViewMode, PresetKind};
+            match action {
+                SynergyAction::Off => {
+                    state.synergy_mode_active = false;
+                    state.set_status("Synergy shell off");
+                    state.push_message(MessageRole::System, "synergy mode: off");
+                }
+                SynergyAction::Freeform => {
+                    state.sync_synergy_chrome();
+                    state.synergy_shell.switch_mode(PageViewMode::Freeform);
+                    state.synergy_mode_active = true;
+                    state.set_status("Synergy: freeform");
+                    state.push_message(MessageRole::System, "synergy mode: freeform");
+                }
+                SynergyAction::Preset { kind } => {
+                    state.sync_synergy_chrome();
+                    if let Some(k) = kind {
+                        let preset = match k.as_str() {
+                            "project" => PresetKind::Project,
+                            "goal" => PresetKind::Goal,
+                            "learn" => PresetKind::Learn,
+                            "review" => PresetKind::Review,
+                            "session" => PresetKind::Session,
+                            _ => PresetKind::Project,
+                        };
+                        state.synergy_shell.set_preset_kind(preset);
+                    }
+                    state.synergy_shell.switch_mode(PageViewMode::Preset);
+                    state.synergy_mode_active = true;
+                    let label = state.synergy_shell.preset_kind().as_str();
+                    state.set_status(format!("Synergy: preset {label}"));
+                    state
+                        .push_message(MessageRole::System, format!("synergy mode: preset {label}"));
+                }
+                SynergyAction::Dashboard => {
+                    state.sync_synergy_chrome();
+                    state.synergy_shell.switch_mode(PageViewMode::Dashboard);
+                    state.synergy_mode_active = true;
+                    state.set_status("Synergy: dashboard");
+                    state.push_message(MessageRole::System, "synergy mode: dashboard");
+                }
+            }
+            state.dirty = true;
         }
         SlashCommand::Clear => {
             state.clear_messages();
@@ -22132,7 +22792,8 @@ fn transcript_window<'a>(
         result.push_front(TranscriptRow {
             line: Arc::new(Line::from(Span::styled(
                 truncate_to_width("[Earlier rows omitted from this view]", width),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TuiTheme::default()
+                    .resolve_color(theme::TuiTheme::default().tokens().text_muted)),
             ))),
             position: None,
         });

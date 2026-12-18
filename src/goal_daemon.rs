@@ -388,6 +388,136 @@ pub fn daemon_status(session: &Path, target: &str) -> Result<Value, String> {
     Ok(value)
 }
 
+/// Recovery metadata bridging detached `/goal` daemons into synergy scene
+/// checkpoints and [`crate::synergy::SessionRecoverySnapshot`] watermarks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalDaemonRecoveryInfo {
+    pub target: String,
+    pub session: PathBuf,
+    pub goal_id: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub pid_alive: bool,
+    pub attempts_used: u32,
+    pub receipt_count: usize,
+    pub latest_receipt_status: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl GoalDaemonRecoveryInfo {
+    /// Convert into the durable checkpoint entry persisted in `SceneCheckpoint`.
+    pub fn to_checkpoint_entry(&self) -> crate::synergy::durable::GoalDaemonCheckpoint {
+        crate::synergy::durable::GoalDaemonCheckpoint {
+            target: self.target.clone(),
+            goal_id: self.goal_id.clone(),
+            session_path: self.session.display().to_string(),
+            status: self.state.clone(),
+            pid: self.pid,
+            pid_alive: self.pid_alive,
+            attempts_used: self.attempts_used,
+            receipt_count: self.receipt_count,
+            latest_receipt_status: self.latest_receipt_status.clone(),
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    /// Idempotently register this daemon in `checkpoint` and advance its
+    /// `goal:<target>` watermark monotonically.
+    pub fn register_in_checkpoint(
+        &self,
+        checkpoint: &mut crate::synergy::durable::SceneCheckpoint,
+    ) {
+        checkpoint.upsert_goal_daemon(self.to_checkpoint_entry());
+    }
+
+    /// Merge this daemon's attempt watermark into a [`crate::synergy::SessionRecoverySnapshot`]
+    /// without ever regressing an existing higher watermark.
+    pub fn register_in_recovery_snapshot(
+        &self,
+        snapshot: &mut crate::synergy::SessionRecoverySnapshot,
+    ) {
+        let key = format!("goal:{}", self.target);
+        let attempts = u64::from(self.attempts_used);
+        snapshot
+            .headless_sequences
+            .entry(key)
+            .and_modify(|current| *current = (*current).max(attempts))
+            .or_insert(attempts);
+    }
+}
+
+/// Inspect detached `/goal` daemon status and durable receipt watermarks for
+/// registration in a [`crate::synergy::durable::SceneCheckpoint`].
+pub fn recovery_info(session: &Path, target: &str) -> Result<GoalDaemonRecoveryInfo, String> {
+    let session = absolute_path(session)?;
+    let status = daemon_status(&session, target)?;
+    let state_name = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let pid_alive = status
+        .get("pid_alive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pid = status
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    let updated_at_ms = status
+        .get("updated_at_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(now_ms);
+    let live_goal = goal_state(&session, target).ok();
+    let goal_id = status
+        .get("goal_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| live_goal.as_ref().map(|goal| goal.goal_id.clone()))
+        .unwrap_or_default();
+    let attempts_used = status
+        .get("attempts_used")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .or_else(|| live_goal.as_ref().map(|goal| goal.attempts_used))
+        .unwrap_or(0);
+    let receipt_count = status
+        .get("receipt_count")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .or_else(|| live_goal.as_ref().map(|goal| goal.receipt_count))
+        .unwrap_or(0);
+    let latest_receipt_status = status
+        .get("latest_receipt_status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| live_goal.and_then(|goal| goal.latest_receipt_status));
+
+    Ok(GoalDaemonRecoveryInfo {
+        target: target.to_owned(),
+        session,
+        goal_id,
+        state: state_name,
+        pid,
+        pid_alive,
+        attempts_used,
+        receipt_count,
+        latest_receipt_status,
+        updated_at_ms,
+    })
+}
+
+/// Convenience helper loading `recovery_info` and registering it in `checkpoint`.
+pub fn checkpoint_goal_daemon(
+    session: &Path,
+    target: &str,
+    checkpoint: &mut crate::synergy::durable::SceneCheckpoint,
+) -> Result<GoalDaemonRecoveryInfo, String> {
+    let info = recovery_info(session, target)?;
+    info.register_in_checkpoint(checkpoint);
+    Ok(info)
+}
+
 pub fn request_stop(session: &Path, target: &str) -> Result<Value, String> {
     let session = absolute_path(session)?;
     let paths = DaemonPaths::for_session(&session, target)?;
@@ -639,5 +769,108 @@ mod tests {
             state.latest_receipt_error.as_deref(),
             Some("acceptance failed")
         );
+    }
+
+    #[test]
+    fn recovery_info_registers_idempotently_in_checkpoint_and_snapshot() {
+        use crate::{
+            b3::ResourceBudget,
+            domain_execution::{ExecutionReceipt, ExecutionStatus, deterministic_cost},
+            domains::{Blueprint, BlueprintItem, Goal},
+            synergy::{
+                bento::{BentoLayoutSpec, PresetKind},
+                durable::{PageCheckpoint, SceneCheckpoint, WorkspaceCheckpoint},
+            },
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let session = directory.path().join("session.jsonl");
+        let blueprint = Blueprint::new(
+            "rec-plan",
+            "1",
+            vec![
+                BlueprintItem::new("work", 2).with_task(crate::domains::BlueprintTask {
+                    instruction: "do the work".into(),
+                    acceptance_commands: vec!["true".into()],
+                }),
+            ],
+        )
+        .unwrap();
+        let goal = Goal::new(
+            "rec-goal",
+            &blueprint,
+            ResourceBudget {
+                tokens: 100,
+                wall_clock_ms: 10,
+                attempts: 3,
+                disk_bytes: 2_000,
+            },
+            None,
+        )
+        .unwrap();
+        let mut domains = DomainStore::open(domain_store::path_for_session(&session)).unwrap();
+        domains.put_blueprint(blueprint.clone()).unwrap();
+        domains.put_goal(goal.clone()).unwrap();
+        let item = &blueprint.items[0];
+        let mut execution = ExecutionStore::open(execution_path_for_session(&session)).unwrap();
+        execution
+            .upsert_receipt(ExecutionReceipt {
+                execution_id: "rec-exec".into(),
+                goal_id: goal.id.clone(),
+                blueprint_id: blueprint.id.clone(),
+                blueprint_version: blueprint.version.clone(),
+                blueprint_digest: blueprint.digest.clone(),
+                item_id: item.id.clone(),
+                attempt: 2,
+                status: ExecutionStatus::Failed,
+                cost: deterministic_cost(item),
+                evidence: "local_goal_runner".into(),
+                external_work_executed: false,
+                manifest_checksum: None,
+                error: Some("retryable".into()),
+            })
+            .unwrap();
+
+        let mut checkpoint = SceneCheckpoint::new(
+            "ws-1",
+            vec![WorkspaceCheckpoint {
+                workspace_id: "ws-1".into(),
+                active_page_id: "pg-1".into(),
+                pages: vec![PageCheckpoint {
+                    page_id: "pg-1".into(),
+                    cwd: directory.path().display().to_string(),
+                    layout: BentoLayoutSpec::preset_default(PresetKind::Goal),
+                    panes: Vec::new(),
+                }],
+            }],
+            1_000,
+        );
+        let info = checkpoint_goal_daemon(&session, "rec-plan@1", &mut checkpoint).unwrap();
+        assert_eq!(info.goal_id, "rec-goal");
+        assert_eq!(info.attempts_used, 2);
+        assert_eq!(info.receipt_count, 1);
+        assert!(!info.pid_alive);
+        assert_eq!(checkpoint.goal_daemons.len(), 1);
+        assert_eq!(
+            checkpoint.headless_last_sequence.get("goal:rec-plan@1"),
+            Some(&2)
+        );
+        checkpoint.validate().unwrap();
+
+        // Re-registering with lower attempts must not duplicate or regress watermark.
+        let mut stale = info.clone();
+        stale.attempts_used = 1;
+        stale.state = "running".into();
+        stale.register_in_checkpoint(&mut checkpoint);
+        assert_eq!(checkpoint.goal_daemons.len(), 1);
+        assert_eq!(checkpoint.goal_daemons[0].status, "running");
+        assert_eq!(
+            checkpoint.headless_last_sequence.get("goal:rec-plan@1"),
+            Some(&2)
+        );
+
+        let mut snapshot = checkpoint.to_recovery_snapshot().unwrap();
+        stale.register_in_recovery_snapshot(&mut snapshot);
+        assert_eq!(snapshot.headless_sequences.get("goal:rec-plan@1"), Some(&2));
     }
 }
