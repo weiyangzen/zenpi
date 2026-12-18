@@ -19,7 +19,6 @@ pub mod headless;
 #[cfg(feature = "remote")]
 pub mod host_pair;
 pub mod input_queue;
-pub mod layout;
 pub mod net_probe;
 pub mod project_workspace;
 pub mod prompt_templates;

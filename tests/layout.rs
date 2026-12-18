@@ -1,4 +1,4 @@
-use zenpi::layout::{
+use zenpi::synergy::bento::{
     Breakpoint, Column, ColumnRatios, FocusDirection, LayoutModel, LayoutPreset, PaneCapabilities,
     PaneId, PaneRect, TabId, Visibility, conversation_prompt_group,
 };
@@ -125,7 +125,7 @@ fn custom_ratios_collapse_optional_panes_when_minimum_width_cannot_fit() {
         browser: true,
         terminal: true,
     });
-    model.set_ratios(zenpi::layout::ColumnRatios::new(1, 98, 1));
+    model.set_ratios(zenpi::synergy::bento::ColumnRatios::new(1, 98, 1));
     let snapshot = model.compute(120, 30);
     assert_ne!(
         snapshot.pane(PaneId::Browser).unwrap().visibility,

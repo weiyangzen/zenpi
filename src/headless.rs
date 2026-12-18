@@ -5548,7 +5548,7 @@ struct SlashDispatchError {
 fn headless_layout_action(
     action: crate::slash::LayoutAction,
 ) -> Result<SlashExecution, SlashDispatchError> {
-    use crate::layout::TabId;
+    use crate::synergy::bento::TabId;
     let paths = crate::config::ConfigPaths::discover().map_err(|error| SlashDispatchError {
         code: "layout_error",
         message: error.to_string(),
@@ -5589,7 +5589,7 @@ fn headless_layout_action(
 fn headless_pane_action(
     action: crate::slash::PaneAction,
 ) -> Result<SlashExecution, SlashDispatchError> {
-    use crate::layout::TabId;
+    use crate::synergy::bento::TabId;
     let paths = crate::config::ConfigPaths::discover().map_err(|error| SlashDispatchError {
         code: "pane_error",
         message: error.to_string(),

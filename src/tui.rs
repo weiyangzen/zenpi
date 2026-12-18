@@ -39,12 +39,12 @@ use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::layout::{
+use crate::slash::{self, InputRoute, LayoutAction, PaneAction, SlashCommand};
+use crate::slash_actions::prompt_file_references;
+use crate::synergy::bento::{
     Breakpoint, FocusDirection, LayoutModel, LayoutSnapshot, PaneId, PaneRect, TabId, Visibility,
     arch_prompt_group, conversation_prompt_group,
 };
-use crate::slash::{self, InputRoute, LayoutAction, PaneAction, SlashCommand};
-use crate::slash_actions::prompt_file_references;
 use crate::tool_runtime::{
     MasterSessionCommand, MasterSessionInputError, classify_master_session_input,
 };
@@ -2791,10 +2791,10 @@ pub struct TuiState {
     /// reordering. Cleared on release; never persisted.
     dragging_subtab: Option<usize>,
     dragging_split: Option<(
-        crate::layout::Column,
-        crate::layout::Column,
+        crate::synergy::bento::Column,
+        crate::synergy::bento::Column,
         u16,
-        crate::layout::ColumnRatios,
+        crate::synergy::bento::ColumnRatios,
     )>,
     dragging_row: Option<(PaneId, PaneId, u16, u16, u16, u16)>,
     pane_scroll: BTreeMap<PaneId, u16>,
@@ -5044,7 +5044,10 @@ impl TuiState {
 
     /// Set optional pane capabilities for a host that has an external adapter.
     /// Browser and PTY panes remain disabled by default in the binary.
-    pub fn set_workspace_capabilities(&mut self, capabilities: crate::layout::PaneCapabilities) {
+    pub fn set_workspace_capabilities(
+        &mut self,
+        capabilities: crate::synergy::bento::PaneCapabilities,
+    ) {
         self.workspace_layout.set_capabilities(capabilities);
         for layout in self.workspace_layouts.values_mut() {
             layout.set_capabilities(capabilities);
@@ -12700,7 +12703,7 @@ fn conversation_pane_for_tab(tab: TabId) -> PaneId {
     }
 }
 
-fn pane_available(pane: PaneId, capabilities: crate::layout::PaneCapabilities) -> bool {
+fn pane_available(pane: PaneId, capabilities: crate::synergy::bento::PaneCapabilities) -> bool {
     match pane {
         PaneId::Browser => capabilities.browser,
         PaneId::Terminal => capabilities.terminal,
@@ -17243,7 +17246,7 @@ impl TuiLayoutPersistence {
         };
         let preferences =
             crate::config::load_layout_preferences(paths).map_err(|error| error.to_string())?;
-        let layouts = [crate::layout::TabId::Project]
+        let layouts = [crate::synergy::bento::TabId::Project]
             .into_iter()
             .map(|tab| {
                 preferences

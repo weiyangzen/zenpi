@@ -1,10 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
-use zenpi::layout::{FocusDirection, LayoutModel, PaneCapabilities, PaneId, TabId, Visibility};
 use zenpi::resources::{
     CpuSignal, DiskSignal, GpuDevice, GpuSignal, MemorySignal, NetworkSignal, ProcessClass,
     ProcessClassRow, ProcessSignal, ProcessSummary, ResourceSnapshot, SignalStatus,
     WorkspaceSummary,
+};
+use zenpi::synergy::bento::{
+    FocusDirection, LayoutModel, PaneCapabilities, PaneId, TabId, Visibility,
 };
 use zenpi::tui::{
     ARCH_PROMPT_PANE_ROWS, BentoBoxLayoutAdapter, MessageRole, RESOURCE_REFRESH_INTERVAL,
@@ -128,7 +130,10 @@ fn adapter_translates_and_clips_model_rectangles() {
     let area = Rect::new(3, 2, 120, 30);
     let adapter = BentoBoxLayoutAdapter::new(&model, area);
     assert_eq!(adapter.area(), area);
-    assert_eq!(adapter.breakpoint(), zenpi::layout::Breakpoint::Standard);
+    assert_eq!(
+        adapter.breakpoint(),
+        zenpi::synergy::bento::Breakpoint::Standard
+    );
     assert!(adapter.visible_panes().all(|pane| {
         pane.rect.x >= area.x
             && pane.rect.y >= area.y
@@ -461,9 +466,9 @@ fn tab_switch_keeps_independent_layout_state_and_dirty_bit() {
 #[test]
 fn restoring_tab_models_preserves_each_tab_and_clears_dirty_state() {
     let mut project = LayoutModel::new(TabId::Project);
-    project.set_ratios(zenpi::layout::ColumnRatios::new(40, 35, 25));
+    project.set_ratios(zenpi::synergy::bento::ColumnRatios::new(40, 35, 25));
     let mut goal = LayoutModel::new(TabId::Goal);
-    goal.set_ratios(zenpi::layout::ColumnRatios::new(25, 50, 25));
+    goal.set_ratios(zenpi::synergy::bento::ColumnRatios::new(25, 50, 25));
     let mut state = TuiState::default();
     state.restore_workspace_layouts([project.clone(), goal.clone()]);
 
@@ -686,7 +691,7 @@ fn narrow_viewport_keeps_the_bottom_prompt_strip() {
 
 #[test]
 fn arch_prompt_group_tiles_the_pane_at_left_column_width() {
-    use zenpi::layout::{PaneRect, arch_prompt_group};
+    use zenpi::synergy::bento::{PaneRect, arch_prompt_group};
 
     let pane = PaneRect::new(5, 10, 30, 12);
     let (conversation, prompt) = arch_prompt_group(pane, ARCH_PROMPT_PANE_ROWS);
@@ -727,8 +732,8 @@ fn arch_master_prompt_is_grouped_in_the_left_column() {
     // The rendered prompt shares the arch pane's exact left-column width.
     let adapter = BentoBoxLayoutAdapter::new(state.workspace_layout(), Rect::new(0, 5, 140, 29));
     let arch = adapter.pane(PaneId::Arch).unwrap().rect;
-    let (_, prompt) = zenpi::layout::arch_prompt_group(
-        zenpi::layout::PaneRect::new(arch.x, arch.y, arch.width, arch.height),
+    let (_, prompt) = zenpi::synergy::bento::arch_prompt_group(
+        zenpi::synergy::bento::PaneRect::new(arch.x, arch.y, arch.width, arch.height),
         ARCH_PROMPT_PANE_ROWS,
     );
     assert_eq!(prompt.x, arch.x);
