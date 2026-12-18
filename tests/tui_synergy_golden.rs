@@ -355,8 +355,8 @@ fn golden_viewports_and_modes_render_deterministically() {
                 assert!(txt.contains('⎇'), "missing branch glyph at {w}x{h}:\n{txt}");
             } else {
                 assert!(
-                    txt.contains("ssh"),
-                    "missing compact ssh pill at {w}x{h}:\n{txt}"
+                    txt.contains("reconn"),
+                    "missing abnormal ssh reconnect badge at {w}x{h}:\n{txt}"
                 );
             }
             assert!(
@@ -491,20 +491,24 @@ fn golden_chrome_cjk_truncation_and_inline_rename_error_row() {
     let mut shell = build_populated_shell(PageViewMode::Freeform, PresetKind::Project, theme);
     assert_eq!(shell.chrome.desired_height(), 2);
 
-    // Start rename on workspace 0, clear buffer, submit empty -> Row 3 validation error
+    // Start rename on workspace 0, clear buffer, submit empty -> inline error on Row 0 (NEVER 3rd row!)
     assert!(shell.chrome.start_rename(ChromeRenameTarget::Workspace(0)));
     let len = shell.chrome.rename.as_ref().unwrap().buffer.chars().count();
     for _ in 0..len {
         shell.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     }
     assert!(shell.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
-    assert_eq!(shell.chrome.desired_height(), 3);
+    assert_eq!(shell.chrome.desired_height(), 2);
     let err_buf = render_shell(&mut shell, 100, 24);
     let rows = buffer_rows(&err_buf);
     assert!(
-        rows[2].contains("Name cannot be empty"),
-        "expected Row 3 inline rename error, got row 2: {:?}",
-        rows[2]
+        rows[0].contains("Name cannot be empty"),
+        "expected inline rename error on row 0, got row 0: {:?}",
+        rows[0]
+    );
+    assert!(
+        !rows[2].contains("Name cannot be empty"),
+        "rename error must never expand to a 3rd chrome row"
     );
     assert!(shell.chrome_hits.rename_cursor_pos.is_some());
 
@@ -513,8 +517,9 @@ fn golden_chrome_cjk_truncation_and_inline_rename_error_row() {
         shell.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     shell.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(shell.chrome.desired_height(), 2);
     let dup_buf = render_shell(&mut shell, 100, 24);
-    assert!(buffer_rows(&dup_buf)[2].contains("Duplicate name: docs"));
+    assert!(buffer_rows(&dup_buf)[0].contains("Duplicate name: docs"));
 
     // Escape cancels and collapses back to 2-row chrome
     shell.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));

@@ -1,7 +1,12 @@
-//! Two-row Workspace / Page+Worktree chrome header mirroring `zenterm`'s
-//! `TwoLayerTabBar`, with inline Unicode/CJK rename editing, exact mouse
-//! hit-testing, and an explicit press+drag threshold guard.
+//! Lean max-2-row Workspace / Page+Worktree chrome bar (`herdr × zenterm`).
+//! Pure projection emitting typed [`ChromeEffect`] mutations; max 2 rows ALWAYS.
 
+use crate::directory_picker::visible_path;
+use crate::synergy::ConnectionPhase;
+use crate::synergy::bento::{PageViewMode, PresetKind};
+use crate::synergy::tokens::ColorDepth;
+use crate::tui::cells::truncate_end;
+use crate::tui::theme::{BadgeKind, StatusTone, TuiTheme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -9,18 +14,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-
-use crate::synergy::ConnectionPhase;
-use crate::synergy::bento::{PageViewMode, PresetKind};
-use crate::synergy::tokens::ColorDepth;
-use crate::tui::theme::{BadgeKind, StatusTone, TuiTheme};
-
-/// Minimum horizontal pointer displacement (cells) before a held left-button
-/// press transitions into a tab drag.
 pub const CHROME_DRAG_THRESHOLD_COLS: u16 = 2;
-
-/// Layer-1 workspace pill descriptor (strictly transport-agnostic).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeWorkspace {
     pub id: String,
     pub label: String,
@@ -31,23 +26,13 @@ pub struct ChromeWorkspace {
     pub attention_count: usize,
     pub closable: bool,
 }
-
 impl ChromeWorkspace {
     pub fn local(id: impl Into<String>, label: impl Into<String>, accent_index: usize) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            accent_index,
-            ssh_host: None,
-            connection_phase: None,
-            env_tag: None,
-            attention_count: 0,
-            closable: true,
-        }
+        let mut w = Self::default();
+        (w.id, w.label, w.accent_index, w.closable) = (id.into(), label.into(), accent_index, true);
+        w
     }
 }
-
-/// Kind of Layer-2 page tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ChromePageKind {
     #[default]
@@ -55,7 +40,6 @@ pub enum ChromePageKind {
     Term,
     Worktree,
 }
-
 impl ChromePageKind {
     pub const fn label(self) -> &'static str {
         match self {
@@ -65,8 +49,6 @@ impl ChromePageKind {
         }
     }
 }
-
-/// Layer-2 page or worktree tab descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChromePage {
     pub id: String,
@@ -78,67 +60,39 @@ pub struct ChromePage {
     pub attention_count: usize,
     pub closable: bool,
 }
-
-impl ChromePage {
-    pub fn main(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            kind: ChromePageKind::Main,
-            branch: None,
-            dirty: false,
-            status: StatusTone::Idle,
-            attention_count: 0,
-            closable: false,
-        }
-    }
-}
-
-/// Active layout mode chip rendered on Row 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChromeModeBadge {
     Freeform,
     Preset(PresetKind),
     Dag,
 }
-
 impl Default for ChromeModeBadge {
     fn default() -> Self {
         Self::Preset(PresetKind::Project)
     }
 }
-
 impl ChromeModeBadge {
-    /// Convert platform [`PageViewMode`] and optional [`PresetKind`] into a chip badge.
     pub const fn from_page_view(mode: PageViewMode, preset: Option<PresetKind>) -> Self {
-        match mode {
-            PageViewMode::Freeform => Self::Freeform,
-            PageViewMode::Preset => match preset {
-                Some(kind) => Self::Preset(kind),
-                None => Self::Preset(PresetKind::Project),
-            },
-            PageViewMode::Dashboard => Self::Dag,
+        match (mode, preset) {
+            (PageViewMode::Freeform, _) => Self::Freeform,
+            (PageViewMode::Dashboard, _) => Self::Dag,
+            (PageViewMode::Preset, Some(k)) => Self::Preset(k),
+            (PageViewMode::Preset, None) => Self::Preset(PresetKind::Project),
         }
     }
-
-    /// Bracketed uppercase display label for Row 2.
     pub fn label(self) -> String {
         match self {
-            Self::Freeform => "[FREEFORM]".to_owned(),
-            Self::Preset(kind) => format!("[PRESET:{}]", kind.as_str()),
-            Self::Dag => "[DAG]".to_owned(),
+            Self::Freeform => "[FREEFORM]".into(),
+            Self::Preset(k) => format!("[PRESET:{}]", k.as_str()),
+            Self::Dag => "[DAG]".into(),
         }
     }
 }
-
-/// Target of an active inline tab rename session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChromeRenameTarget {
     Workspace(usize),
     Page(usize),
 }
-
-/// Result of handling a key event inside [`ChromeRenameState`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChromeRenameOutcome {
     Editing,
@@ -146,147 +100,87 @@ pub enum ChromeRenameOutcome {
     ValidationError(String),
     Cancelled,
 }
-
-/// Inline tab rename editor with UTF-8 char-boundary cursor and display-width tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChromeEffect {
+    SelectWorkspace(usize),
+    CloseWorkspace(usize),
+    ReorderWorkspace {
+        from: usize,
+        to: usize,
+    },
+    SelectPage(usize),
+    ClosePage(usize),
+    ReorderPage {
+        from: usize,
+        to: usize,
+    },
+    CommitRename {
+        target: ChromeRenameTarget,
+        label: String,
+    },
+    CycleMode,
+    AddWorkspace,
+    AddPage,
+    ToggleRail,
+    OpenNavigator,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChromeRenameState {
     pub target: ChromeRenameTarget,
-    pub original: String,
     pub buffer: String,
     cursor_byte: usize,
     pub error: Option<String>,
 }
-
 impl ChromeRenameState {
     pub fn new(target: ChromeRenameTarget, initial: impl Into<String>) -> Self {
-        let buffer = initial.into();
-        let cursor_byte = buffer.len();
+        let b = initial.into();
+        let n = b.len();
         Self {
             target,
-            original: buffer.clone(),
-            buffer,
-            cursor_byte,
+            buffer: b,
+            cursor_byte: n,
             error: None,
         }
     }
-
-    pub const fn cursor_byte(&self) -> usize {
-        self.cursor_byte
-    }
-
-    pub fn cursor_display_width(&self) -> usize {
-        UnicodeWidthStr::width(&self.buffer[..self.cursor_byte])
-    }
-
-    pub fn home(&mut self) {
-        self.cursor_byte = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.cursor_byte = self.buffer.len();
-    }
-
-    pub fn move_left(&mut self) {
-        if let Some((idx, _)) = self.buffer[..self.cursor_byte]
-            .grapheme_indices(true)
-            .next_back()
-        {
-            self.cursor_byte = idx;
-        }
-    }
-
-    pub fn move_right(&mut self) {
-        if let Some(g) = self.buffer[self.cursor_byte..].graphemes(true).next() {
-            self.cursor_byte += g.len();
-        }
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        if !ch.is_control() {
-            self.buffer.insert(self.cursor_byte, ch);
-            self.cursor_byte += ch.len_utf8();
-            self.error = None;
-        }
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if !filtered.is_empty() {
-            self.buffer.insert_str(self.cursor_byte, &filtered);
-            self.cursor_byte += filtered.len();
-            self.error = None;
-        }
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some((idx, _)) = self.buffer[..self.cursor_byte]
-            .grapheme_indices(true)
-            .next_back()
-        {
-            self.buffer.drain(idx..self.cursor_byte);
-            self.cursor_byte = idx;
-            self.error = None;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if let Some(g) = self.buffer[self.cursor_byte..].graphemes(true).next() {
-            let end = self.cursor_byte + g.len();
-            self.buffer.drain(self.cursor_byte..end);
-            self.error = None;
-        }
-    }
-
-    /// Validate trimmed input against sibling tab names (case-insensitive).
-    pub fn validate(&mut self, sibling_names: &[&str]) -> Result<String, String> {
-        let trimmed = self.buffer.trim();
-        if trimmed.is_empty() {
-            let msg = "Name cannot be empty".to_owned();
-            self.error = Some(msg.clone());
-            return Err(msg);
-        }
-        let lower = trimmed.to_lowercase();
-        if sibling_names
-            .iter()
-            .any(|s| s.trim().to_lowercase() == lower)
-        {
-            let msg = format!("Duplicate name: {trimmed}");
-            self.error = Some(msg.clone());
-            return Err(msg);
-        }
-        self.error = None;
-        Ok(trimmed.to_owned())
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent, sibling_names: &[&str]) -> ChromeRenameOutcome {
-        match key.code {
-            KeyCode::Esc => return ChromeRenameOutcome::Cancelled,
-            KeyCode::Enter => {
-                return match self.validate(sibling_names) {
-                    Ok(name) => ChromeRenameOutcome::Committed(name),
-                    Err(msg) => ChromeRenameOutcome::ValidationError(msg),
-                };
+    pub fn handle_key(&mut self, key: KeyEvent, sibs: &[&str]) -> ChromeRenameOutcome {
+        use {ChromeRenameOutcome as R, KeyCode as K};
+        let ok = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let (c, b) = (self.cursor_byte, &self.buffer);
+        let prev = b[..c].grapheme_indices(true).next_back().map(|x| x.0);
+        let next = b[c..].graphemes(true).next().map(|g| c + g.len());
+        match (key.code, prev, next) {
+            (K::Esc, _, _) => return R::Cancelled,
+            (K::Enter, _, _) => {
+                let (t, low) = (self.buffer.trim(), self.buffer.trim().to_lowercase());
+                let dup = sibs.iter().any(|s| s.trim().to_lowercase() == low);
+                let msg = t.is_empty().then(|| "Name cannot be empty".into());
+                self.error = msg.or_else(|| dup.then(|| format!("Duplicate name: {t}")));
+                let e = self.error.clone();
+                return e.map_or_else(|| R::Committed(t.into()), R::ValidationError);
             }
-            KeyCode::Left => self.move_left(),
-            KeyCode::Right => self.move_right(),
-            KeyCode::Home => self.home(),
-            KeyCode::End => self.end(),
-            KeyCode::Backspace => self.backspace(),
-            KeyCode::Delete => self.delete(),
-            KeyCode::Char(ch)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.insert_char(ch);
+            (K::Home, _, _) => self.cursor_byte = 0,
+            (K::End, _, _) => self.cursor_byte = self.buffer.len(),
+            (K::Left, Some(i), _) => self.cursor_byte = i,
+            (K::Right, _, Some(e)) => self.cursor_byte = e,
+            (K::Backspace, Some(i), _) => {
+                self.buffer.drain(i..c);
+                (self.cursor_byte, self.error) = (i, None);
+            }
+            (K::Delete, _, Some(e)) => {
+                self.buffer.drain(c..e);
+                self.error = None;
+            }
+            (K::Char(ch), _, _) if !ch.is_control() && ok => {
+                self.buffer.insert(c, ch);
+                (self.cursor_byte, self.error) = (c + ch.len_utf8(), None);
             }
             _ => {}
         }
-        ChromeRenameOutcome::Editing
+        R::Editing
     }
 }
-
-/// Interactive hit target inside the 2-row chrome bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChromeHitTarget {
     WorkspaceTab(usize),
@@ -295,16 +189,11 @@ pub enum ChromeHitTarget {
     PageTab(usize),
     ClosePage(usize),
     AddPage,
+    Scroll { row: u8, delta: i8 },
     ModeChip,
+    ToggleRail,
+    OpenNavigator,
 }
-
-impl ChromeHitTarget {
-    pub const fn is_draggable(self) -> bool {
-        matches!(self, Self::WorkspaceTab(_) | Self::PageTab(_))
-    }
-}
-
-/// Single rendered cell hitbox inside the chrome header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChromeHitBox {
     pub target: ChromeHitTarget,
@@ -312,30 +201,16 @@ pub struct ChromeHitBox {
     pub row: u16,
     pub width: u16,
 }
-
-impl ChromeHitBox {
-    pub const fn contains(self, col: u16, row: u16) -> bool {
-        self.row == row && col >= self.col && col < self.col.saturating_add(self.width)
-    }
-}
-
-/// Collected hitboxes for the most recently rendered chrome frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeHitMap {
     boxes: Vec<ChromeHitBox>,
-    /// Terminal cursor coordinates `(col, row)` for an active inline rename.
     pub rename_cursor_pos: Option<(u16, u16)>,
-    /// Anchor column for the tab currently being renamed.
-    pub rename_anchor_col: Option<u16>,
 }
-
 impl ChromeHitMap {
     pub fn clear(&mut self) {
         self.boxes.clear();
         self.rename_cursor_pos = None;
-        self.rename_anchor_col = None;
     }
-
     pub fn push(&mut self, target: ChromeHitTarget, col: u16, row: u16, width: u16) {
         if width > 0 {
             self.boxes.push(ChromeHitBox {
@@ -346,27 +221,17 @@ impl ChromeHitMap {
             });
         }
     }
-
-    /// Return the topmost target containing `(col, row)` (child close buttons
-    /// pushed after parent tabs always win).
     pub fn hit_test(&self, col: u16, row: u16) -> Option<ChromeHitTarget> {
-        self.boxes
-            .iter()
-            .rev()
-            .find(|b| b.contains(col, row))
-            .map(|b| b.target)
+        let ok = |b: &&ChromeHitBox| b.row == row && col >= b.col && col < b.col + b.width;
+        self.boxes.iter().rev().find(ok).map(|b| b.target)
     }
-
     pub fn find(&self, target: ChromeHitTarget) -> Option<ChromeHitBox> {
         self.boxes.iter().find(|b| b.target == target).copied()
     }
-
     pub fn boxes(&self) -> &[ChromeHitBox] {
         &self.boxes
     }
 }
-
-/// High-level pointer outcome produced by [`ChromeDragState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromeMouseOutcome {
     None,
@@ -389,133 +254,53 @@ pub enum ChromeMouseOutcome {
     },
     Cancelled,
 }
-
-/// Click-vs-drag guard enforcing `>= 2` horizontal cells and held left button.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChromeDragState {
-    pressed_target: Option<ChromeHitTarget>,
-    origin: Option<(u16, u16)>,
-    current: Option<(u16, u16)>,
-    button_held: bool,
+    press: Option<(ChromeHitTarget, u16, u16)>,
     dragging: bool,
 }
-
 impl ChromeDragState {
     pub const fn is_dragging(&self) -> bool {
         self.dragging
     }
-
-    pub const fn dragging_target(&self) -> Option<ChromeHitTarget> {
-        if self.dragging {
-            self.pressed_target
-        } else {
-            None
-        }
-    }
-
-    pub fn cancel(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn on_mouse_down(
-        &mut self,
-        button: MouseButton,
-        col: u16,
-        row: u16,
-        hit_map: &ChromeHitMap,
-    ) -> ChromeMouseOutcome {
-        if button != MouseButton::Left {
-            return ChromeMouseOutcome::None;
-        }
-        let target = hit_map.hit_test(col, row);
-        self.pressed_target = target;
-        self.origin = target.map(|_| (col, row));
-        self.current = self.origin;
-        self.button_held = target.is_some();
-        self.dragging = false;
-        ChromeMouseOutcome::None
-    }
-
-    pub fn on_mouse_drag(
-        &mut self,
-        button: MouseButton,
-        col: u16,
-        row: u16,
-        hit_map: &ChromeHitMap,
-    ) -> ChromeMouseOutcome {
-        if button != MouseButton::Left || !self.button_held {
-            return ChromeMouseOutcome::None;
-        }
-        let (Some(source), Some((ox, oy))) = (self.pressed_target, self.origin) else {
-            return ChromeMouseOutcome::None;
+    pub fn on_mouse_event(&mut self, ev: MouseEvent, hits: &ChromeHitMap) -> ChromeMouseOutcome {
+        use {
+            ChromeHitTarget as H, ChromeMouseOutcome as O, MouseButton as B, MouseEventKind as K,
         };
-        if !source.is_draggable() {
-            return ChromeMouseOutcome::None;
-        }
-        self.current = Some((col, row));
-        if !self.dragging {
-            let dx = (i32::from(col) - i32::from(ox)).abs();
-            let dy = (i32::from(row) - i32::from(oy)).abs();
-            if dx >= i32::from(CHROME_DRAG_THRESHOLD_COLS) && dx >= dy {
-                self.dragging = true;
-                return ChromeMouseOutcome::DragStart { source, col, row };
+        let (col, row, over) = (ev.column, ev.row, hits.hit_test(ev.column, ev.row));
+        let tab = |t| matches!(t, H::WorkspaceTab(_) | H::PageTab(_));
+        let thr =
+            |x: u16, y: u16| col.abs_diff(x) >= CHROME_DRAG_THRESHOLD_COLS.max(row.abs_diff(y));
+        match (ev.kind, self.press, self.dragging) {
+            (K::Down(B::Left), _, _) => {
+                (self.press, self.dragging) = (over.map(|t| (t, col, row)), false);
+                O::None
             }
-            return ChromeMouseOutcome::None;
-        }
-        ChromeMouseOutcome::DragMove {
-            source,
-            over: hit_map.hit_test(col, row),
-            col,
-            row,
-        }
-    }
-
-    pub fn on_mouse_up(
-        &mut self,
-        button: MouseButton,
-        col: u16,
-        row: u16,
-        hit_map: &ChromeHitMap,
-    ) -> ChromeMouseOutcome {
-        if button != MouseButton::Left {
-            return ChromeMouseOutcome::None;
-        }
-        let (was_dragging, pressed, was_held) =
-            (self.dragging, self.pressed_target, self.button_held);
-        self.cancel();
-        let Some(source) = pressed.filter(|_| was_held) else {
-            return ChromeMouseOutcome::None;
-        };
-        if was_dragging {
-            ChromeMouseOutcome::DragDrop {
+            (K::Drag(B::Left), Some((source, _, _)), true) => O::DragMove {
                 source,
-                over: hit_map.hit_test(col, row),
+                over,
+                col,
+                row,
+            },
+            (K::Drag(B::Left), Some((source, ox, oy)), false) if tab(source) && thr(ox, oy) => {
+                self.dragging = true;
+                O::DragStart { source, col, row }
             }
-        } else if hit_map.hit_test(col, row) == Some(source) {
-            ChromeMouseOutcome::Click(source)
-        } else {
-            ChromeMouseOutcome::Cancelled
-        }
-    }
-
-    pub fn on_mouse_event(
-        &mut self,
-        event: MouseEvent,
-        hit_map: &ChromeHitMap,
-    ) -> ChromeMouseOutcome {
-        match event.kind {
-            MouseEventKind::Down(b) => self.on_mouse_down(b, event.column, event.row, hit_map),
-            MouseEventKind::Drag(b) => self.on_mouse_drag(b, event.column, event.row, hit_map),
-            MouseEventKind::Up(b) => self.on_mouse_up(b, event.column, event.row, hit_map),
-            MouseEventKind::Moved => {
-                ChromeMouseOutcome::Hover(hit_map.hit_test(event.column, event.row))
+            (K::Up(B::Left), p, d) => {
+                *self = Self::default();
+                match p {
+                    Some((source, _, _)) if d => O::DragDrop { source, over },
+                    Some((s, _, _)) if over == Some(s) => O::Click(s),
+                    Some(_) => O::Cancelled,
+                    None => O::None,
+                }
             }
-            _ => ChromeMouseOutcome::None,
+            (K::Moved, _, _) => O::Hover(over),
+            _ => O::None,
         }
     }
 }
 
-/// Complete state needed to render the 2-row L1/L2 chrome bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChromeState {
     pub workspaces: Vec<ChromeWorkspace>,
@@ -528,8 +313,11 @@ pub struct ChromeState {
     pub rename: Option<ChromeRenameState>,
     pub drag: ChromeDragState,
     pub unicode: bool,
+    pub hide_tab_bar_when_single_tab: bool,
+    pub mouse_capture: bool,
+    pub workspace_scroll: usize,
+    pub page_scroll: usize,
 }
-
 impl Default for ChromeState {
     fn default() -> Self {
         Self {
@@ -543,886 +331,520 @@ impl Default for ChromeState {
             rename: None,
             drag: ChromeDragState::default(),
             unicode: true,
+            hide_tab_bar_when_single_tab: false,
+            mouse_capture: true,
+            workspace_scroll: 0,
+            page_scroll: 0,
         }
     }
 }
-
+type RenameResult = (Option<ChromeRenameOutcome>, Option<ChromeEffect>);
+type MouseResult = (ChromeMouseOutcome, Option<ChromeEffect>);
 impl ChromeState {
-    /// Height needed to render the chrome header (`3` while showing a rename
-    /// validation error beneath the active tab, otherwise `2`).
+    /// ALWAYS `1` or `2` (never expands to a 3rd row on rename error).
     pub fn desired_height(&self) -> u16 {
-        if self.rename_error().is_some() { 3 } else { 2 }
+        let on2 =
+            matches!(&self.rename, Some(r) if matches!(r.target, ChromeRenameTarget::Page(_)));
+        1 + u16::from(!self.hide_tab_bar_when_single_tab || self.pages.len() > 1 || on2)
     }
-
-    pub fn rename_error(&self) -> Option<&str> {
-        self.rename.as_ref().and_then(|r| r.error.as_deref())
-    }
-
     pub fn start_rename(&mut self, target: ChromeRenameTarget) -> bool {
-        let initial = match target {
-            ChromeRenameTarget::Workspace(idx) => self.workspaces.get(idx).map(|w| w.label.clone()),
-            ChromeRenameTarget::Page(idx) => self.pages.get(idx).map(|p| p.label.clone()),
+        let name = match target {
+            ChromeRenameTarget::Workspace(i) => self.workspaces.get(i).map(|w| w.label.clone()),
+            ChromeRenameTarget::Page(i) => self.pages.get(i).map(|p| p.label.clone()),
         };
-        if let Some(name) = initial {
-            self.rename = Some(ChromeRenameState::new(target, name));
-            true
-        } else {
-            false
-        }
+        let Some(init) = name else { return false };
+        self.rename = Some(ChromeRenameState::new(target, init));
+        true
     }
-
+    pub fn handle_rename_key_effect(&mut self, key: KeyEvent) -> RenameResult {
+        use {ChromeRenameOutcome as R, ChromeRenameTarget as RT};
+        let Some(ren) = self.rename.as_mut() else {
+            return (None, None);
+        };
+        let target = ren.target;
+        let (k, mut sibs): (usize, Vec<&str>) = match target {
+            RT::Workspace(k) => (
+                k,
+                self.workspaces.iter().map(|w| w.label.as_str()).collect(),
+            ),
+            RT::Page(k) => (k, self.pages.iter().map(|p| p.label.as_str()).collect()),
+        };
+        if k < sibs.len() {
+            sibs.remove(k);
+        }
+        let out = ren.handle_key(key, &sibs);
+        let eff = match &out {
+            R::Committed(l) => Some(ChromeEffect::CommitRename {
+                target,
+                label: l.clone(),
+            }),
+            _ => None,
+        };
+        if !matches!(out, R::Editing | R::ValidationError(_)) {
+            self.rename = None;
+        }
+        (Some(out), eff)
+    }
     pub fn handle_rename_key(&mut self, key: KeyEvent) -> Option<ChromeRenameOutcome> {
-        let target = self.rename.as_ref()?.target;
-        let siblings: Vec<String> = match target {
-            ChromeRenameTarget::Workspace(idx) => self
-                .workspaces
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != idx)
-                .map(|(_, w)| w.label.clone())
-                .collect(),
-            ChromeRenameTarget::Page(idx) => self
-                .pages
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != idx)
-                .map(|(_, p)| p.label.clone())
-                .collect(),
-        };
-        let refs: Vec<&str> = siblings.iter().map(String::as_str).collect();
-        let outcome = self.rename.as_mut()?.handle_key(key, &refs);
-        match &outcome {
-            ChromeRenameOutcome::Committed(new_name) => {
-                match target {
-                    ChromeRenameTarget::Workspace(idx) => {
-                        if let Some(ws) = self.workspaces.get_mut(idx) {
-                            ws.label = new_name.clone();
-                        }
-                    }
-                    ChromeRenameTarget::Page(idx) => {
-                        if let Some(page) = self.pages.get_mut(idx) {
-                            page.label = new_name.clone();
-                        }
-                    }
-                }
-                self.rename = None;
+        use ChromeRenameTarget as RT;
+        let (out, eff) = self.handle_rename_key_effect(key);
+        if let Some(ChromeEffect::CommitRename { target, label }) = eff {
+            let slot = match target {
+                RT::Workspace(i) => self.workspaces.get_mut(i).map(|w| &mut w.label),
+                RT::Page(i) => self.pages.get_mut(i).map(|p| &mut p.label),
+            };
+            if let Some(dst) = slot {
+                *dst = label;
             }
-            ChromeRenameOutcome::Cancelled => self.rename = None,
-            ChromeRenameOutcome::Editing | ChromeRenameOutcome::ValidationError(_) => {}
         }
-        Some(outcome)
+        out
+    }
+    pub fn handle_mouse_effect(&mut self, ev: MouseEvent, hits: &ChromeHitMap) -> MouseResult {
+        if !self.mouse_capture {
+            return (ChromeMouseOutcome::None, None);
+        }
+        use {ChromeEffect as E, ChromeHitTarget as T, ChromeMouseOutcome as O};
+        let out = self.drag.on_mouse_event(ev, hits);
+        let eff = match out {
+            O::Hover(t) => {
+                self.hovered = t;
+                None
+            }
+            O::Click(T::Scroll { row, delta }) => {
+                let (v, n) = match row {
+                    0 => (&mut self.workspace_scroll, self.workspaces.len()),
+                    _ => (&mut self.page_scroll, self.pages.len()),
+                };
+                let max = n.saturating_sub(1);
+                *v = v.saturating_add_signed(delta.into()).min(max);
+                None
+            }
+            O::Click(t) => Some(match t {
+                T::WorkspaceTab(i) => E::SelectWorkspace(i),
+                T::CloseWorkspace(i) => E::CloseWorkspace(i),
+                T::AddWorkspace => E::AddWorkspace,
+                T::PageTab(i) => E::SelectPage(i),
+                T::ClosePage(i) => E::ClosePage(i),
+                T::AddPage => E::AddPage,
+                T::ModeChip => E::CycleMode,
+                T::ToggleRail => E::ToggleRail,
+                T::OpenNavigator => E::OpenNavigator,
+                T::Scroll { .. } => unreachable!(),
+            }),
+            O::DragDrop { source, over } => match (source, over) {
+                (T::WorkspaceTab(f), Some(T::WorkspaceTab(t))) if f != t => {
+                    Some(E::ReorderWorkspace { from: f, to: t })
+                }
+                (T::PageTab(f), Some(T::PageTab(t))) if f != t => {
+                    Some(E::ReorderPage { from: f, to: t })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        (out, eff)
     }
 }
-
-/// Ratatui [`StatefulWidget`] wrapper around [`render_chrome`].
-pub struct ChromeBar<'a> {
-    state: &'a ChromeState,
-    theme: &'a TuiTheme,
-}
-
+pub struct ChromeBar<'a>(&'a ChromeState, &'a TuiTheme);
 impl<'a> ChromeBar<'a> {
     pub const fn new(state: &'a ChromeState, theme: &'a TuiTheme) -> Self {
-        Self { state, theme }
+        Self(state, theme)
     }
 }
-
 impl StatefulWidget for ChromeBar<'_> {
     type State = ChromeHitMap;
-
-    fn render(self, area: Rect, buf: &mut Buffer, hit_map: &mut Self::State) {
-        render_chrome(self.state, self.theme, area, buf, hit_map);
+    fn render(self, area: Rect, buf: &mut Buffer, hits: &mut Self::State) {
+        render_chrome(self.0, self.1, area, buf, hits);
     }
 }
-
-/// Truncate `text` from the right within `max_width` display columns.
-pub fn truncate_end_width(text: &str, max_width: usize, unicode: bool) -> String {
-    truncate_width(text, max_width, unicode, false)
-}
-
-/// Truncate `text` from the left (preserving trailing basename) within `max_width`.
-pub fn truncate_start_width(text: &str, max_width: usize, unicode: bool) -> String {
-    truncate_width(text, max_width, unicode, true)
-}
-
-fn truncate_width(text: &str, max_width: usize, unicode: bool, from_start: bool) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis = if unicode { "…" } else { "." };
-    let ellipsis_w = UnicodeWidthStr::width(ellipsis);
-    if max_width <= ellipsis_w {
-        return ellipsis.chars().take(max_width).collect();
-    }
-    let limit = max_width - ellipsis_w;
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    let iter: Box<dyn Iterator<Item = &str>> = if from_start {
-        Box::new(text.graphemes(true).rev())
-    } else {
-        Box::new(text.graphemes(true))
-    };
-    for g in iter {
-        let gw = UnicodeWidthStr::width(g);
-        if used + gw > limit {
+pub fn max_tab_scroll(widths: &[usize], budget: usize) -> usize {
+    let (mut used, mut start) = (0, widths.len());
+    for (i, &w) in widths.iter().enumerate().rev() {
+        let step = w + usize::from(start != widths.len());
+        if used + step > budget {
             break;
         }
-        kept.push(g);
-        used += gw;
+        (used, start) = (used + step, i);
     }
-    if from_start {
-        kept.reverse();
-    }
-    let mut out = String::with_capacity(ellipsis.len() + used);
-    if from_start {
-        out.push_str(ellipsis);
-    }
-    for g in kept {
-        out.push_str(g);
-    }
-    if !from_start {
-        out.push_str(ellipsis);
-    }
-    out
+    start.min(widths.len().saturating_sub(1))
 }
-
-/// Render the 2-row L1/L2 chrome bar (and optional Row-3 rename validation error)
-/// into `buf`, updating `hit_map` with exact cell coordinates.
-pub fn render_chrome(
-    state: &ChromeState,
-    theme: &TuiTheme,
-    area: Rect,
-    buf: &mut Buffer,
-    hit_map: &mut ChromeHitMap,
-) {
-    hit_map.clear();
-    if area.width == 0 || area.height == 0 {
-        return;
+pub fn centered_tab_scroll(widths: &[usize], active: usize, budget: usize) -> usize {
+    if widths.is_empty() || budget == 0 {
+        return 0;
     }
-
-    let right = area.x.saturating_add(area.width);
-    fill_row(buf, area.x, area.y, area.width, theme.rail_style());
-    let active_ws_col = render_row1_workspaces(state, theme, area, right, buf, hit_map);
-
-    if area.height >= 2 {
-        fill_row(buf, area.x, area.y + 1, area.width, theme.l2_style());
-        render_row2_pages(state, theme, area, right, active_ws_col, buf, hit_map);
+    let (act, mut best, mut best_d) = (active.min(widths.len() - 1), 0, usize::MAX);
+    for start in 0..=max_tab_scroll(widths, budget).min(act) {
+        let x: usize = widths[start..act].iter().map(|w| w + 1).sum();
+        let w = widths[act];
+        let d = (x + w / 2).abs_diff(budget / 2);
+        if (x + w <= budget || start == act) && d < best_d {
+            (best, best_d) = (start, d);
+        }
     }
-
-    if area.height >= 3
-        && let Some(err) = state.rename_error()
-    {
-        fill_row(buf, area.x, area.y + 2, area.width, theme.l2_style());
-        let anchor = hit_map.rename_anchor_col.unwrap_or(area.x);
-        let msg = truncate_end_width(
-            &format!("! {err}"),
-            usize::from(right.saturating_sub(anchor)),
-            state.unicode,
-        );
-        let mut w = RowWriter::new(buf, anchor, area.y + 2, right);
-        w.put(&msg, theme.badge_style(BadgeKind::Error));
-    }
+    best
 }
-
-struct RowWriter<'a> {
-    buf: &'a mut Buffer,
-    x: u16,
-    y: u16,
-    right: u16,
+pub fn truncate_end_width(text: &str, max_w: usize, unicode: bool) -> String {
+    truncate_end(text, max_w).replace('…', [".", "…"][usize::from(unicode)])
 }
-
-impl<'a> RowWriter<'a> {
-    fn new(buf: &'a mut Buffer, x: u16, y: u16, right: u16) -> Self {
-        Self { buf, x, y, right }
+pub fn truncate_start_width(text: &str, max_w: usize, unicode: bool) -> String {
+    visible_path(text, max_w).replace('…', [".", "…"][usize::from(unicode)])
+}
+type Hit = ChromeHitTarget;
+type Badge = (String, Style);
+type Ren = Option<(String, usize)>;
+type Pill = (Style, &'static str, Style, String, Vec<Badge>, bool, Ren);
+fn ssh_badge(ws: &ChromeWorkspace, u: bool, w: bool, base: Style, t: &TuiTheme) -> Option<Badge> {
+    use {BadgeKind as B, ConnectionPhase as P};
+    let s = truncate_end_width(ws.ssh_host.as_deref()?, 12, u);
+    let (ok, sb) = (base.patch(t.ok_style()), t.badge_style(B::Ssh));
+    let cn = ["~ conn", "◐ conn"][usize::from(u)];
+    let (tag, kind) = match ws.connection_phase {
+        Some(P::Connected) => return (!s.is_empty()).then(|| (format!("· {s}"), ok)),
+        None => return (!s.is_empty()).then(|| (format!("· {s}"), sb)),
+        Some(P::Connecting | P::Handshaking) => return Some((cn.into(), sb)),
+        Some(P::HostKeyPrompt) => ("! auth", B::Warn),
+        Some(P::Reconnecting { .. }) => (["~ reconn", "◐ reconn"][usize::from(u)], B::Warn),
+        Some(P::Failed | P::Disconnected) => ("! err", B::Error),
+    };
+    let mut lbl = tag.to_owned();
+    if w && !s.is_empty() {
+        lbl = format!("{s} {tag}");
     }
-
-    fn rem(&self) -> usize {
-        usize::from(self.right.saturating_sub(self.x))
+    Some((lbl, t.badge_style(kind)))
+}
+fn ren_for(s: &ChromeState, tgt: ChromeRenameTarget, lim: usize) -> Ren {
+    let rn = s.rename.as_ref().filter(|r| r.target == tgt)?;
+    let cw = rn.buffer[..rn.cursor_byte].width();
+    if cw < lim || rn.buffer.width() <= lim {
+        return Some((truncate_end_width(&rn.buffer, lim, s.unicode), cw));
     }
-
-    fn put(&mut self, text: &str, style: Style) -> u16 {
-        let start = self.x;
-        for g in text.graphemes(true) {
-            let gw = UnicodeWidthStr::width(g);
-            if gw == 0 {
-                continue;
-            }
-            if self.x.saturating_add(gw as u16) > self.right {
+    let b = truncate_start_width(&rn.buffer[..rn.cursor_byte], lim, s.unicode);
+    let w = b.width();
+    Some((b, w))
+}
+fn pill_base(s: &ChromeState, t: &TuiTheme, tgt: Hit, act: bool, rail: bool) -> Style {
+    let hov = s.hovered == Some(tgt);
+    let mut st = t.tab_style(act, hov);
+    if rail && !act && !hov && t.depth() != ColorDepth::Mono {
+        st = st.bg(t.resolve_color(t.tokens().bg_rail));
+    }
+    if s.drag.dragging && s.drag.press.is_some_and(|p| p.0 == tgt) {
+        st = st.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED);
+    }
+    st
+}
+struct Ctx<'a>(
+    &'a ChromeState,
+    &'a TuiTheme,
+    &'a mut Buffer,
+    &'a mut ChromeHitMap,
+);
+impl Ctx<'_> {
+    fn put(&mut self, x: &mut u16, y: u16, r: u16, txt: &str, st: Style) -> u16 {
+        let (sx, rem) = (*x, usize::from(r.saturating_sub(*x)));
+        if rem > 0 {
+            *x = self.2.set_stringn(*x, y, txt, rem, st).0.min(r);
+        }
+        sx
+    }
+    fn rchip(&mut self, y: u16, min: u16, r: &mut u16, txt: &str, st: Style, hit: Option<Hit>) {
+        let w = txt.width() as u16;
+        if r.saturating_sub(min) < w {
+            return;
+        }
+        let mut x = *r - w;
+        self.put(&mut x, y, *r, txt, st);
+        if let Some(tgt) = hit.filter(|_| self.0.mouse_capture) {
+            self.3.push(tgt, *r - w, y, x - (*r - w));
+        }
+        *r = r.saturating_sub(w + 1);
+    }
+    fn cap(&mut self, row: u8, y: u16, mut x: u16, lim: u16, txt: &str, delta: i8) {
+        let mc = self.0.mouse_capture;
+        let (s, st) = if mc {
+            (txt, self.1.badge_style(BadgeKind::Action))
+        } else {
+            ([".", "…"][usize::from(self.0.unicode)], self.1.dim_style())
+        };
+        let sx = self.put(&mut x, y, lim, s, st);
+        if mc {
+            self.3.push(Hit::Scroll { row, delta }, sx, y, x - sx);
+        }
+    }
+    fn draw_row(&mut self, row: u8, y: u16, l: u16, mut r: u16, pills: &[Pill], add: &str) -> u16 {
+        use {BadgeKind as B, ChromeRenameTarget as RT};
+        let (s, t) = (self.0, self.1);
+        let (mc, uni) = (s.mouse_capture, s.unicode);
+        let (act, scr, add_t) = match row {
+            0 => (s.active_workspace, s.workspace_scroll, Hit::AddWorkspace),
+            _ => (s.active_page, s.page_scroll, Hit::AddPage),
+        };
+        if let Some(rn) = &s.rename
+            && matches!((row, rn.target), (0, RT::Workspace(_)) | (1, RT::Page(_)))
+            && let Some(err) = &rn.error
+        {
+            let lim = usize::from(r.saturating_sub(l) / 2).max(10);
+            let msg = format!(" ! {} ", truncate_end_width(err, lim, uni));
+            self.rchip(y, l + 6, &mut r, &msg, t.badge_style(B::Error), None);
+        }
+        let add_w = u16::from(mc) * add.width() as u16;
+        let sr = r.saturating_sub(add_w + u16::from(add_w > 0));
+        let pw = |p: &Pill| {
+            let lw = p.6.as_ref().map_or_else(|| p.3.width(), |x| x.0.width());
+            let bw: usize = p.4.iter().map(|b| 1 + b.0.width()).sum();
+            3 + p.1.width() + lw + bw + usize::from(p.5 && mc) * 2
+        };
+        let ws: Vec<usize> = pills.iter().map(pw).collect();
+        let tot = ws.iter().sum::<usize>() + ws.len().saturating_sub(1);
+        let ov = tot > usize::from(sr.saturating_sub(l)) && pills.len() > 1;
+        let pad = u16::from(ov) * (2 + u16::from(mc));
+        let in_l = l.saturating_add(pad).min(sr);
+        let in_r = sr.saturating_sub(pad).max(in_l);
+        let bud = usize::from(in_r - in_l);
+        let start = match (ov, scr) {
+            (false, _) => 0,
+            (true, 0) => centered_tab_scroll(&ws, act, bud),
+            (true, k) => k.min(max_tab_scroll(&ws, bud)),
+        };
+        if ov && start > 0 {
+            self.cap(row, y, l, in_l, " < ", -1);
+        }
+        let (gx, mut x, mut act_x, mut end_i) = (["x", "×"][usize::from(uni)], in_l, l, start);
+        for (i, p) in pills.iter().enumerate().skip(start) {
+            if in_r.saturating_sub(x) < 4 {
                 break;
             }
-            if let Some(cell) = self.buf.cell_mut((self.x, self.y)) {
-                cell.set_symbol(g);
-                cell.set_style(style);
+            let (tab, cl) = match row {
+                0 => (Hit::WorkspaceTab(i), Hit::CloseWorkspace(i)),
+                _ => (Hit::PageTab(i), Hit::ClosePage(i)),
+            };
+            act_x = if i == act { x } else { act_x };
+            let sx = x;
+            self.put(&mut x, y, in_r, &format!(" {} ", p.1), p.2);
+            if let Some((ref sh, off)) = p.6 {
+                let tx = self.put(&mut x, y, in_r, sh, t.rename_input_style());
+                self.3.rename_cursor_pos = Some((tx.saturating_add(off as u16).min(in_r - 1), y));
+            } else {
+                self.put(&mut x, y, in_r, &p.3, p.0);
             }
-            for pad in 1..gw {
-                if let Some(cell) = self.buf.cell_mut((self.x + pad as u16, self.y)) {
-                    cell.set_symbol("");
-                    cell.set_style(style);
+            for (bt, bs) in &p.4 {
+                self.put(&mut x, y, in_r, " ", p.0);
+                self.put(&mut x, y, in_r, bt, *bs);
+            }
+            let mut cx = None;
+            if p.5 && mc && in_r.saturating_sub(x) >= 2 {
+                self.put(&mut x, y, in_r, " ", p.0);
+                let mut cs = p.0.fg(t.resolve_color(t.tokens().text_muted));
+                if s.hovered == Some(cl) {
+                    cs = t.badge_style(B::Error);
+                }
+                cx = Some(self.put(&mut x, y, in_r, gx, cs));
+            }
+            self.put(&mut x, y, in_r, " ", p.0);
+            if mc {
+                self.3.push(tab, sx, y, x - sx);
+                if let Some(c) = cx {
+                    self.3.push(cl, c, y, 1);
                 }
             }
-            self.x = self.x.saturating_add(gw as u16);
+            (x, end_i) = (x + 1, i + 1);
         }
-        start
-    }
-
-    fn badge(&mut self, text: &str, base: Style, style: Style) {
-        if self.rem() > UnicodeWidthStr::width(text) {
-            self.put(" ", base);
-            self.put(text, style);
+        if ov && end_i < pills.len() {
+            self.cap(row, y, in_r, sr, " > ", 1);
         }
+        let mut ax = if ov { sr + 1 } else { x }.min(r.saturating_sub(add_w));
+        if mc && add_w > 0 && ax + add_w <= r {
+            let mut st = t.badge_style(B::Action);
+            if s.hovered == Some(add_t) {
+                st = t.hover_style().add_modifier(Modifier::BOLD);
+            }
+            let sx = self.put(&mut ax, y, r, add, st);
+            self.3.push(add_t, sx, y, ax - sx);
+        }
+        act_x
     }
 }
 
-fn render_row1_workspaces(
-    state: &ChromeState,
-    theme: &TuiTheme,
-    area: Rect,
-    right: u16,
-    buf: &mut Buffer,
-    hit_map: &mut ChromeHitMap,
-) -> u16 {
-    let y = area.y;
-    let add_label = if area.width >= 20 { " [+] " } else { "[+]" };
-    let add_w = UnicodeWidthStr::width(add_label) as u16;
-    let tab_limit = right.saturating_sub(add_w.saturating_add(1));
-    let mut w = RowWriter::new(buf, area.x.saturating_add(1).min(right), y, tab_limit);
-    let mut active_col = area.x;
-    let dot = if state.unicode { "●" } else { "*" };
-
-    for (idx, ws) in state.workspaces.iter().enumerate() {
-        if w.rem() < 4 {
-            break;
-        }
-        let active = idx == state.active_workspace;
-        let hovered = state.hovered == Some(ChromeHitTarget::WorkspaceTab(idx));
-        let dragged = state.drag.dragging_target() == Some(ChromeHitTarget::WorkspaceTab(idx));
-        if active {
-            active_col = w.x;
-        }
-        let start_x = w.x;
-        let mut base = theme.tab_style(active, hovered);
-        if !active && !hovered && theme.depth() != ColorDepth::Mono {
-            base = base.bg(theme.resolve_color(theme.tokens().bg_rail));
-        }
-        if dragged {
-            base = base.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED);
-        }
-
-        w.put(" ", base);
-        w.put(dot, base.fg(theme.accent_color(ws.accent_index)));
-        w.put(" ", base);
-
-        let renaming = state
-            .rename
-            .as_ref()
-            .filter(|r| r.target == ChromeRenameTarget::Workspace(idx));
-        let tail = workspace_tail_width(ws, area.width);
-        let budget = w.rem().saturating_sub(tail).clamp(4, 22).min(w.rem());
-        put_rename_or_label(
-            &mut w,
-            renaming,
-            &ws.label,
-            budget,
-            24,
-            state.unicode,
-            base,
-            theme,
-            start_x,
-            hit_map,
-        );
-
-        if let Some(host) = ws.ssh_host.as_deref() {
-            let pill = format_ssh_pill(host, area.width >= 100);
-            w.badge(&pill, base, ssh_badge_style(theme, ws.connection_phase));
-        }
-        if let Some(env) = ws.env_tag.as_deref() {
-            let pill = format!(" {} ", truncate_end_width(env, 10, state.unicode));
-            w.badge(&pill, base, theme.badge_style(BadgeKind::Env));
+pub fn render_chrome(s: &ChromeState, t: &TuiTheme, a: Rect, b: &mut Buffer, h: &mut ChromeHitMap) {
+    use {BadgeKind as B, ChromeRenameTarget as RT};
+    h.clear();
+    let a = a.intersection(*b.area());
+    if a.width == 0 || a.height == 0 {
+        return;
+    }
+    let (r, wide, uni) = (a.x + a.width, a.width >= 100, s.unicode);
+    let dot = ["*", "●"][usize::from(uni)];
+    let bs = |k| t.badge_style(k);
+    let tr = |x: &str, n| truncate_end_width(x, n, uni);
+    for c in a.x..r {
+        b[(c, a.y)].set_symbol(" ").set_style(t.rail_style());
+    }
+    let mut pills1 = Vec::with_capacity(s.workspaces.len());
+    for (i, ws) in s.workspaces.iter().enumerate() {
+        let base = pill_base(s, t, Hit::WorkspaceTab(i), i == s.active_workspace, true);
+        let mut bd: Vec<Badge> = ssh_badge(ws, uni, wide, base, t).into_iter().collect();
+        if let Some(e) = &ws.env_tag {
+            bd.push((format!(" {} ", tr(e, 10)), bs(B::Env)));
         }
         if ws.attention_count > 0 {
-            w.badge(
-                &format!("!{}", ws.attention_count),
-                base,
-                theme.badge_style(BadgeKind::Attention),
-            );
+            bd.push((format!("!{}", ws.attention_count), bs(B::Attention)));
         }
-        let close_box = put_close_btn(
-            &mut w,
-            ws.closable,
-            state.unicode,
-            state.hovered == Some(ChromeHitTarget::CloseWorkspace(idx)),
-            base,
-            theme,
-        );
-        w.put(" ", base);
-        hit_map.push(
-            ChromeHitTarget::WorkspaceTab(idx),
-            start_x,
-            y,
-            w.x.saturating_sub(start_x),
-        );
-        if let Some((cx, cw)) = close_box {
-            hit_map.push(ChromeHitTarget::CloseWorkspace(idx), cx, y, cw);
-        }
-        w.x = w.x.saturating_add(1);
+        let ic = base.fg(t.accent_color(ws.accent_index));
+        let ren = ren_for(s, RT::Workspace(i), 22);
+        pills1.push((base, dot, ic, tr(&ws.label, 22), bd, ws.closable, ren));
     }
-
-    let add_x = w.x.min(right.saturating_sub(add_w));
-    if add_x.saturating_add(add_w) <= right {
-        let style = if state.hovered == Some(ChromeHitTarget::AddWorkspace) {
-            theme.hover_style().add_modifier(Modifier::BOLD)
-        } else {
-            theme.badge_style(BadgeKind::Action)
+    let mut ctx = Ctx(s, t, b, h);
+    let add1 = if a.width >= 20 { " [+] " } else { "[+]" };
+    let ws_x = ctx.draw_row(0, a.y, a.x.saturating_add(1).min(r), r, &pills1, add1);
+    if a.height < 2 || s.desired_height() < 2 {
+        return;
+    }
+    let (y2, mut tr2) = (a.y + 1, r);
+    for c in a.x..r {
+        ctx.2[(c, y2)].set_symbol(" ").set_style(t.l2_style());
+    }
+    let mut mst = bs(B::Mode);
+    if s.hovered == Some(Hit::ModeChip) {
+        mst = mst.add_modifier(Modifier::UNDERLINED);
+    }
+    let ml = format!(" {} ", s.mode.label());
+    ctx.rchip(y2, a.x, &mut tr2, &ml, mst, Some(Hit::ModeChip));
+    let r2e = matches!(&s.rename, Some(x) if matches!(x.target, RT::Page(_)) && x.error.is_some());
+    let cap = usize::from(tr2.saturating_sub(a.x + 24));
+    let lim = usize::from(a.width / 3).clamp(10, 32).min(cap);
+    if !r2e && !s.cwd.is_empty() && a.width >= 60 && lim >= 8 {
+        let txt = format!(" {} ", truncate_start_width(&s.cwd, lim, uni));
+        ctx.rchip(y2, a.x, &mut tr2, &txt, bs(B::Cwd), None);
+    }
+    let mut sl = ws_x.min(a.x + a.width / 3).min(tr2.saturating_sub(2));
+    let cn = ["\\ ", "└ "][usize::from(uni)];
+    ctx.put(&mut sl, y2, tr2, cn, t.connector_style());
+    let (br_g, dg) = [("br:", "*"), ("⎇ ", "•")][usize::from(uni)];
+    let mut pills2 = Vec::with_capacity(s.pages.len());
+    for (i, p) in s.pages.iter().enumerate() {
+        let base = pill_base(s, t, Hit::PageTab(i), i == s.active_page, false);
+        let (ag, ug) = match p.status {
+            StatusTone::Running | StatusTone::Reconnecting => ("~", "◐"),
+            StatusTone::WaitingApproval => ("!", "◆"),
+            StatusTone::Warn => ("!", "●"),
+            StatusTone::Error => ("x", "×"),
+            StatusTone::Disconnected => ("x", "○"),
+            _ => ("*", "●"),
         };
-        let mut aw = RowWriter::new(buf, add_x, y, right);
-        aw.put(add_label, style);
-        hit_map.push(
-            ChromeHitTarget::AddWorkspace,
-            add_x,
-            y,
-            aw.x.saturating_sub(add_x),
-        );
-    }
-    active_col
-}
-
-fn render_row2_pages(
-    state: &ChromeState,
-    theme: &TuiTheme,
-    area: Rect,
-    right: u16,
-    active_ws_col: u16,
-    buf: &mut Buffer,
-    hit_map: &mut ChromeHitMap,
-) {
-    let y = area.y + 1;
-    let connector = if state.unicode { "└ " } else { "\\ " };
-    let conn_w = UnicodeWidthStr::width(connector) as u16;
-
-    // Reserve right-aligned mode chip and CWD chip first.
-    let mode_text = format!(" {} ", state.mode.label());
-    let mode_w = UnicodeWidthStr::width(mode_text.as_str()) as u16;
-    let mode_x = right.saturating_sub(mode_w);
-    let mode_style = if state.hovered == Some(ChromeHitTarget::ModeChip) {
-        theme
-            .badge_style(BadgeKind::Mode)
-            .add_modifier(Modifier::UNDERLINED)
-    } else {
-        theme.badge_style(BadgeKind::Mode)
-    };
-    if mode_x >= area.x {
-        let mut mw = RowWriter::new(buf, mode_x, y, right);
-        mw.put(&mode_text, mode_style);
-        hit_map.push(
-            ChromeHitTarget::ModeChip,
-            mode_x,
-            y,
-            mw.x.saturating_sub(mode_x),
-        );
-    }
-
-    let mut tabs_right = mode_x.saturating_sub(1);
-    if !state.cwd.is_empty() && area.width >= 60 {
-        let budget = usize::from(area.width / 3)
-            .clamp(10, 32)
-            .min(usize::from(tabs_right.saturating_sub(area.x + 24)));
-        if budget >= 8 {
-            let cwd_text = format!(
-                " {} ",
-                truncate_start_width(&state.cwd, budget, state.unicode)
-            );
-            let cwd_w = UnicodeWidthStr::width(cwd_text.as_str()) as u16;
-            if cwd_w <= tabs_right.saturating_sub(area.x) {
-                let cwd_x = tabs_right.saturating_sub(cwd_w);
-                let mut cw = RowWriter::new(buf, cwd_x, y, tabs_right);
-                cw.put(&cwd_text, theme.badge_style(BadgeKind::Cwd));
-                tabs_right = cwd_x.saturating_sub(1);
-            }
+        let mut bd = Vec::new();
+        if let Some(br) = &p.branch {
+            let txt = format!("{br_g}{}{}", tr(br, 16), if p.dirty { dg } else { "" });
+            bd.push((txt, bs(if p.dirty { B::BranchDirty } else { B::Branch })));
         }
-    }
-
-    let max_indent = area.x.saturating_add(area.width / 3);
-    let conn_x = active_ws_col
-        .min(max_indent)
-        .min(tabs_right.saturating_sub(conn_w));
-    let mut w = RowWriter::new(buf, conn_x, y, tabs_right);
-    w.put(connector, theme.connector_style());
-
-    let dot = if state.unicode { "●" } else { "*" };
-    let branch_glyph = if state.unicode { "⎇ " } else { "br:" };
-    let dirty_glyph = if state.unicode { "•" } else { "*" };
-
-    for (idx, page) in state.pages.iter().enumerate() {
-        if w.rem() < 4 {
-            break;
+        if p.attention_count > 0 {
+            bd.push((format!("!{}", p.attention_count), bs(B::Attention)));
         }
-        let active = idx == state.active_page;
-        let hovered = state.hovered == Some(ChromeHitTarget::PageTab(idx));
-        let dragged = state.drag.dragging_target() == Some(ChromeHitTarget::PageTab(idx));
-        let start_x = w.x;
-        let mut base = theme.tab_style(active, hovered);
-        if dragged {
-            base = base.add_modifier(Modifier::ITALIC | Modifier::UNDERLINED);
-        }
-
-        w.put(" ", base);
-        w.put(
-            status_dot(page.status, state.unicode, dot),
-            base.patch(theme.status_style(page.status)),
-        );
-        w.put(" ", base);
-
-        let renaming = state
-            .rename
-            .as_ref()
-            .filter(|r| r.target == ChromeRenameTarget::Page(idx));
-        let label_src = if page.label.is_empty() {
-            page.kind.label()
-        } else {
-            page.label.as_str()
-        };
-        let budget = w.rem().clamp(3, 18);
-        put_rename_or_label(
-            &mut w,
-            renaming,
-            label_src,
-            budget,
-            22,
-            state.unicode,
-            base,
-            theme,
-            start_x,
-            hit_map,
-        );
-
-        if let Some(branch) = page.branch.as_deref() {
-            let br_text = truncate_end_width(branch, 16, state.unicode);
-            let br_total = UnicodeWidthStr::width(branch_glyph)
-                + UnicodeWidthStr::width(br_text.as_str())
-                + usize::from(page.dirty);
-            if w.rem() > br_total {
-                let br_style = theme.badge_style(BadgeKind::Branch);
-                w.put(" ", base);
-                w.put(branch_glyph, br_style);
-                w.put(&br_text, br_style);
-                if page.dirty {
-                    w.put(dirty_glyph, theme.badge_style(BadgeKind::BranchDirty));
-                }
-            }
-        }
-        if page.attention_count > 0 {
-            w.badge(
-                &format!("!{}", page.attention_count),
-                base,
-                theme.badge_style(BadgeKind::Attention),
-            );
-        }
-        let close_box = put_close_btn(
-            &mut w,
-            page.closable,
-            state.unicode,
-            state.hovered == Some(ChromeHitTarget::ClosePage(idx)),
-            base,
-            theme,
-        );
-        w.put(" ", base);
-        hit_map.push(
-            ChromeHitTarget::PageTab(idx),
-            start_x,
-            y,
-            w.x.saturating_sub(start_x),
-        );
-        if let Some((cx, cw)) = close_box {
-            hit_map.push(ChromeHitTarget::ClosePage(idx), cx, y, cw);
-        }
-        w.x = w.x.saturating_add(1);
+        let lbl = [p.label.as_str(), p.kind.label()][usize::from(p.label.is_empty())];
+        let d = [ag, ug][usize::from(uni)];
+        let ic = base.patch(t.status_style(p.status));
+        let ren = ren_for(s, RT::Page(i), 18);
+        pills2.push((base, d, ic, tr(lbl, 18), bd, p.closable, ren));
     }
-
-    if w.rem() >= 3 {
-        let style = if state.hovered == Some(ChromeHitTarget::AddPage) {
-            theme.hover_style().add_modifier(Modifier::BOLD)
-        } else {
-            theme.badge_style(BadgeKind::Action)
-        };
-        let add_x = w.put("[+]", style);
-        hit_map.push(
-            ChromeHitTarget::AddPage,
-            add_x,
-            y,
-            w.x.saturating_sub(add_x),
-        );
-    }
+    ctx.draw_row(1, y2, sl, tr2, &pills2, "[+]");
 }
-
-#[allow(clippy::too_many_arguments)]
-fn put_rename_or_label(
-    w: &mut RowWriter<'_>,
-    renaming: Option<&ChromeRenameState>,
-    fallback: &str,
-    label_budget: usize,
-    rename_max: usize,
-    unicode: bool,
-    base: Style,
-    theme: &TuiTheme,
-    anchor_x: u16,
-    hit_map: &mut ChromeHitMap,
-) {
-    if let Some(rename) = renaming {
-        hit_map.rename_anchor_col = Some(anchor_x);
-        let max_w = w.rem().clamp(1, rename_max);
-        let (shown, cursor_off) = slice_rename_window(rename, max_w, unicode);
-        let text_start = w.put(&shown, theme.rename_input_style());
-        let cursor_x = text_start
-            .saturating_add(cursor_off as u16)
-            .min(w.right.saturating_sub(1));
-        hit_map.rename_cursor_pos = Some((cursor_x, w.y));
-    } else {
-        let label = truncate_end_width(fallback, label_budget, unicode);
-        w.put(&label, base);
-    }
-}
-
-fn put_close_btn(
-    w: &mut RowWriter<'_>,
-    closable: bool,
-    unicode: bool,
-    hovered: bool,
-    base: Style,
-    theme: &TuiTheme,
-) -> Option<(u16, u16)> {
-    if !closable || w.rem() < 2 {
-        return None;
-    }
-    w.put(" ", base);
-    let glyph = if unicode { "×" } else { "x" };
-    let style = if hovered {
-        theme.badge_style(BadgeKind::Error)
-    } else {
-        base.fg(theme.resolve_color(theme.tokens().text_muted))
-    };
-    let cx = w.put(glyph, style);
-    Some((cx, w.x.saturating_sub(cx)))
-}
-
-fn workspace_tail_width(ws: &ChromeWorkspace, area_width: u16) -> usize {
-    let mut w = 1usize;
-    if let Some(host) = ws.ssh_host.as_deref() {
-        w += 1 + UnicodeWidthStr::width(format_ssh_pill(host, area_width >= 100).as_str());
-    }
-    if let Some(env) = ws.env_tag.as_deref() {
-        w += 3 + UnicodeWidthStr::width(env).min(10);
-    }
-    if ws.attention_count > 0 {
-        w += 2 + ws.attention_count.to_string().len();
-    }
-    if ws.closable {
-        w += 2;
-    }
-    w
-}
-
-fn format_ssh_pill(host: &str, show_host: bool) -> String {
-    if show_host && !host.is_empty() {
-        format!(" ssh:{} ", truncate_end_width(host, 14, true))
-    } else {
-        " ssh ".to_owned()
-    }
-}
-
-fn ssh_badge_style(theme: &TuiTheme, phase: Option<ConnectionPhase>) -> Style {
-    match phase {
-        Some(ConnectionPhase::Reconnecting { .. } | ConnectionPhase::HostKeyPrompt) => {
-            theme.badge_style(BadgeKind::Warn)
-        }
-        Some(ConnectionPhase::Failed | ConnectionPhase::Disconnected) => {
-            theme.badge_style(BadgeKind::Error)
-        }
-        Some(ConnectionPhase::Connected) => theme.badge_style(BadgeKind::Ok),
-        Some(ConnectionPhase::Connecting | ConnectionPhase::Handshaking) | None => {
-            theme.badge_style(BadgeKind::Ssh)
-        }
-    }
-}
-
-fn status_dot(status: StatusTone, unicode: bool, default_dot: &'static str) -> &'static str {
-    if !unicode {
-        return match status {
-            StatusTone::Running | StatusTone::Reconnecting => "~",
-            StatusTone::WaitingApproval | StatusTone::Warn => "!",
-            StatusTone::Error | StatusTone::Disconnected => "x",
-            StatusTone::Idle | StatusTone::Ok | StatusTone::Info => default_dot,
-        };
-    }
-    match status {
-        StatusTone::Running | StatusTone::Reconnecting => "◐",
-        StatusTone::WaitingApproval => "◆",
-        StatusTone::Error => "×",
-        StatusTone::Disconnected => "○",
-        StatusTone::Idle | StatusTone::Ok | StatusTone::Info | StatusTone::Warn => default_dot,
-    }
-}
-
-fn slice_rename_window(
-    rename: &ChromeRenameState,
-    max_width: usize,
-    unicode: bool,
-) -> (String, usize) {
-    let cursor_w = rename.cursor_display_width();
-    if UnicodeWidthStr::width(rename.buffer.as_str()) <= max_width {
-        (rename.buffer.clone(), cursor_w)
-    } else if cursor_w < max_width {
-        (
-            truncate_end_width(&rename.buffer, max_width, unicode),
-            cursor_w,
-        )
-    } else {
-        let before = truncate_start_width(&rename.buffer[..rename.cursor_byte], max_width, unicode);
-        let off = UnicodeWidthStr::width(before.as_str());
-        (before, off)
-    }
-}
-
-fn fill_row(buf: &mut Buffer, x: u16, y: u16, width: u16, style: Style) {
-    for col in x..x.saturating_add(width) {
-        if let Some(cell) = buf.cell_mut((col, y)) {
-            cell.set_symbol(" ");
-            cell.set_style(style);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::synergy::tokens::ThemeMode;
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use ratatui::style::Color;
-
-    fn sample_state() -> ChromeState {
-        let mut ws1 = ChromeWorkspace::local("ws-1", "zenpi", 0);
-        ws1.env_tag = Some("DEV".to_owned());
-        ws1.attention_count = 2;
-        ws1.closable = false;
-
-        let mut ws2 = ChromeWorkspace::local("ws-2", "prod-node", 1);
-        ws2.ssh_host = Some("gpu-01".to_owned());
-        ws2.connection_phase = Some(ConnectionPhase::Connected);
-
-        let mut p1 = ChromePage::main("pg-1", "Main");
-        p1.branch = Some("feat/synergy".to_owned());
-        p1.dirty = true;
-        p1.status = StatusTone::Running;
-
-        let mut p2 = ChromePage::main("pg-2", "Term");
-        p2.kind = ChromePageKind::Term;
-        p2.status = StatusTone::Ok;
-        p2.closable = true;
-
-        ChromeState {
-            workspaces: vec![ws1, ws2],
-            active_workspace: 0,
-            pages: vec![p1, p2],
-            active_page: 0,
-            mode: ChromeModeBadge::Preset(PresetKind::Project),
-            cwd: "/Users/dev/GitHub/zenpi".to_owned(),
-            ..ChromeState::default()
-        }
+    fn draw(s: &ChromeState, t: &TuiTheme, w: u16) -> (Buffer, ChromeHitMap) {
+        let mut b = Buffer::empty(Rect::new(0, 0, w, 4));
+        let mut h = ChromeHitMap::default();
+        ChromeBar::new(s, t).render(Rect::new(0, 0, w, s.desired_height()), &mut b, &mut h);
+        (b, h)
     }
-
-    fn row_text(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width)
-            .filter_map(|x| Some(buf[(x, y)].symbol()).filter(|s| !s.is_empty()))
-            .collect()
+    fn row(b: &Buffer, y: u16) -> String {
+        (0..b.area.width).map(|x| b[(x, y)].symbol()).collect()
     }
-
-    fn draw_chrome(
-        state: &ChromeState,
-        theme: &TuiTheme,
-        w: u16,
-        h: u16,
-    ) -> (Buffer, ChromeHitMap) {
-        let mut hit_map = ChromeHitMap::default();
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal
-            .draw(|f| {
-                f.render_stateful_widget(
-                    ChromeBar::new(state, theme),
-                    Rect::new(0, 0, w, state.desired_height().min(h)),
-                    &mut hit_map,
-                );
-            })
-            .unwrap();
-        (terminal.backend().buffer().clone(), hit_map)
-    }
-
     #[test]
-    fn renders_dark_and_light_truecolor_and_ansi256_at_80x24_and_140x40() {
-        for (w, h) in [(80, 24), (140, 40)] {
-            for mode in [ThemeMode::Dark, ThemeMode::Light] {
-                for depth in [ColorDepth::TrueColor, ColorDepth::Ansi256] {
-                    let (buf, hit_map) =
-                        draw_chrome(&sample_state(), &TuiTheme::new(mode, depth), w, h);
-                    let (r0, r1) = (row_text(&buf, 0), row_text(&buf, 1));
-                    for needle in ["●", "zenpi", "DEV", "!2", "ssh", "[+]"] {
-                        assert!(r0.contains(needle), "missing {needle} in row 0: {r0}");
-                    }
-                    for needle in ["└", "⎇ feat/synergy•", "[PRESET:project]", "zenpi"] {
-                        assert!(r1.contains(needle), "missing {needle} in row 1: {r1}");
-                    }
-                    assert_eq!(
-                        matches!(buf[(0, 0)].bg, Color::Rgb(_, _, _)),
-                        depth == ColorDepth::TrueColor
-                    );
-                    assert!(hit_map.find(ChromeHitTarget::WorkspaceTab(0)).is_some());
-                    assert!(hit_map.find(ChromeHitTarget::AddWorkspace).is_some());
-                    assert!(hit_map.find(ChromeHitTarget::ModeChip).is_some());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cjk_truncation_respects_display_width_and_never_panics() {
-        let mut state = sample_state();
-        state.workspaces[0].label = "超长中文工作区名称项目".to_owned();
-        state.cwd = "/Users/开发/仓库/深度目录/zenpi中文".to_owned();
-        state.mode = ChromeModeBadge::Dag;
-        let (buf, _) = draw_chrome(
-            &state,
-            &TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor),
-            80,
-            24,
-        );
-        assert!(row_text(&buf, 1).contains("[DAG]"));
-        assert!(
-            UnicodeWidthStr::width(truncate_end_width("超长中文工作区", 7, true).as_str()) <= 7
-        );
-        let left = truncate_start_width("/a/b/中文目录名", 8, true);
-        assert!(UnicodeWidthStr::width(left.as_str()) <= 8 && left.starts_with('…'));
-    }
-
-    #[test]
-    fn inline_rename_handles_cjk_cursor_esc_and_validation_error() {
-        let mut state = sample_state();
-        assert!(state.start_rename(ChromeRenameTarget::Workspace(0)));
-        let r = state.rename.as_mut().unwrap();
-        r.home();
-        r.insert_str("核心");
-        assert_eq!(r.cursor_display_width(), 4);
-        r.move_left();
-        assert_eq!(r.cursor_display_width(), 2);
-        r.delete();
-        assert_eq!(r.buffer, "核zenpi");
-        r.end();
-        r.backspace();
-        assert_eq!(r.buffer, "核zenp");
-
-        state.rename.as_mut().unwrap().buffer = "PROD-NODE".to_owned();
-        let dup = state.handle_rename_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(dup, Some(ChromeRenameOutcome::ValidationError(_))));
-        assert_eq!(state.desired_height(), 3);
-        let (buf, hit_map) = draw_chrome(
-            &state,
-            &TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor),
-            100,
-            24,
-        );
-        assert!(row_text(&buf, 2).contains("Duplicate name"));
-        assert!(hit_map.rename_cursor_pos.is_some());
-
-        state.rename.as_mut().unwrap().buffer = "   ".to_owned();
-        assert!(matches!(
-            state.handle_rename_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(ChromeRenameOutcome::ValidationError(_))
-        ));
-        assert_eq!(
-            state.handle_rename_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-            Some(ChromeRenameOutcome::Cancelled)
-        );
-        assert_eq!(state.workspaces[0].label, "zenpi");
-        assert_eq!(state.desired_height(), 2);
-
-        assert!(state.start_rename(ChromeRenameTarget::Page(0)));
-        state.rename.as_mut().unwrap().buffer = "Overview".to_owned();
-        assert_eq!(
-            state.handle_rename_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            Some(ChromeRenameOutcome::Committed("Overview".to_owned()))
-        );
-        assert_eq!(state.pages[0].label, "Overview");
-    }
-
-    #[test]
-    fn mouse_hit_map_and_click_vs_drag_threshold_guard() {
-        let (_, hit_map) = draw_chrome(
-            &sample_state(),
-            &TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor),
-            120,
-            24,
-        );
-        let ws1 = hit_map.find(ChromeHitTarget::WorkspaceTab(1)).unwrap();
-        let close1 = hit_map.find(ChromeHitTarget::CloseWorkspace(1)).unwrap();
-        assert_eq!(
-            hit_map.hit_test(close1.col, close1.row),
-            Some(ChromeHitTarget::CloseWorkspace(1))
-        );
-
-        let mut drag = ChromeDragState::default();
-        assert_eq!(
-            drag.on_mouse_down(MouseButton::Left, ws1.col, ws1.row, &hit_map),
-            ChromeMouseOutcome::None
-        );
-        assert!(!drag.is_dragging());
-        assert_eq!(
-            drag.on_mouse_up(MouseButton::Left, ws1.col, ws1.row, &hit_map),
-            ChromeMouseOutcome::Click(ChromeHitTarget::WorkspaceTab(1))
-        );
-
-        // 1-cell jitter stays below threshold (`>= 2`).
-        drag.on_mouse_down(MouseButton::Left, ws1.col, ws1.row, &hit_map);
-        assert_eq!(
-            drag.on_mouse_drag(MouseButton::Left, ws1.col + 1, ws1.row, &hit_map),
-            ChromeMouseOutcome::None
-        );
-        assert!(!drag.is_dragging());
-        assert_eq!(
-            drag.on_mouse_up(MouseButton::Left, ws1.col + 1, ws1.row, &hit_map),
-            ChromeMouseOutcome::Click(ChromeHitTarget::WorkspaceTab(1))
-        );
-
-        // Vertical drag (`|dy| > |dx|`) must not initiate horizontal reorder.
-        drag.on_mouse_down(MouseButton::Left, ws1.col, ws1.row, &hit_map);
-        assert_eq!(
-            drag.on_mouse_drag(MouseButton::Left, ws1.col + 2, ws1.row + 3, &hit_map),
-            ChromeMouseOutcome::None
-        );
-        assert!(!drag.is_dragging());
-        drag.cancel();
-
-        // Held left button moving >= 2 cols horizontally starts drag and drops cleanly.
-        drag.on_mouse_down(MouseButton::Left, ws1.col, ws1.row, &hit_map);
-        assert_eq!(
-            drag.on_mouse_drag(MouseButton::Left, ws1.col + 2, ws1.row, &hit_map),
-            ChromeMouseOutcome::DragStart {
-                source: ChromeHitTarget::WorkspaceTab(1),
-                col: ws1.col + 2,
-                row: ws1.row
-            }
-        );
-        assert!(drag.is_dragging());
-        assert!(matches!(
-            drag.on_mouse_up(MouseButton::Left, ws1.col + 4, ws1.row, &hit_map),
-            ChromeMouseOutcome::DragDrop {
-                source: ChromeHitTarget::WorkspaceTab(1),
-                ..
-            }
-        ));
-        assert!(!drag.is_dragging());
-        assert_eq!(
-            drag.on_mouse_drag(MouseButton::Left, ws1.col + 5, ws1.row, &hit_map),
-            ChromeMouseOutcome::None
-        );
+    fn chrome_v4_invariants() {
+        use {ChromeEffect as E, ConnectionPhase as P, MouseEventKind as M};
+        let mut w1 = ChromeWorkspace::local("ws-1", "zenpi", 0);
+        (w1.env_tag, w1.attention_count, w1.closable) = (Some("DEV".into()), 2, false);
+        let mut w2 = ChromeWorkspace::local("ws-2", "prod-node", 1);
+        w2.ssh_host = Some("gpu-01".into());
+        w2.connection_phase = Some(P::Connected);
+        let p1 = ChromePage {
+            id: "pg-1".into(),
+            label: "Main".into(),
+            kind: ChromePageKind::Main,
+            branch: Some("feat/v4".into()),
+            dirty: true,
+            status: StatusTone::Running,
+            attention_count: 0,
+            closable: false,
+        };
+        let mut p2 = p1.clone();
+        (p2.id, p2.label, p2.closable) = ("pg-2".into(), "Term".into(), true);
+        let mut s = ChromeState::default();
+        (s.workspaces, s.pages, s.cwd) = (vec![w1, w2], vec![p1, p2], "/Users/dev/zenpi".into());
+        let lt = TuiTheme::new(ThemeMode::Light, ColorDepth::Ansi256);
+        let (b2, h2) = draw(&s, &lt, 120);
+        assert!(!matches!(b2[(0, 0)].bg, Color::Rgb(..)));
+        let w0 = h2.find(Hit::WorkspaceTab(0)).unwrap();
+        let w1 = h2.find(Hit::WorkspaceTab(1)).unwrap();
+        let l = MouseButton::Left;
+        let mv = |s: &mut ChromeState, kind, column, row| {
+            let ev = MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            s.handle_mouse_effect(ev, &h2).1
+        };
+        mv(&mut s, M::Down(l), w1.col, w1.row);
+        mv(&mut s, M::Drag(l), w1.col + 1, w1.row);
+        let c1 = mv(&mut s, M::Up(l), w1.col + 1, w1.row);
+        assert!(!s.drag.is_dragging() && c1 == Some(E::SelectWorkspace(1)));
+        let dx = CHROME_DRAG_THRESHOLD_COLS;
+        mv(&mut s, M::Down(l), w0.col, w0.row);
+        mv(&mut s, M::Drag(l), w0.col + dx, w0.row);
+        assert!(s.drag.is_dragging());
+        let d1 = mv(&mut s, M::Up(l), w1.col, w1.row);
+        assert_eq!(d1, Some(E::ReorderWorkspace { from: 0, to: 1 }));
+        let t = TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(s.start_rename(ChromeRenameTarget::Workspace(0)));
+        s.rename.as_mut().unwrap().buffer = "PROD-NODE".into();
+        let (out, eff) = s.handle_rename_key_effect(enter);
+        assert!(matches!(out, Some(ChromeRenameOutcome::ValidationError(_))) && eff.is_none());
+        let (buf, hits) = draw(&s, &t, 120);
+        assert!(s.desired_height() == 2 && hits.rename_cursor_pos.is_some());
+        assert!(row(&buf, 0).contains("Duplicate name") && row(&buf, 2).trim().is_empty());
+        s.rename.as_mut().unwrap().buffer = "zenpi-v4".into();
+        let e = s.handle_rename_key_effect(enter).1;
+        assert!(matches!(e, Some(E::CommitRename { label, .. }) if label == "zenpi-v4"));
+        assert_eq!(s.workspaces[0].label, "zenpi");
+        s.pages.truncate(1);
+        s.hide_tab_bar_when_single_tab = true;
+        let b1 = draw(&s, &t, 120).0;
+        assert!(s.desired_height() == 1 && row(&b1, 1).trim().is_empty());
+        assert!(row(&b1, 0).contains("gpu-01") && !row(&b1, 0).to_lowercase().contains("online"));
+        let mut chk = |ph, tag| {
+            s.workspaces[1].connection_phase = Some(ph);
+            assert!(row(&draw(&s, &t, 120).0, 0).contains(tag));
+        };
+        let rc = P::Reconnecting {
+            attempt: 1,
+            next_retry_ms: 500,
+        };
+        chk(P::HostKeyPrompt, "! auth");
+        chk(rc, "◐ reconn");
+        chk(P::Failed, "! err");
+        let extra = (0..6).map(|i| ChromeWorkspace::local(format!("w{i}"), format!("p{i}"), i));
+        s.workspaces.extend(extra);
+        (s.active_workspace, s.mouse_capture) = (4, false);
+        let (bo, ho) = draw(&s, &t, 56);
+        let r = row(&bo, 0);
+        assert!(!r.contains("[+]") && !r.contains(" < ") && !r.contains(" > "));
+        assert!(ho.boxes().is_empty() && max_tab_scroll(&[12; 6], 38) == 3);
+        assert!((2..=3).contains(&centered_tab_scroll(&[12; 6], 4, 38)));
+        assert!(truncate_end_width("超长中文工作区", 7, true).width() <= 7);
     }
 }

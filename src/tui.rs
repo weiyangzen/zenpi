@@ -12,8 +12,10 @@ pub(crate) mod bootstrap;
 pub mod cells;
 pub mod chrome;
 pub mod dashboard;
+pub mod navigator;
 pub mod overlay;
 pub mod probe;
+pub mod rail;
 pub mod theme;
 
 use serde::{Deserialize, Serialize};
