@@ -9,8 +9,11 @@
 
 pub mod bento;
 pub(crate) mod bootstrap;
+pub mod cells;
 pub mod chrome;
 pub mod dashboard;
+pub mod overlay;
+pub mod probe;
 pub mod theme;
 
 use serde::{Deserialize, Serialize};

@@ -7,8 +7,6 @@
 //! runtime. The existing wire events remain source-compatible; adapters can
 //! opt into this model while the protocol migrates incrementally.
 
-use std::collections::{HashSet, VecDeque};
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -27,7 +25,6 @@ pub const MAX_VIEW_BLOCKS: usize = 128;
 pub const MAX_VIEW_LIST_ITEMS: usize = 128;
 /// Defensive upper bound for one serialized event.
 pub const MAX_VIEW_EVENT_BYTES: usize = 512 * 1024;
-const MAX_TERMINAL_TURNS: usize = 256;
 
 /// Mutable state for one streaming text block. Once completed, the block is
 /// immutable and further deltas fail closed.
@@ -118,25 +115,10 @@ pub enum ViewModelError {
     MissingTurn { field: &'static str },
     #[error("{field} requires a block_id association")]
     MissingBlock { field: &'static str },
-    #[error("event sequence expected {expected}, got {actual}")]
-    SequenceDiscontinuity { expected: u64, actual: u64 },
-    #[error("event sequence is exhausted")]
-    SequenceExhausted,
     #[error("serialized event exceeds {max} bytes")]
     EventTooLarge { max: usize },
-    #[error("cannot replay sequence {requested}; first available is {first_available}")]
-    ReplayGap {
-        requested: u64,
-        first_available: u64,
-    },
-    #[error("cannot replay sequence {requested}; next sequence is {next_sequence}")]
-    ReplayFuture { requested: u64, next_sequence: u64 },
     #[error("view model serialization failed: {0}")]
     Serialization(String),
-    #[error("turn `{turn_id}` already reached a terminal state")]
-    TerminalTurn { turn_id: String },
-    #[error("view event stream is already closed")]
-    StreamClosed,
 }
 
 /// Maximum bytes accepted for one zone-scoped model identity.
@@ -1240,172 +1222,6 @@ impl ViewEvent {
             },
         };
         Self::with_context(sequence, request_id, turn_id, block_id, event)
-    }
-}
-
-/// A bounded sequence-preserving event queue suitable for either transport.
-/// Eviction never rewinds next_sequence; a replay caller can therefore
-/// distinguish an old sequence gap from an empty stream.
-#[derive(Debug, Clone)]
-pub struct ViewEventBuffer {
-    capacity: usize,
-    max_bytes: usize,
-    next_sequence: u64,
-    bytes: usize,
-    dropped: u64,
-    events: VecDeque<ViewEvent>,
-    terminal_turns: HashSet<String>,
-    terminal_order: VecDeque<String>,
-    closed: bool,
-}
-
-impl ViewEventBuffer {
-    pub fn new(capacity: usize, max_bytes: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            max_bytes: max_bytes.max(1),
-            next_sequence: 0,
-            bytes: 0,
-            dropped: 0,
-            events: VecDeque::new(),
-            terminal_turns: HashSet::new(),
-            terminal_order: VecDeque::new(),
-            closed: false,
-        }
-    }
-
-    pub fn next_sequence(&self) -> u64 {
-        self.next_sequence
-    }
-
-    pub fn len(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
-    }
-
-    pub fn retained_bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn dropped(&self) -> u64 {
-        self.dropped
-    }
-
-    pub fn take_dropped(&mut self) -> u64 {
-        std::mem::take(&mut self.dropped)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &ViewEvent> {
-        self.events.iter()
-    }
-
-    pub fn push(
-        &mut self,
-        request_id: Option<String>,
-        turn_id: Option<String>,
-        block_id: Option<String>,
-        event: ViewEventKind,
-    ) -> Result<u64, ViewModelError> {
-        let sequence = self.next_sequence;
-        let value = ViewEvent::with_context(sequence, request_id, turn_id, block_id, event)?;
-        self.append(value)?;
-        Ok(sequence)
-    }
-
-    pub fn append(&mut self, event: ViewEvent) -> Result<(), ViewModelError> {
-        event.validate()?;
-        if self.closed {
-            return Err(ViewModelError::StreamClosed);
-        }
-        if event.sequence != self.next_sequence {
-            return Err(ViewModelError::SequenceDiscontinuity {
-                expected: self.next_sequence,
-                actual: event.sequence,
-            });
-        }
-        if let Some(turn_id) = event.turn_id.as_deref()
-            && self.terminal_turns.contains(turn_id)
-        {
-            return Err(ViewModelError::TerminalTurn {
-                turn_id: turn_id.to_owned(),
-            });
-        }
-        let encoded = event.encoded_len()?;
-        if encoded > self.max_bytes {
-            return Err(ViewModelError::EventTooLarge {
-                max: self.max_bytes,
-            });
-        }
-        if matches!(
-            event.event,
-            ViewEventKind::TurnCompleted { .. }
-                | ViewEventKind::TurnFailed { .. }
-                | ViewEventKind::TurnCancelled { .. }
-        ) && let Some(turn_id) = event.turn_id.as_deref()
-            && self.terminal_turns.insert(turn_id.to_owned())
-        {
-            self.terminal_order.push_back(turn_id.to_owned());
-            while self.terminal_order.len() > MAX_TERMINAL_TURNS {
-                if let Some(evicted) = self.terminal_order.pop_front() {
-                    self.terminal_turns.remove(&evicted);
-                }
-            }
-        }
-        if matches!(event.event, ViewEventKind::Closed) {
-            self.closed = true;
-        }
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .ok_or(ViewModelError::SequenceExhausted)?;
-        self.bytes = self.bytes.saturating_add(encoded);
-        self.events.push_back(event);
-        while self.events.len() > self.capacity || self.bytes > self.max_bytes {
-            let Some(oldest) = self.events.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(oldest.encoded_len().unwrap_or(0));
-            self.dropped = self.dropped.saturating_add(1);
-        }
-        Ok(())
-    }
-
-    pub fn drain(&mut self) -> Vec<ViewEvent> {
-        self.bytes = 0;
-        self.events.drain(..).collect()
-    }
-
-    pub fn replay_from(&self, sequence: u64) -> Result<Vec<ViewEvent>, ViewModelError> {
-        if sequence > self.next_sequence {
-            return Err(ViewModelError::ReplayFuture {
-                requested: sequence,
-                next_sequence: self.next_sequence,
-            });
-        }
-        let Some(first) = self.events.front().map(|event| event.sequence) else {
-            if sequence < self.next_sequence {
-                return Err(ViewModelError::ReplayGap {
-                    requested: sequence,
-                    first_available: self.next_sequence,
-                });
-            }
-            return Ok(Vec::new());
-        };
-        if sequence < first {
-            return Err(ViewModelError::ReplayGap {
-                requested: sequence,
-                first_available: first,
-            });
-        }
-        Ok(self
-            .events
-            .iter()
-            .filter(|event| event.sequence >= sequence)
-            .cloned()
-            .collect())
     }
 }
 
