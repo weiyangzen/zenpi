@@ -89,45 +89,31 @@ fn temp() -> tempfile::TempDir {
 }
 
 #[test]
-fn use_case_one_blueprint_plan_and_execute() {
+fn retired_domain_commands_fail_deterministically_without_provider_turns() {
     let dir = temp();
     let mut host = Host::start(dir.path());
-    // /blueprint owner is browsable and local (no provider turn).
-    assert_eq!(host.command("b", "/blueprint list")["success"], true);
-    // /plan explains its syntax instead of pretending to run.
-    let plan = host.command("p", "/plan");
-    assert_eq!(plan["success"], false);
-    assert_eq!(plan["code"], "plan_syntax");
-    // /execute persists an inert intent for the external owner.
-    let execute = host.command("e", "/execute start BP-1");
-    assert_eq!(execute["success"], true, "{execute}");
-    assert_eq!(execute["data"]["zenpi_started"], false);
-    assert_eq!(execute["data"]["delivery"], "journal_only");
-}
-
-#[test]
-fn use_case_two_learn_is_local_and_read_only() {
-    let dir = temp();
-    let mut host = Host::start(dir.path());
-    let learn = host.command("l", "/learn");
-    assert_eq!(learn["success"], true, "{learn}");
-    assert_eq!(learn["data"]["command"], "learn");
-}
-
-#[test]
-fn use_case_three_explore_and_addloop_are_inert_intents() {
-    let dir = temp();
-    let mut host = Host::start(dir.path());
-    let explore = host.command("x", "/explore why sse stalls");
-    assert_eq!(explore["success"], true, "{explore}");
-    assert_eq!(explore["data"]["zenpi_started"], false);
-    assert_eq!(explore["data"]["delivery"], "journal_only");
-    let addloop = host.command("a", "/addloop start audit");
-    assert_eq!(addloop["success"], true, "{addloop}");
-    assert_eq!(addloop["data"]["zenpi_started"], false);
-    let status = host.command("s", "/loop status");
-    assert_eq!(status["success"], true, "{status}");
-    assert!(status["data"]["stored_count"].as_u64().unwrap_or(0) >= 1);
+    for (id, text) in [
+        ("b", "/blueprint list"),
+        ("bp", "/bp status"),
+        ("p", "/plan"),
+        ("e", "/execute start BP-1"),
+        ("l", "/learn"),
+        ("g", "/goal status"),
+        ("x", "/explore why sse stalls"),
+        ("a", "/addloop start audit"),
+        ("s", "/loop status"),
+        ("c", "/compete run"),
+        ("sy", "/sync add feature"),
+        ("pe", "/persona ENFP"),
+        ("ps", "/personas"),
+    ] {
+        let resp = host.command(id, text);
+        assert_eq!(resp["success"], false, "{text}: {resp}");
+        assert_eq!(resp["code"], "retired_command", "{text}: {resp}");
+    }
+    // Surviving inspection commands continue working cleanly.
+    let res = host.command("r", "/resources");
+    assert_eq!(res["success"], true, "{res}");
 }
 
 #[test]

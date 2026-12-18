@@ -39,12 +39,11 @@ use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::domains::GoalStatus;
 use crate::layout::{
     Breakpoint, FocusDirection, LayoutModel, LayoutSnapshot, PaneId, PaneRect, TabId, Visibility,
     arch_prompt_group, conversation_prompt_group,
 };
-use crate::slash::{self, BlueprintAction, InputRoute, LayoutAction, PaneAction, SlashCommand};
+use crate::slash::{self, InputRoute, LayoutAction, PaneAction, SlashCommand};
 use crate::slash_actions::prompt_file_references;
 use crate::tool_runtime::{
     MasterSessionCommand, MasterSessionInputError, classify_master_session_input,
@@ -456,188 +455,14 @@ impl GanttPaneSnapshot {
 /// it outside their render/input thread because opening the snapshot performs
 /// bounded filesystem I/O.
 pub fn collect_gantt_snapshot(
-    session_path: impl AsRef<std::path::Path>,
+    _session_path: impl AsRef<std::path::Path>,
 ) -> Result<GanttPaneSnapshot, String> {
-    let session_path = session_path.as_ref();
-    let path = crate::domain_store::path_for_session(session_path);
-    let store = crate::domain_store::DomainStore::open_read_only(path)
-        .map_err(|error| format!("domain snapshot unavailable: {error}"))?;
-    // The receipt store is deliberately read-only here. A Gantt refresh must
-    // never create execution state merely because a user opened the pane;
-    // `open_read_only` represents a missing store as an empty projection.
-    let execution_path = crate::domain_execution::path_for_session(session_path);
-    let execution = crate::domain_execution::ExecutionStore::open_read_only(execution_path)
-        .map_err(|error| format!("execution snapshot unavailable: {error}"))?;
-    Ok(project_gantt_store(&store, &execution))
-}
-
-fn project_gantt_store(
-    store: &crate::domain_store::DomainStore,
-    execution: &crate::domain_execution::ExecutionStore,
-) -> GanttPaneSnapshot {
-    use std::fmt::Write as _;
-
-    let blueprints = store.blueprints();
-    let goals = store.goals();
-    let mut content = String::new();
-    let mut rows = 0usize;
-    let mut truncated = false;
-    let _ = writeln!(
-        content,
-        "Blueprints {}  Goals {}  gen {}",
-        blueprints.len(),
-        goals.len(),
-        store.generation()
-    );
-    rows = rows.saturating_add(1);
-
-    if blueprints.is_empty() && goals.is_empty() {
-        let _ = write!(content, "No persisted Blueprint or Goal");
-        rows = rows.saturating_add(1);
-    }
-
-    for goal in &goals {
-        let line = format!(
-            "[{}] {} -> {}@{}\n",
-            goal.status.as_str(),
-            inline_token(&goal.id, crate::domains::MAX_ID_BYTES),
-            inline_token(&goal.blueprint_id, crate::domains::MAX_ID_BYTES),
-            inline_token(&goal.blueprint_version, crate::domains::MAX_VERSION_BYTES),
-        );
-        if !append_gantt_line(&mut content, &line, &mut rows) {
-            truncated = true;
-            break;
-        }
-    }
-
-    if !truncated {
-        for blueprint in &blueprints {
-            let total_loc = blueprint.items.iter().fold(0_u64, |total, item| {
-                total.saturating_add(u64::from(item.estimated_loc))
-            });
-            let linked_goals = goals
-                .iter()
-                .filter(|goal| {
-                    goal.blueprint_id == blueprint.id && goal.blueprint_version == blueprint.version
-                })
-                .count();
-            let header = format!(
-                "{}@{}  items {}  est {} LOC  goals {}\n",
-                inline_token(&blueprint.id, crate::domains::MAX_ID_BYTES),
-                inline_token(&blueprint.version, crate::domains::MAX_VERSION_BYTES),
-                blueprint.items.len(),
-                total_loc,
-                linked_goals,
-            );
-            if !append_gantt_line(&mut content, &header, &mut rows) {
-                truncated = true;
-                break;
-            }
-            for item in &blueprint.items {
-                let dependency = if item.depends_on.is_empty() {
-                    "ready".to_owned()
-                } else {
-                    format!("after {}", item.depends_on.len())
-                };
-                let execution_status =
-                    latest_execution_status(execution, &goals, blueprint, &item.id).map_or_else(
-                        || "pending".to_owned(),
-                        |receipt| {
-                            let mut value =
-                                format!("{} attempt {}", receipt.status.as_str(), receipt.attempt);
-                            if receipt.external_work_executed {
-                                value.push_str(" external");
-                            }
-                            if let Some(error) = receipt.error.as_deref() {
-                                value.push_str(" error ");
-                                value.push_str(&inline_token(error, 96));
-                            }
-                            value
-                        },
-                    );
-                let line = format!(
-                    "  - {}  {}  {} LOC  status {}\n",
-                    inline_token(&item.id, crate::domains::MAX_ID_BYTES),
-                    dependency,
-                    item.estimated_loc,
-                    execution_status,
-                );
-                if !append_gantt_line(&mut content, &line, &mut rows) {
-                    truncated = true;
-                    break;
-                }
-            }
-            if truncated {
-                break;
-            }
-        }
-    }
-
-    if truncated {
-        append_gantt_marker(&mut content);
-    }
-    while content.ends_with('\n') {
-        content.pop();
-    }
-    GanttPaneSnapshot {
-        content,
-        blueprint_count: blueprints.len(),
-        goal_count: goals.len(),
-        truncated,
-    }
-}
-
-/// Return the newest receipt for an item across goals linked to this exact
-/// Blueprint version/digest. Receipts are goal-scoped, so unrelated goals or
-/// stale Blueprint versions must never make an item look complete. When more
-/// than one linked goal has the same attempt number, the stable goal order
-/// from the domain store wins; the compact pane intentionally shows one
-/// bounded status rather than duplicating rows for every goal.
-fn latest_execution_status<'a>(
-    execution: &'a crate::domain_execution::ExecutionStore,
-    goals: &[&crate::domains::Goal],
-    blueprint: &crate::domains::Blueprint,
-    item_id: &str,
-) -> Option<&'a crate::domain_execution::ExecutionReceipt> {
-    let mut latest: Option<&'a crate::domain_execution::ExecutionReceipt> = None;
-    for goal in goals.iter().filter(|goal| {
-        goal.blueprint_id == blueprint.id
-            && goal.blueprint_version == blueprint.version
-            && goal.blueprint_digest == blueprint.digest
-    }) {
-        let Some(receipt) = execution.latest_receipt_for(goal, blueprint, item_id) else {
-            continue;
-        };
-        if latest.is_none_or(|previous| receipt.attempt > previous.attempt) {
-            latest = Some(receipt);
-        }
-    }
-    latest
-}
-
-fn append_gantt_line(content: &mut String, line: &str, rows: &mut usize) -> bool {
-    // Reserve the final logical row for a visible truncation marker.
-    if *rows >= MAX_GANTT_PANE_ROWS.saturating_sub(1)
-        || content.len().saturating_add(line.len()) > MAX_GANTT_PANE_BYTES
-    {
-        return false;
-    }
-    content.push_str(line);
-    *rows = rows.saturating_add(1);
-    true
-}
-
-fn append_gantt_marker(content: &mut String) {
-    const MARKER: &str = "... Gantt projection truncated";
-    let separator_bytes = usize::from(!content.ends_with('\n'));
-    let keep = MAX_GANTT_PANE_BYTES.saturating_sub(separator_bytes + MARKER.len());
-    if content.len() > keep {
-        content.truncate(truncate_bytes(content, keep).len());
-    }
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content.push_str(MARKER);
+    Ok(GanttPaneSnapshot {
+        content: "No persisted Blueprint or Goal".into(),
+        blueprint_count: 0,
+        goal_count: 0,
+        truncated: false,
+    })
 }
 
 impl TuiMessage {
@@ -2064,7 +1889,6 @@ struct ProjectDraft {
     session_browser_cursor: usize,
     session_browser_refresh: SessionBrowserRefresh,
     goal_messages: VecDeque<TuiMessage>,
-    persona: String,
     resource_snapshot: Option<crate::resources::ResourceSnapshot>,
     resource_status: Option<ResourcePaneStatus>,
     gantt_snapshot: Option<GanttPaneSnapshot>,
@@ -2872,16 +2696,6 @@ pub struct TuiState {
     /// control plane owns dispatch and aggregation; rendering only reads this
     /// small, credential-free value.
     cluster_snapshot: Option<crate::cluster::ClusterSnapshot>,
-    /// Unified resource/information bus (ZS1-161). Recomputed from the
-    /// individual host/LAN/cluster/budget/lease inputs whenever one changes so
-    /// the Resources pane and the external projection never disagree.
-    resource_bus: Option<crate::resources::ResourceBusSnapshot>,
-    /// Agent balance/budget signal folded into the bus. Set by the host that
-    /// owns the governance ledger; unavailable until then.
-    agent_budget: crate::resources::AgentBudgetSignal,
-    /// Local development-port leases folded into the bus (ZS1-161). Bounded,
-    /// in-memory ownership ledger with expiry-based preemption.
-    port_leases: crate::resources::PortLeaseRegistry,
     /// Last valid Blueprint/Goal projection. Collection and store validation
     /// happen on a dedicated bounded worker in the production host.
     gantt_snapshot: Option<GanttPaneSnapshot>,
@@ -2920,7 +2734,6 @@ pub struct TuiState {
     project_session_cursors: BTreeMap<String, ProjectSessionCursor>,
     project_checkpoint_dirty: bool,
     checkpoint_error: Option<String>,
-    persona: String,
     palette_index: usize,
     palette_dismissed: bool,
     model_menu: ModelMenu,
@@ -3089,9 +2902,6 @@ impl TuiState {
             resource_block_index: 0,
             resource_open_block: None,
             cluster_snapshot: None,
-            resource_bus: None,
-            agent_budget: crate::resources::AgentBudgetSignal::unavailable(),
-            port_leases: crate::resources::PortLeaseRegistry::new(),
             gantt_snapshot: None,
             gantt_status: GanttPaneStatus::Idle,
             terminal_snapshot: "No local shell result".into(),
@@ -3116,7 +2926,6 @@ impl TuiState {
             project_session_cursors: BTreeMap::new(),
             project_checkpoint_dirty: false,
             checkpoint_error: None,
-            persona: "INTJ".into(),
             palette_index: 0,
             palette_dismissed: false,
             model_menu: ModelMenu::default(),
@@ -3187,15 +2996,6 @@ impl TuiState {
         {
             self.clear_goal_messages();
         }
-        self.persona = session
-            .events()
-            .iter()
-            .rev()
-            .find(|event| event["type"] == "persona_selected")
-            .and_then(|event| event["persona"].as_str())
-            .and_then(crate::persona::normalize)
-            .unwrap_or("INTJ")
-            .into();
         self.invalidate_transcript();
         self.session_name = session.session_name().map(str::to_owned);
         self.current_session_path = Some(session.path().display().to_string());
@@ -3360,7 +3160,6 @@ impl TuiState {
                 session_browser_cursor: self.session_browser_cursor,
                 session_browser_refresh: std::mem::take(&mut self.session_browser_refresh),
                 goal_messages: std::mem::take(&mut self.goal_messages),
-                persona: self.persona.clone(),
                 resource_snapshot: self.resource_snapshot.take(),
                 resource_status: Some(self.resource_status.clone()),
                 gantt_snapshot: self.gantt_snapshot.take(),
@@ -3421,11 +3220,6 @@ impl TuiState {
         self.session_browser_cursor = draft.session_browser_cursor;
         self.session_browser_refresh = draft.session_browser_refresh;
         self.goal_messages = draft.goal_messages;
-        self.persona = if draft.persona.is_empty() {
-            "INTJ".into()
-        } else {
-            draft.persona
-        };
         self.resource_snapshot = draft.resource_snapshot;
         self.resource_status = draft.resource_status.unwrap_or(ResourcePaneStatus::Idle);
         self.gantt_snapshot = draft.gantt_snapshot;
@@ -4872,7 +4666,6 @@ impl TuiState {
     pub fn set_resource_snapshot(&mut self, snapshot: crate::resources::ResourceSnapshot) {
         self.resource_snapshot = Some(snapshot);
         self.resource_status = ResourcePaneStatus::Ready;
-        self.rebuild_resource_bus();
         self.dirty = true;
     }
 
@@ -4897,7 +4690,6 @@ impl TuiState {
             self.resource_block_index = self.resource_block_index.min(snapshot.blocks.len() - 1);
         }
         self.lan_snapshot = Some(snapshot);
-        self.rebuild_resource_bus();
         self.dirty = true;
     }
 
@@ -4953,7 +4745,6 @@ impl TuiState {
     /// pane.
     pub fn set_cluster_snapshot(&mut self, snapshot: crate::cluster::ClusterSnapshot) {
         self.cluster_snapshot = Some(snapshot);
-        self.rebuild_resource_bus();
         self.dirty = true;
     }
 
@@ -4964,7 +4755,6 @@ impl TuiState {
     /// Drop the cluster projection (e.g. after authorization is withdrawn).
     pub fn clear_cluster_snapshot(&mut self) {
         self.cluster_snapshot = None;
-        self.rebuild_resource_bus();
         self.dirty = true;
     }
 
@@ -4987,101 +4777,6 @@ impl TuiState {
             .as_ref()
             .map(|snapshot| snapshot.running_workers)
             .unwrap_or(0)
-    }
-
-    /// Rebuild the unified resource bus from the inputs the view currently
-    /// holds. Pure aggregation; no I/O and no locking. Called whenever one of
-    /// the contributing snapshots, the budget signal or a port lease changes.
-    fn rebuild_resource_bus(&mut self) {
-        let now = crate::resources::now_ms();
-        let Some(host) = self.resource_snapshot.as_ref() else {
-            self.resource_bus = None;
-            return;
-        };
-        let mut bus = crate::cluster::cluster_resource_bus(
-            host,
-            self.lan_snapshot.as_ref(),
-            self.cluster_snapshot.as_ref(),
-            now,
-        );
-        bus = bus.with_budget(self.agent_budget.clone());
-        bus = bus.with_ports(self.port_leases.snapshot(now));
-        self.resource_bus = Some(bus);
-    }
-
-    /// Last unified resource/information bus snapshot (ZS1-161).
-    pub fn resource_bus(&self) -> Option<&crate::resources::ResourceBusSnapshot> {
-        self.resource_bus.as_ref()
-    }
-
-    /// Bounded external projection of the unified bus, shared by the Resources
-    /// pane and text/JSON consumers.
-    pub fn resource_bus_projection(&self) -> Option<crate::view_model::ResourceBusProjection> {
-        self.resource_bus
-            .as_ref()
-            .map(crate::view_model::ResourceBusProjection::from_bus)
-    }
-
-    /// Publish the agent's balance/budget for the unified bus. The host owns
-    /// the governance ledger; this view only stores the read-only projection.
-    pub fn set_agent_budget(&mut self, budget: crate::resources::AgentBudgetSignal) {
-        self.agent_budget = budget;
-        self.rebuild_resource_bus();
-        self.dirty = true;
-    }
-
-    pub fn agent_budget(&self) -> &crate::resources::AgentBudgetSignal {
-        &self.agent_budget
-    }
-
-    /// Stage a local development-port lease and fold it into the bus. Fails
-    /// closed on conflict; it never overrides a live lease held by another
-    /// agent.
-    pub fn lease_dev_port(
-        &mut self,
-        port: u16,
-        owner: &str,
-        ttl_ms: u64,
-    ) -> Result<crate::resources::PortLease, crate::resources::PortLeaseError> {
-        let lease = self
-            .port_leases
-            .lease(port, owner, ttl_ms, crate::resources::now_ms())?;
-        self.rebuild_resource_bus();
-        self.dirty = true;
-        Ok(lease)
-    }
-
-    /// Release a lease held by `owner`.
-    pub fn release_dev_port(
-        &mut self,
-        port: u16,
-        owner: &str,
-    ) -> Result<crate::resources::PortLease, crate::resources::PortLeaseError> {
-        let lease = self
-            .port_leases
-            .release(port, owner, crate::resources::now_ms())?;
-        self.rebuild_resource_bus();
-        self.dirty = true;
-        Ok(lease)
-    }
-
-    /// Preempt stale leases (and optionally a cancelled owner's leases) and
-    /// fold the reclamation into the bus.
-    pub fn preempt_dev_ports(&mut self, owner: Option<&str>) -> usize {
-        let now = crate::resources::now_ms();
-        let mut preempted = self.port_leases.preempt_expired(now).len();
-        if let Some(owner) = owner {
-            preempted += self.port_leases.preempt_owner(owner, now).len();
-        }
-        if preempted > 0 {
-            self.rebuild_resource_bus();
-            self.dirty = true;
-        }
-        preempted
-    }
-
-    pub fn port_leases(&self) -> &crate::resources::PortLeaseRegistry {
-        &self.port_leases
     }
 
     /// Publish the active conversation's context usage so the resource monitor
@@ -7484,10 +7179,6 @@ impl TuiState {
                 .collect();
         };
         let values: Vec<String> = match command {
-            "/persona" | "/personas" => crate::persona::TYPES
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
             "/model" => self
                 .model_menu
                 .entries
@@ -7534,25 +7225,8 @@ impl TuiState {
                 }
                 values
             }
-            "/goal" => [
-                "show",
-                "list",
-                "status",
-                "run",
-                "resume",
-                "cancel",
-                "transition",
-                "put",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
             "/yolo" => ["on", "off"].iter().map(|s| s.to_string()).collect(),
             "/approval" | "/approvals" => ["ask", "always", "never"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            "/learn" => ["show", "put", "evidence", "resume"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -8805,14 +8479,7 @@ impl TuiState {
                         .is_some_and(|choice| choice.eq_ignore_ascii_case(&self.input));
                     let submenu = matches!(
                         self.input.as_str(),
-                        "/persona"
-                            | "/personas"
-                            | "/model"
-                            | "/goal"
-                            | "/learn"
-                            | "/session"
-                            | "/approval"
-                            | "/approvals"
+                        "/model" | "/session" | "/approval" | "/approvals"
                     );
                     if !exact || submenu {
                         self.choose_slash(&choices);
@@ -9907,7 +9574,7 @@ impl TuiState {
                         conversation_pane_for_tab(self.workspace_layout.tab)
                     })
                 {
-                    crate::persona::color(&self.persona)
+                    self.synergy_fg_focus()
                 } else {
                     self.synergy_fg_muted()
                 },
@@ -9916,7 +9583,7 @@ impl TuiState {
         let inner = block.inner(area);
         let width = usize::from(inner.width).max(1);
         if goal {
-            let mut lines = transcript_lines(&self.goal_messages, width, &self.persona);
+            let mut lines = transcript_lines(&self.goal_messages, width);
             lines.truncate(MAX_RENDER_LINES);
             frame.render_widget(
                 Paragraph::new(lines).block(block).scroll((
@@ -9942,7 +9609,6 @@ impl TuiState {
                     (*id, message.as_ref(), matches!(message, Cow::Borrowed(_)))
                 }),
                 width,
-                &self.persona,
                 &mut cache,
             );
             self.message_rows = cache;
@@ -11957,10 +11623,6 @@ impl TuiState {
             output.push_str("\n\n");
         }
         output.push_str(&lines.join("\n"));
-        if let Some(projection) = self.resource_bus_projection() {
-            output.push_str("\n\n");
-            output.push_str(&projection.to_text());
-        }
         output
     }
 
@@ -13163,159 +12825,6 @@ pub enum SlashDispatchAction {
 /// the headless owner without adding a second parser variant:
 /// `show|list [id]`, `status [id] [state]`, `run|resume|cancel <id>`, and
 /// `transition <id> <state>`.
-#[derive(Debug)]
-enum TuiGoalOwnerAction {
-    ShowAll,
-    Show(String),
-    Transition(String, GoalStatus),
-    Create(String, String),
-    Run(String, usize),
-    Resume(String),
-    Daemon(String),
-    DaemonStatus(String),
-    DaemonStop(String),
-}
-
-fn parse_tui_goal_owner_action(
-    instruction: &str,
-) -> Result<Option<TuiGoalOwnerAction>, &'static str> {
-    let tokens = instruction.split_whitespace().collect::<Vec<_>>();
-    let Some(action) = tokens.first() else {
-        return Ok(None);
-    };
-    let is_show = action.eq_ignore_ascii_case("show") || action.eq_ignore_ascii_case("list");
-    let is_status = action.eq_ignore_ascii_case("status");
-    let is_transition =
-        action.eq_ignore_ascii_case("transition") || action.eq_ignore_ascii_case("set-status");
-    let is_cancel = action.eq_ignore_ascii_case("cancel");
-    let is_resume = action.eq_ignore_ascii_case("resume");
-    let is_run = action.eq_ignore_ascii_case("run");
-    let is_create = action.eq_ignore_ascii_case("create");
-    let is_daemon = action.eq_ignore_ascii_case("daemon");
-    let is_daemon_status = action.eq_ignore_ascii_case("daemon-status");
-    let is_daemon_stop = action.eq_ignore_ascii_case("daemon-stop");
-    if !is_show
-        && !is_status
-        && !is_transition
-        && !is_cancel
-        && !is_resume
-        && !is_run
-        && !is_create
-        && !is_daemon
-        && !is_daemon_status
-        && !is_daemon_stop
-    {
-        return Ok(None);
-    }
-    let valid_id = |raw: &str| {
-        if raw.is_empty()
-            || raw.len() > crate::domains::MAX_ID_BYTES
-            || raw.chars().any(char::is_control)
-            || !raw
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "._:/-".contains(character))
-        {
-            return Err("goal id is not a valid bounded identifier");
-        }
-        Ok(raw.to_owned())
-    };
-    let usage = || "use `/goal status [<goal-id>]`, `/goal run|resume|cancel|daemon|daemon-status|daemon-stop <goal-id> [until|N]`, or `/goal transition <goal-id> <state>`";
-
-    if is_create {
-        if tokens.len() != 3 {
-            return Err("use `/goal create <goal-id> <blueprint-id[@version]>`");
-        }
-        let id = valid_id(tokens[1])?;
-        let target = tokens[2];
-        if target.is_empty()
-            || target.len() > crate::domains::MAX_ID_BYTES + 1 + crate::domains::MAX_VERSION_BYTES
-            || target.chars().any(char::is_control)
-        {
-            return Err("blueprint target is not bounded");
-        }
-        return Ok(Some(TuiGoalOwnerAction::Create(id, target.to_owned())));
-    }
-
-    if is_show {
-        return match tokens.len() {
-            1 => Ok(Some(TuiGoalOwnerAction::ShowAll)),
-            2 => Ok(Some(TuiGoalOwnerAction::Show(valid_id(tokens[1])?))),
-            _ => Err(usage()),
-        };
-    }
-    if is_status {
-        return match tokens.len() {
-            1 => Ok(Some(TuiGoalOwnerAction::ShowAll)),
-            2 => Ok(Some(TuiGoalOwnerAction::Show(valid_id(tokens[1])?))),
-            3 => {
-                let id = valid_id(tokens[1])?;
-                let status = GoalStatus::parse_token(tokens[2]).ok_or(
-                    "goal status must be queued, running, paused, blocked, cancelled, or done",
-                )?;
-                Ok(Some(TuiGoalOwnerAction::Transition(id, status)))
-            }
-            _ => Err(usage()),
-        };
-    }
-    if is_daemon || is_daemon_status || is_daemon_stop {
-        if tokens.len() != 2 {
-            return Err(usage());
-        }
-        let id = valid_id(tokens[1])?;
-        return Ok(Some(if is_daemon {
-            TuiGoalOwnerAction::Daemon(id)
-        } else if is_daemon_status {
-            TuiGoalOwnerAction::DaemonStatus(id)
-        } else {
-            TuiGoalOwnerAction::DaemonStop(id)
-        }));
-    }
-    if is_cancel || is_resume || is_run {
-        if is_run {
-            if !(tokens.len() == 2 || tokens.len() == 3) {
-                return Err(usage());
-            }
-        } else if tokens.len() != 2 {
-            return Err(usage());
-        }
-        let id = valid_id(tokens[1])?;
-        let steps = if is_run && tokens.len() == 3 {
-            if tokens[2].eq_ignore_ascii_case("until")
-                || tokens[2].eq_ignore_ascii_case("--until-done")
-            {
-                32
-            } else {
-                tokens[2]
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|value| (1..=32).contains(value))
-                    .ok_or("goal run steps must be between 1 and 32, or `until`")?
-            }
-        } else {
-            1
-        };
-        let status = if is_cancel {
-            GoalStatus::Cancelled
-        } else {
-            GoalStatus::Running
-        };
-        return Ok(Some(if is_run {
-            TuiGoalOwnerAction::Run(id, steps)
-        } else if is_resume {
-            TuiGoalOwnerAction::Resume(id)
-        } else {
-            TuiGoalOwnerAction::Transition(id, status)
-        }));
-    }
-    if tokens.len() != 3 {
-        return Err(usage());
-    }
-    let id = valid_id(tokens[1])?;
-    let status = GoalStatus::parse_token(tokens[2])
-        .ok_or("goal status must be queued, running, paused, blocked, cancelled, or done")?;
-    Ok(Some(TuiGoalOwnerAction::Transition(id, status)))
-}
-
 fn format_tree_projection(value: &serde_json::Value) -> String {
     let page = value.get("tree").unwrap_or(value);
     let mut lines = vec![format!(
@@ -13348,43 +12857,6 @@ fn format_tree_projection(value: &serde_json::Value) -> String {
             .into(),
     );
     lines.join("\n")
-}
-
-fn format_external_evidence_projection(value: &serde_json::Value) -> String {
-    let evidence = &value["evidence"];
-    let status = evidence["status"].as_str().unwrap_or("candidate");
-    let accepted = value["master_accepted"] == true;
-    let mut text = format!(
-        "External work: {status}\nMaster acceptance: {}",
-        if accepted { "accepted" } else { "not accepted" }
-    );
-    if let Some(contract) = evidence.get("contract").filter(|v| v.is_object()) {
-        text.push_str(&format!(
-            "\nClaim: {}\nBaseline: {}",
-            contract["claim_digest"].as_str().unwrap_or(""),
-            contract["baseline"]["revision"].as_str().unwrap_or("")
-        ));
-        if status == "prepared" {
-            text.push_str(&format!(
-                "\nResult manifest: .zenpi-results/{}.json",
-                contract["claim_digest"].as_str().unwrap_or("")
-            ));
-        }
-    }
-    if let Some(observations) = evidence["observations"].as_array() {
-        for observation in observations {
-            text.push_str(&format!(
-                "\nValidator {}: exit {}, reaped {}",
-                observation["validator_id"].as_str().unwrap_or(""),
-                observation["exit_code"],
-                observation["child_reaped"]
-            ));
-        }
-    }
-    if let Some(reason) = evidence["reason"].as_str() {
-        text.push_str(&format!("\n{}", bounded_display(reason)));
-    }
-    text
 }
 
 fn format_output_projection(value: &serde_json::Value) -> String {
@@ -13539,7 +13011,7 @@ fn apply_reasoning(
 fn dispatch_arch_slash(
     command: SlashCommand,
     state: &mut TuiState,
-    project_host: &mut ProjectRuntimeHost,
+    _project_host: &mut ProjectRuntimeHost,
     text: &str,
 ) -> SlashDispatchAction {
     if matches!(
@@ -13556,18 +13028,11 @@ fn dispatch_arch_slash(
             );
             return SlashDispatchAction::Continue;
         }
-        let project = state.active_project().to_owned();
-        match project_host.pool.reset_arch(&project) {
-            Ok(()) => {
-                state.clear_arch_messages();
-                state.push_arch_message(MessageRole::User, text);
-                state.push_arch_message(MessageRole::System, "arch session reset");
-            }
-            Err(error) => {
-                state.push_arch_message(MessageRole::User, text);
-                state.push_arch_message(MessageRole::Error, error);
-            }
-        }
+        state.push_arch_message(MessageRole::User, text);
+        state.push_arch_message(
+            MessageRole::Error,
+            "arch owner has been retired; use /new in the main conversation",
+        );
         return SlashDispatchAction::Continue;
     }
     state.push_arch_message(MessageRole::User, text);
@@ -13856,21 +13321,6 @@ pub fn dispatch_slash_command(
                 "unknown help topic; type /help for available commands",
             ),
         },
-        SlashCommand::Persona { name } => {
-            if let Some(agent) = agent.as_deref_mut() {
-                if let Some(name) = name
-                    && let Err(error) = agent.set_persona(&name)
-                {
-                    state.push_message(MessageRole::Error, error.to_string());
-                    return SlashDispatchAction::Continue;
-                }
-                state.persona = agent.persona().into();
-                state.invalidate_transcript();
-                state.set_status(format!("Persona {}", state.persona));
-            } else {
-                state.push_message(MessageRole::Error, "persona requires an idle owner");
-            }
-        }
         SlashCommand::Model { name } => {
             if let Some(name) = name {
                 // `/model <name>` targets the focused left zone (ZS1-152). The
@@ -14071,300 +13521,6 @@ pub fn dispatch_slash_command(
             return SlashDispatchAction::Interrupt;
         }
         SlashCommand::Exit => return SlashDispatchAction::Quit,
-        SlashCommand::Goal { instruction } => match parse_tui_goal_owner_action(&instruction) {
-            Ok(Some(TuiGoalOwnerAction::ShowAll)) => {
-                state.push_goal_message(MessageRole::System, "Goal store refreshed");
-                match crate::headless::domain_store_view(agent.as_deref()) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "goal show:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data)
-                                    .unwrap_or_else(|_| "{\"goals\":[]}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("goal store unavailable: {error}"),
-                    ),
-                }
-            }
-            Ok(Some(TuiGoalOwnerAction::Show(id))) => {
-                state.push_goal_message(MessageRole::System, format!("Goal selected: {id}"));
-                match crate::headless::domain_store_view(agent.as_deref()) {
-                    Ok(data) => {
-                        let goal = data
-                            .get("goals")
-                            .and_then(serde_json::Value::as_array)
-                            .and_then(|goals| {
-                                goals.iter().find(|goal| {
-                                    goal.get("id").and_then(serde_json::Value::as_str)
-                                        == Some(id.as_str())
-                                })
-                            });
-                        match goal {
-                            Some(goal) => state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "goal show:\n{}",
-                                    bounded_display(
-                                        &serde_json::to_string(goal)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            ),
-                            None => state.push_message(
-                                MessageRole::Error,
-                                format!("goal `{id}` is not found"),
-                            ),
-                        }
-                    }
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("goal store unavailable: {error}"),
-                    ),
-                }
-            }
-            Ok(Some(TuiGoalOwnerAction::Transition(id, status))) => match agent.as_deref_mut() {
-                Some(agent) => match crate::headless::transition_goal_status(agent, &id, status) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "goal status:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state
-                        .push_message(MessageRole::Error, format!("goal status failed: {error}")),
-                },
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal status is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::Create(id, target))) => match agent.as_deref_mut() {
-                Some(agent) => {
-                    match crate::headless::create_goal_from_blueprint_for_tui(agent, &id, &target) {
-                        Ok(data) => state.push_message(
-                            MessageRole::System,
-                            format!(
-                                "goal create:\n{}",
-                                bounded_display(
-                                    &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                                )
-                            ),
-                        ),
-                        Err(error) => state.push_message(
-                            MessageRole::Error,
-                            format!("goal create failed: {error}"),
-                        ),
-                    }
-                }
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal creation is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::Run(id, steps))) => match agent.as_deref_mut() {
-                Some(agent) => {
-                    let target = crate::headless::domain_store_view(Some(agent))
-                        .ok()
-                        .and_then(|data| {
-                            data.get("goals")
-                                .and_then(serde_json::Value::as_array)
-                                .and_then(|goals| {
-                                    goals.iter().find(|goal| {
-                                        goal.get("id").and_then(serde_json::Value::as_str)
-                                            == Some(id.as_str())
-                                    })
-                                })
-                                .and_then(|goal| {
-                                    Some(format!(
-                                        "{}@{}",
-                                        goal.get("blueprint_id")?.as_str()?,
-                                        goal.get("blueprint_version")?.as_str()?
-                                    ))
-                                })
-                        });
-                    match target {
-                        Some(target) => {
-                            match crate::headless::run_goal_steps_for_tui(agent, &target, steps) {
-                                Ok(data) => state.push_message(
-                                    MessageRole::System,
-                                    format!(
-                                        "goal execution:\n{}",
-                                        bounded_display(
-                                            &serde_json::to_string(&data)
-                                                .unwrap_or_else(|_| "{}".into())
-                                        )
-                                    ),
-                                ),
-                                Err(error) => state.push_message(
-                                    MessageRole::Error,
-                                    format!("goal execution failed: {error}"),
-                                ),
-                            }
-                        }
-                        None => state
-                            .push_message(MessageRole::Error, format!("goal `{id}` is not found")),
-                    }
-                }
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal execution is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::Daemon(id))) => match agent.as_deref_mut() {
-                Some(agent) => match crate::headless::spawn_goal_daemon_for_tui(agent, &id) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "goal daemon:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state
-                        .push_message(MessageRole::Error, format!("goal daemon failed: {error}")),
-                },
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal daemon is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::DaemonStatus(id))) => match agent.as_deref_mut() {
-                Some(agent) => match crate::headless::goal_daemon_status_for_tui(agent, &id) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "goal daemon status:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("goal daemon status failed: {error}"),
-                    ),
-                },
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal daemon status is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::DaemonStop(id))) => match agent.as_deref_mut() {
-                Some(agent) => match crate::headless::stop_goal_daemon_for_tui(agent, &id) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "goal daemon stop:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("goal daemon stop failed: {error}"),
-                    ),
-                },
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal daemon stop is unavailable while the agent is busy",
-                ),
-            },
-            Ok(Some(TuiGoalOwnerAction::Resume(id))) => match agent.as_deref_mut() {
-                Some(agent) => {
-                    match crate::headless::transition_goal_status(agent, &id, GoalStatus::Running) {
-                        Ok(data) => state.push_message(
-                            MessageRole::System,
-                            format!(
-                                "goal status:\n{}",
-                                bounded_display(
-                                    &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                                )
-                            ),
-                        ),
-                        Err(error) => state.push_message(
-                            MessageRole::Error,
-                            format!("goal status failed: {error}"),
-                        ),
-                    }
-                }
-                None => state.push_message(
-                    MessageRole::Error,
-                    "goal status is unavailable while the agent is busy",
-                ),
-            },
-            Ok(None) => state.push_message(
-                MessageRole::Error,
-                format!(
-                    "goal creation/execution requires an external b3ehive owner: {}",
-                    bounded_display(&instruction)
-                ),
-            ),
-            Err(error) => state.push_message(MessageRole::Error, error),
-        },
-        SlashCommand::GoalPut { path } => {
-            let Some(agent) = agent.as_deref_mut() else {
-                state.push_message(
-                    MessageRole::Error,
-                    "goal persistence is unavailable while the agent is busy",
-                );
-                return SlashDispatchAction::Continue;
-            };
-            match crate::headless::persist_goal_path(agent, &path) {
-                Ok(data) => state.push_message(
-                    MessageRole::System,
-                    format!(
-                        "goal persisted:\n{}",
-                        bounded_display(
-                            &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                        )
-                    ),
-                ),
-                Err(error) => state.push_message(
-                    MessageRole::Error,
-                    format!("goal persistence failed: {error}"),
-                ),
-            }
-        }
-        SlashCommand::Plan { instruction } => {
-            let Some(agent) = agent.as_deref_mut() else {
-                state.push_message(
-                    MessageRole::Error,
-                    "plan creation is unavailable while the agent is busy",
-                );
-                return SlashDispatchAction::Continue;
-            };
-            let Some(instruction) = instruction else {
-                state.push_message(
-                    MessageRole::Error,
-                    "use `/plan <blueprint-id> :: <step 1>; <step 2>`",
-                );
-                return SlashDispatchAction::Continue;
-            };
-            match crate::headless::create_blueprint_from_plan_for_tui(agent, &instruction) {
-                Ok(data) => state.push_message(
-                    MessageRole::System,
-                    format!(
-                        "plan created:\n{}",
-                        bounded_display(
-                            &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                        )
-                    ),
-                ),
-                Err(error) => {
-                    state.push_message(MessageRole::Error, format!("plan creation failed: {error}"))
-                }
-            }
-        }
         SlashCommand::Session { action } => match action {
             crate::slash::SessionAction::New => state.push_message(
                 MessageRole::Error,
@@ -14660,7 +13816,7 @@ pub fn dispatch_slash_command(
                 "attachment staging is unavailable while the agent is busy",
             ),
         },
-        SlashCommand::Approve { id, decision } => match agent.as_deref_mut() {
+        SlashCommand::Approve { id, decision } => match agent {
             Some(agent) => match crate::headless::respond_to_slash_approval(agent, &id, decision) {
                 Ok(data) => state.push_message(
                     MessageRole::System,
@@ -14680,454 +13836,6 @@ pub fn dispatch_slash_command(
                 "approval response is unavailable while the agent is busy",
             ),
         },
-        SlashCommand::Blueprint { action } => {
-            use crate::slash::BlueprintAction;
-            let action_display = blueprint_action_display(&action);
-            match action {
-                BlueprintAction::Show | BlueprintAction::Status => {
-                    match crate::headless::domain_store_view(agent.as_deref()) {
-                        Ok(data) => {
-                            state.push_goal_message(MessageRole::System, "Blueprint status loaded");
-                            state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "blueprint {}:\n{}",
-                                    if matches!(action, BlueprintAction::Show) {
-                                        "show"
-                                    } else {
-                                        "status"
-                                    },
-                                    bounded_display(
-                                        &serde_json::to_string(&data)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            )
-                        }
-                        Err(error) => {
-                            state.push_goal_message(
-                                MessageRole::Error,
-                                format!("Blueprint status failed: {error}"),
-                            );
-                            state.push_message(
-                                MessageRole::Error,
-                                format!("blueprint store unavailable: {error}"),
-                            )
-                        }
-                    }
-                }
-                BlueprintAction::Validate { path: Some(path) } => {
-                    match crate::headless::blueprint_validation_view_at(&path, &state.project_cwd())
-                    {
-                        Ok(data) => {
-                            state.push_goal_message(
-                                MessageRole::System,
-                                "Blueprint validation completed",
-                            );
-                            state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "blueprint validate:\n{}",
-                                    bounded_display(
-                                        &serde_json::to_string(&data)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            )
-                        }
-                        Err(error) => {
-                            state.push_goal_message(
-                                MessageRole::Error,
-                                format!("Blueprint validation failed: {error}"),
-                            );
-                            state.push_message(
-                                MessageRole::Error,
-                                format!("blueprint validation failed: {error}"),
-                            )
-                        }
-                    }
-                }
-                BlueprintAction::Validate { path: None } => {
-                    match crate::headless::domain_store_view(agent.as_deref()) {
-                        Ok(data) => {
-                            state.push_goal_message(
-                                MessageRole::System,
-                                "Blueprint validation completed",
-                            );
-                            state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "blueprint validate:\n{}",
-                                    bounded_display(
-                                        &serde_json::to_string(&data)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            )
-                        }
-                        Err(error) => {
-                            state.push_goal_message(
-                                MessageRole::Error,
-                                format!("Blueprint validation failed: {error}"),
-                            );
-                            state.push_message(
-                                MessageRole::Error,
-                                format!("blueprint validation failed: {error}"),
-                            )
-                        }
-                    }
-                }
-                BlueprintAction::Put { path } => match agent.as_deref_mut() {
-                    Some(agent) => match crate::headless::persist_blueprint_path(agent, &path) {
-                        Ok(data) => {
-                            state.push_goal_message(MessageRole::System, "Blueprint persisted");
-                            state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "blueprint persisted:\n{}",
-                                    bounded_display(
-                                        &serde_json::to_string(&data)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            )
-                        }
-                        Err(error) => {
-                            state.push_goal_message(
-                                MessageRole::Error,
-                                format!("Blueprint persistence failed: {error}"),
-                            );
-                            state.push_message(
-                                MessageRole::Error,
-                                format!("blueprint persistence failed: {error}"),
-                            )
-                        }
-                    },
-                    None => state.push_message(
-                        MessageRole::Error,
-                        "blueprint persistence is unavailable while the agent is busy",
-                    ),
-                },
-                BlueprintAction::Run { target } => match agent.as_deref_mut() {
-                    Some(agent) => {
-                        state.push_goal_message(
-                            MessageRole::System,
-                            "Blueprint item execution started",
-                        );
-                        match crate::headless::run_blueprint_next(agent, &target) {
-                            Ok(data) => {
-                                state.push_goal_message(
-                                    MessageRole::System,
-                                    "Blueprint item execution receipt recorded",
-                                );
-                                state.push_message(
-                                    MessageRole::System,
-                                    format!(
-                                        "blueprint run:\n{}",
-                                        bounded_display(
-                                            &serde_json::to_string(&data)
-                                                .unwrap_or_else(|_| "{}".into())
-                                        )
-                                    ),
-                                )
-                            }
-                            Err(error) => {
-                                state.push_goal_message(
-                                    MessageRole::Error,
-                                    format!("Blueprint execution failed: {error}"),
-                                );
-                                state.push_message(
-                                    MessageRole::Error,
-                                    format!("blueprint run failed: {error}"),
-                                )
-                            }
-                        }
-                    }
-                    None => state.push_message(
-                        MessageRole::Error,
-                        "blueprint execution is unavailable while the agent is busy",
-                    ),
-                },
-                BlueprintAction::Handoff { target } => match agent.as_deref_mut() {
-                    Some(agent) => match crate::headless::handoff_blueprint_next(agent, &target) {
-                        Ok(data) => {
-                            state.push_goal_message(
-                                MessageRole::System,
-                                "Blueprint handoff recorded",
-                            );
-                            state.push_message(
-                                MessageRole::System,
-                                format!(
-                                    "blueprint handoff:\n{}",
-                                    bounded_display(
-                                        &serde_json::to_string(&data)
-                                            .unwrap_or_else(|_| "{}".into())
-                                    )
-                                ),
-                            )
-                        }
-                        Err(error) => {
-                            state.push_goal_message(
-                                MessageRole::Error,
-                                format!("Blueprint handoff failed: {error}"),
-                            );
-                            state.push_message(
-                                MessageRole::Error,
-                                format!("blueprint handoff failed: {error}"),
-                            )
-                        }
-                    },
-                    None => state.push_message(
-                        MessageRole::Error,
-                        "blueprint handoff is unavailable while the agent is busy",
-                    ),
-                },
-                BlueprintAction::Handoffs => match agent.as_deref() {
-                    Some(agent) => match crate::headless::blueprint_handoffs_view(agent) {
-                        Ok(data) => state.push_message(
-                            MessageRole::System,
-                            format!(
-                                "blueprint handoffs:\n{}",
-                                bounded_display(&data.to_string())
-                            ),
-                        ),
-                        Err(error) => state.push_message(
-                            MessageRole::Error,
-                            format!("blueprint handoffs failed: {error}"),
-                        ),
-                    },
-                    None => state.push_message(
-                        MessageRole::Error,
-                        "blueprint handoffs are unavailable while the agent is busy",
-                    ),
-                },
-                action @ (BlueprintAction::Prepare { .. } | BlueprintAction::Accept { .. }) => {
-                    match agent.as_deref_mut() {
-                        Some(agent) => {
-                            match crate::headless::external_evidence_action(agent, &action, &|| {
-                                false
-                            }) {
-                                Ok(value) => state.push_message(
-                                    MessageRole::System,
-                                    format_external_evidence_projection(&value),
-                                ),
-                                Err(error) => state.push_message(MessageRole::Error, error),
-                            }
-                        }
-                        None => state.push_message(
-                            MessageRole::Error,
-                            "external verification requires an idle owner",
-                        ),
-                    }
-                }
-                BlueprintAction::Import { target, path } => match agent.as_deref_mut() {
-                    Some(agent) => {
-                        match crate::headless::import_blueprint_manifest(agent, &target, &path) {
-                            Ok(value) => {
-                                state.push_goal_message(
-                                    MessageRole::System,
-                                    "Blueprint manifest imported",
-                                );
-                                state.push_goal_message(
-                                    MessageRole::Assistant,
-                                    format_external_evidence_projection(&value),
-                                );
-                            }
-                            Err(error) => state.push_goal_message(
-                                MessageRole::Error,
-                                format!("blueprint manifest import failed: {error}"),
-                            ),
-                        }
-                    }
-                    None => state.push_goal_message(
-                        MessageRole::Error,
-                        "blueprint manifest import is unavailable while the agent is busy",
-                    ),
-                },
-                BlueprintAction::Open { path: target } => {
-                    state.push_message(
-                        MessageRole::Error,
-                        format!(
-                            "blueprint {} is not executable in this host: {}",
-                            action_display,
-                            bounded_display(&target)
-                        ),
-                    );
-                }
-            }
-        }
-        SlashCommand::Learn { target } => {
-            if target
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty() || value.eq_ignore_ascii_case("show"))
-                || target
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case("status"))
-            {
-                match crate::headless::domain_store_view(agent.as_deref()) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "learn show:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("learn store unavailable: {error}"),
-                    ),
-                }
-            } else {
-                state.push_message(
-                    MessageRole::Error,
-                    format!(
-                        "learn execution requires an external owner: {}",
-                        target
-                            .as_deref()
-                            .map(bounded_display)
-                            .unwrap_or_else(|| "current target".into())
-                    ),
-                );
-            }
-        }
-        SlashCommand::LearnPut { path } => match agent {
-            Some(agent) => match crate::headless::persist_learn_path(agent, &path) {
-                Ok(data) => state.push_message(
-                    MessageRole::System,
-                    format!(
-                        "learn persisted:\n{}",
-                        bounded_display(
-                            &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                        )
-                    ),
-                ),
-                Err(error) => state.push_message(
-                    MessageRole::Error,
-                    format!("learn persistence failed: {error}"),
-                ),
-            },
-            None => state.push_message(
-                MessageRole::Error,
-                "learn persistence is unavailable while the agent is busy",
-            ),
-        },
-        SlashCommand::LearnEvidence { id, reference } => match agent {
-            Some(agent) => match crate::headless::add_learn_evidence(agent, &id, &reference) {
-                Ok(data) => state.push_message(
-                    MessageRole::System,
-                    format!(
-                        "learn evidence added:\n{}",
-                        bounded_display(
-                            &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                        )
-                    ),
-                ),
-                Err(error) => state.push_message(
-                    MessageRole::Error,
-                    format!("learn evidence failed: {error}"),
-                ),
-            },
-            None => state.push_message(
-                MessageRole::Error,
-                "learn evidence is unavailable while the agent is busy",
-            ),
-        },
-        SlashCommand::LearnImport { id, path } => match agent.as_deref_mut() {
-            Some(agent) => {
-                match crate::headless::import_learn_manifest_for_tui(agent, &id, &path) {
-                    Ok(data) => state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "learn manifest imported:\n{}",
-                            bounded_display(
-                                &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                            )
-                        ),
-                    ),
-                    Err(error) => state.push_message(
-                        MessageRole::Error,
-                        format!("learn manifest import failed: {error}"),
-                    ),
-                }
-            }
-            None => state.push_message(
-                MessageRole::Error,
-                "learn manifest import is unavailable while the agent is busy",
-            ),
-        },
-        SlashCommand::LearnResume { id } => match agent.as_deref() {
-            Some(agent) => match crate::headless::resume_learn(agent, &id) {
-                Ok(data) => state.push_message(
-                    MessageRole::System,
-                    format!(
-                        "learn resume checkpoint:\n{}",
-                        bounded_display(
-                            &serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
-                        )
-                    ),
-                ),
-                Err(error) => {
-                    state.push_message(MessageRole::Error, format!("learn resume failed: {error}"))
-                }
-            },
-            None => state.push_message(
-                MessageRole::Error,
-                "learn resume is unavailable while the agent is busy",
-            ),
-        },
-        SlashCommand::Compete { args } => {
-            dispatch_runtime_intent(state, agent, crate::b3::RuntimeIntentKind::Compete, &args);
-        }
-        SlashCommand::Loop { args } => {
-            dispatch_runtime_intent(state, agent, crate::b3::RuntimeIntentKind::Loop, &args);
-        }
-        SlashCommand::Sync { requirement } => {
-            let workspace = agent
-                .as_deref()
-                .map(|agent| std::path::PathBuf::from(agent.session().header().cwd.clone()));
-            let Some(workspace) = workspace else {
-                state.push_message(
-                    MessageRole::Error,
-                    "sync cannot run while the agent is busy".to_owned(),
-                );
-                return SlashDispatchAction::Continue;
-            };
-            match crate::sync::sync_requirement(&workspace, &requirement) {
-                Ok(receipt) => {
-                    state.push_message(
-                        MessageRole::System,
-                        format!(
-                            "sync: {} -> {} (duplicate={}, queued={})",
-                            receipt.item_id, receipt.blueprint, receipt.duplicate, receipt.queued
-                        ),
-                    );
-                    if !receipt.duplicate {
-                        let args = vec![
-                            "start".to_owned(),
-                            receipt.item_id.clone(),
-                            requirement.clone(),
-                        ];
-                        dispatch_runtime_intent(
-                            state,
-                            agent,
-                            crate::b3::RuntimeIntentKind::Loop,
-                            &args,
-                        );
-                    }
-                }
-                Err(error) => {
-                    state.push_message(MessageRole::Error, format!("sync failed: {error}"))
-                }
-            }
-        }
-        SlashCommand::Execute { args } => {
-            dispatch_runtime_intent(state, agent, crate::b3::RuntimeIntentKind::Execute, &args);
-        }
-        SlashCommand::Explore { args } => {
-            dispatch_runtime_intent(state, agent, crate::b3::RuntimeIntentKind::Explore, &args);
-        }
         SlashCommand::Worktree { action } => {
             use crate::slash::WorktreeAction;
             let message = match action {
@@ -16039,12 +14747,15 @@ impl ProjectRuntimeHost {
         response
     }
 
-    /// Independent arch master-session owner for the active project (ZS1-156).
+    /// Legacy alias returning the active project owner now that independent
+    /// arch owners have been retired.
     pub fn active_arch(
         &mut self,
         state: &TuiState,
     ) -> Result<Arc<Mutex<crate::core::Agent>>, String> {
-        self.pool.arch_agent(state.active_project())
+        self.pool
+            .owner(state.active_project())
+            .ok_or_else(|| "project owner not found".to_owned())
     }
     /// Resume through the shared durable owner before changing any view state.
     /// The same path serves slash actions and the session-list control.
@@ -16257,46 +14968,6 @@ fn bind_agent_to_active_project(state: &mut TuiState, agent: &mut crate::core::A
         ..crate::approval::ApprovalPolicy::default()
     });
     state.refresh_session_snapshot(agent.session());
-}
-
-fn dispatch_runtime_intent(
-    state: &mut TuiState,
-    agent: Option<&mut crate::core::Agent>,
-    kind: crate::b3::RuntimeIntentKind,
-    args: &[String],
-) {
-    let Some(agent) = agent else {
-        state.push_message(
-            MessageRole::Error,
-            format!(
-                "{} intent cannot be persisted while the agent is busy",
-                kind.as_str()
-            ),
-        );
-        return;
-    };
-    match crate::runtime_intent::runtime_intent_value(agent, kind, args) {
-        Ok(data) => state.push_message(
-            MessageRole::System,
-            format!(
-                "{} runtime intent: delivery=journal_only, stored={}, zenpi_started=false, external_state=untracked, intent_id={}",
-                kind.as_str(),
-                data.get("persisted")
-                    .or_else(|| data.get("records_durable"))
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                data.pointer("/intent/intent_id")
-                    .or_else(|| data.get("latest_intent_id"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(|value| inline_token(value, 160))
-                    .unwrap_or_else(|| "<status>".into()),
-            ),
-        ),
-        Err(error) => state.push_message(
-            MessageRole::Error,
-            format!("{} runtime intent failed: {error}", kind.as_str()),
-        ),
-    }
 }
 
 fn dispatch_layout_command(state: &mut TuiState, action: LayoutAction) {
@@ -16545,39 +15216,6 @@ fn format_history(
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-}
-
-fn blueprint_action_display(action: &BlueprintAction) -> String {
-    match action {
-        BlueprintAction::Show => "show".into(),
-        BlueprintAction::Status => "status".into(),
-        BlueprintAction::Validate { path } => format!(
-            "validate {}",
-            path.as_deref()
-                .map(bounded_display)
-                .unwrap_or_else(|| "configured blueprint".into())
-        ),
-        BlueprintAction::Put { path } => format!("put {}", bounded_display(path)),
-        BlueprintAction::Run { target } => format!("run {}", bounded_display(target)),
-        BlueprintAction::Handoff { target } => format!("handoff {}", bounded_display(target)),
-        BlueprintAction::Handoffs => "handoffs".into(),
-        BlueprintAction::Import { target, path } => format!(
-            "import {} {}",
-            bounded_display(target),
-            bounded_display(path)
-        ),
-        BlueprintAction::Prepare { target, path } => format!(
-            "prepare {} {}",
-            bounded_display(target),
-            bounded_display(path)
-        ),
-        BlueprintAction::Accept { target, claim } => format!(
-            "accept {} {}",
-            bounded_display(target),
-            bounded_display(claim)
-        ),
-        BlueprintAction::Open { path } => format!("open {}", bounded_display(path)),
     }
 }
 
@@ -18722,11 +17360,8 @@ fn active_layout_profile(paths: &crate::config::ConfigPaths) -> Option<String> {
     valid.then_some(candidate)
 }
 
-fn command_refreshes_gantt(command: &SlashCommand) -> bool {
-    matches!(
-        command,
-        SlashCommand::Goal { .. } | SlashCommand::GoalPut { .. } | SlashCommand::Blueprint { .. }
-    )
+fn command_refreshes_gantt(_command: &SlashCommand) -> bool {
+    false
 }
 
 /// Run the production TUI with provider work on the bounded runtime worker.
@@ -18896,23 +17531,14 @@ fn run_tui_loop(
                                 )?)
                             }
                             TuiRequestKind::ResourceControl => {
-                                let value = if let Some(value) =
-                                    crate::headless::external_evidence_input(
-                                        agent,
-                                        &request.text,
-                                        &|| token.is_cancelled(),
-                                    )? {
-                                    value
-                                } else {
-                                    crate::slash_actions::resource_control_value(
-                                        agent,
-                                        &request.text,
-                                        || token.is_cancelled(),
-                                    )?
-                                    .ok_or_else(|| {
-                                        AgentError::InvalidTurn("unknown resource control".into())
-                                    })?
-                                };
+                                let value = crate::slash_actions::resource_control_value(
+                                    agent,
+                                    &request.text,
+                                    || token.is_cancelled(),
+                                )?
+                                .ok_or_else(|| {
+                                    AgentError::InvalidTurn("unknown resource control".into())
+                                })?;
                                 TuiJobResult::ResourceControl(value)
                             }
                             TuiRequestKind::UserShell => {
@@ -19102,7 +17728,6 @@ fn run_tui_loop(
     };
     if let Ok(agent) = shared.lock() {
         state.set_active_project_metadata(ProjectTabMetadata::from_session(agent.session()));
-        state.persona = agent.persona().into();
         let _ = state.update_model_catalog(&agent);
         reload_state_from_agent(&mut state, &agent);
         state.refresh_session_snapshot(agent.session());
@@ -20070,15 +18695,6 @@ fn run_tui_loop(
                                 state.set_status("Ready");
                             }
                             JobOutcome::Succeeded(TuiJobResult::ResourceControl(result))
-                                if result["command"] == "blueprint" =>
-                            {
-                                state.push_message(
-                                    MessageRole::System,
-                                    format_external_evidence_projection(&result),
-                                );
-                                state.set_status("Ready");
-                            }
-                            JobOutcome::Succeeded(TuiJobResult::ResourceControl(result))
                                 if result["command"] == "tool_output" =>
                             {
                                 state.push_message(
@@ -20696,10 +19312,7 @@ fn run_tui_loop(
                             scheduler.request();
                             continue 'outer;
                         }
-                        if slash::resource_control(&text).is_some()
-                            || slash::external_evidence_control(&text)
-                            || text.trim() == "/compact"
-                        {
+                        if slash::resource_control(&text).is_some() || text.trim() == "/compact" {
                             pending_inputs.admit(TuiRequestKind::ResourceControl, text, &mut state);
                             scheduler.request();
                             continue 'outer;
@@ -22640,18 +21253,13 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn transcript_lines(
-    messages: &VecDeque<TuiMessage>,
-    width: usize,
-    persona: &str,
-) -> Vec<Line<'static>> {
+fn transcript_lines(messages: &VecDeque<TuiMessage>, width: usize) -> Vec<Line<'static>> {
     transcript_window(
         messages
             .iter()
             .enumerate()
             .map(|(id, message)| (id as u64, message, false)),
         width,
-        persona,
         &mut MessageRowCache::default(),
     )
     .into_iter()
@@ -22659,13 +21267,12 @@ fn transcript_lines(
     .collect()
 }
 
-/// Rendered rows of transcript messages at one width and persona (ZE-309).
+/// Rendered rows of transcript messages at one width (ZE-309).
 /// Entries are keyed by stable message id; mutation sites drop the entry of
 /// the message they change, so a streaming delta re-renders one message.
 #[derive(Debug, Clone, Default)]
 struct MessageRowCache {
     width: usize,
-    persona: String,
     rows: HashMap<u64, Vec<TranscriptRow>>,
 }
 
@@ -22675,7 +21282,7 @@ thread_local! {
 }
 
 /// Render every visual row of one message, tagged with its source position.
-fn message_rows(id: u64, message: &TuiMessage, width: usize, persona: &str) -> Vec<TranscriptRow> {
+fn message_rows(id: u64, message: &TuiMessage, width: usize) -> Vec<TranscriptRow> {
     #[cfg(test)]
     MESSAGE_RENDERS.with(|count| count.set(count.get() + 1));
     let prefix = if message.role == MessageRole::Reasoning {
@@ -22683,11 +21290,7 @@ fn message_rows(id: u64, message: &TuiMessage, width: usize, persona: &str) -> V
     } else {
         "● "
     };
-    let style = if message.role == MessageRole::Assistant {
-        Style::default().fg(crate::persona::color(persona))
-    } else {
-        message.role.style()
-    };
+    let style = message.role.style();
     // Provider prose gets the small Markdown renderer; user prompts,
     // tool output, and errors stay literal so metadata or diff markers do
     // not acquire surprising presentation semantics.
@@ -22749,14 +21352,12 @@ fn message_rows(id: u64, message: &TuiMessage, width: usize, persona: &str) -> V
 fn transcript_window<'a>(
     messages: impl DoubleEndedIterator<Item = (u64, &'a TuiMessage, bool)>,
     width: usize,
-    persona: &str,
     cache: &mut MessageRowCache,
 ) -> Vec<TranscriptRow> {
     let width = width.max(1);
-    if cache.width != width || cache.persona != persona {
+    if cache.width != width {
         cache.rows.clear();
         cache.width = width;
-        cache.persona = persona.to_owned();
     }
     let mut previous = std::mem::take(&mut cache.rows);
     let max_lines = MAX_RENDER_LINES
@@ -22769,7 +21370,7 @@ fn transcript_window<'a>(
         let rows = previous
             .remove(&id)
             .filter(|_| cacheable)
-            .unwrap_or_else(|| message_rows(id, message, width, persona));
+            .unwrap_or_else(|| message_rows(id, message, width));
         let remaining = max_lines.saturating_sub(result.len());
         let skipped = rows.len().saturating_sub(remaining);
         omitted |= rows
@@ -23791,7 +22392,7 @@ mod tests {
                 .any(|m| m.text.contains("first") || m.text.contains("second"))
         );
         assert!(blocks.iter().any(|m| m.text.contains("error stream")));
-        let rendered = transcript_lines(&state.messages, 120, "zenpi")
+        let rendered = transcript_lines(&state.messages, 120)
             .iter()
             .map(|line| {
                 line.spans
@@ -24943,31 +23544,5 @@ mod render_cost_tests {
             Duration::from_secs(60),
             "no deadline once flushed"
         );
-    }
-
-    #[test]
-    fn goal_owner_daemon_actions_and_until_parse() {
-        assert!(matches!(
-            parse_tui_goal_owner_action("daemon goal-a"),
-            Ok(Some(TuiGoalOwnerAction::Daemon(id))) if id == "goal-a"
-        ));
-        assert!(matches!(
-            parse_tui_goal_owner_action("daemon-status goal-a"),
-            Ok(Some(TuiGoalOwnerAction::DaemonStatus(id))) if id == "goal-a"
-        ));
-        assert!(matches!(
-            parse_tui_goal_owner_action("daemon-stop goal-a"),
-            Ok(Some(TuiGoalOwnerAction::DaemonStop(id))) if id == "goal-a"
-        ));
-        assert!(matches!(
-            parse_tui_goal_owner_action("run goal-a until"),
-            Ok(Some(TuiGoalOwnerAction::Run(id, 32))) if id == "goal-a"
-        ));
-        assert!(matches!(
-            parse_tui_goal_owner_action("run goal-a 4"),
-            Ok(Some(TuiGoalOwnerAction::Run(id, 4))) if id == "goal-a"
-        ));
-        assert!(parse_tui_goal_owner_action("run goal-a 99").is_err());
-        assert!(parse_tui_goal_owner_action("daemon").is_err());
     }
 }

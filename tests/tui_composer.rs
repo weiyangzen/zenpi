@@ -586,11 +586,11 @@ fn ordinary_burst_is_bounded_and_rejects_overflow_without_partial_insertion() {
 fn deliberate_tab_reopens_completion_after_a_literal_ordinary_burst() {
     let mut s = TuiState::default();
     let start = std::time::Instant::now();
-    for ch in "/per".chars() {
+    for ch in "/pro".chars() {
         timed(&mut s, KeyCode::Char(ch), start);
     }
     timed(&mut s, KeyCode::Tab, start);
-    assert!(s.input().starts_with("/persona"), "{}", s.input());
+    assert!(s.input().starts_with("/project"), "{}", s.input());
 }
 
 #[test]

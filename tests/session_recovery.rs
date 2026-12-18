@@ -1379,8 +1379,8 @@ fn session_gc_skips_domain_store_and_non_owned_links() {
     fs::create_dir_all(&sessions).unwrap();
     let session_path = sessions.join("old.jsonl");
     SessionStore::open(&session_path).unwrap();
-    let domain_path = sessions.join(zenpi::domain_store::DOMAIN_STORE_FILE_NAME);
-    zenpi::domain_store::DomainStore::open(&domain_path).unwrap();
+    let domain_path = sessions.join(zenpi::session::DOMAIN_STORE_FILE_NAME);
+    fs::write(&domain_path, b"{\"kind\":\"domain_store\",\"version\":1}\n").unwrap();
     let domain_before = fs::read(&domain_path).unwrap();
 
     #[cfg(unix)]
@@ -1426,7 +1426,6 @@ fn session_gc_skips_domain_store_and_non_owned_links() {
     .unwrap();
     assert_eq!(removed, vec![session_path]);
     assert_eq!(fs::read(&domain_path).unwrap(), domain_before);
-    assert!(zenpi::domain_store::DomainStore::open_existing(&domain_path).is_ok());
     if let Some(external_path) = external_path {
         assert_eq!(fs::read(external_path).unwrap(), b"must remain untouched\n");
     }
@@ -1445,8 +1444,8 @@ fn session_gc_only_removes_clean_owned_journals_and_reports_skips() {
     SessionStore::open(&owned_path).unwrap();
     let foreign_path = dir.path().join("foreign.jsonl");
     fs::write(&foreign_path, b"{\"not\":\"a zenpi session\"}\n").unwrap();
-    let domain_path = dir.path().join(zenpi::domain_store::DOMAIN_STORE_FILE_NAME);
-    zenpi::domain_store::DomainStore::open(&domain_path).unwrap();
+    let domain_path = dir.path().join(zenpi::session::DOMAIN_STORE_FILE_NAME);
+    fs::write(&domain_path, b"{\"kind\":\"domain_store\",\"version\":1}\n").unwrap();
 
     let report = garbage_collect_sessions_with_active(
         dir.path(),
@@ -1497,16 +1496,15 @@ fn session_listing_skips_sibling_domain_store_without_mutating_it() {
     let sessions = dir.path().join("sessions");
     fs::create_dir_all(&sessions).unwrap();
     let session_path = sessions.join("conversation.jsonl");
-    let domain_path = sessions.join(zenpi::domain_store::DOMAIN_STORE_FILE_NAME);
+    let domain_path = sessions.join(zenpi::session::DOMAIN_STORE_FILE_NAME);
     SessionStore::open(&session_path).unwrap();
-    zenpi::domain_store::DomainStore::open(&domain_path).unwrap();
+    fs::write(&domain_path, b"{\"kind\":\"domain_store\",\"version\":1}\n").unwrap();
     let before = fs::read(&domain_path).unwrap();
 
     let listed = zenpi::session::list_sessions(&sessions).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, session_path.display().to_string());
     assert_eq!(fs::read(&domain_path).unwrap(), before);
-    assert!(zenpi::domain_store::DomainStore::open_existing(&domain_path).is_ok());
 }
 
 #[test]

@@ -30,20 +30,30 @@ fn key(code: KeyCode) -> KeyEvent {
 fn palette_has_two_levels_and_never_submits_while_selecting() {
     let mut state = TuiState::default();
     state.set_input("/");
-    assert!(state.slash_choices().contains(&"/persona".into()));
-    state.set_input("/persona");
+    assert!(state.slash_choices().contains(&"/approval".into()));
+    assert!(!state.slash_choices().contains(&"/persona".into()));
+    assert!(!state.slash_choices().contains(&"/goal".into()));
+    assert!(!state.slash_choices().contains(&"/learn".into()));
+    state.set_input("/approval");
     assert_eq!(state.handle_key(key(KeyCode::Enter)), TuiAction::Redraw);
-    assert_eq!(state.input(), "/persona ");
-    assert_eq!(state.slash_choices().len(), 16);
+    assert_eq!(state.input(), "/approval ");
+    assert_eq!(state.slash_choices().len(), 3);
     state.handle_key(key(KeyCode::Down));
     state.handle_key(key(KeyCode::Enter));
-    assert_eq!(state.input(), "/persona INTP ");
+    assert_eq!(state.input(), "/approval always ");
     assert!(
-        matches!(state.handle_key(key(KeyCode::Enter)), TuiAction::Submit(text) if text == "/persona INTP ")
+        matches!(state.handle_key(key(KeyCode::Enter)), TuiAction::Submit(text) if text == "/approval always ")
     );
-    for (command, option) in [("/goal ", "/goal run"), ("/learn ", "/learn evidence")] {
+    for (command, option) in [
+        ("/session ", "/session list"),
+        ("/project ", "/project list"),
+    ] {
         state.set_input(command);
         assert!(state.slash_choices().contains(&option.into()));
+    }
+    for retired in ["/persona ", "/goal ", "/learn "] {
+        state.set_input(retired);
+        assert!(state.slash_choices().is_empty());
     }
 }
 
@@ -66,22 +76,19 @@ fn slash_prompt_exposes_palette_state_in_the_prompt_border() {
 }
 
 #[test]
-fn persona_is_durable_and_conversation_has_colored_dots_not_names() {
+fn conversation_has_colored_dots_not_names_and_rejects_retired_persona() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
-    let mut agent = Agent::with_echo(SessionStore::open(&path).unwrap());
+    let _agent = Agent::with_echo(SessionStore::open(&path).unwrap());
     let mut state = TuiState::default();
-    dispatch_slash_command(
-        slash::parse("/personas ENFP").unwrap().unwrap(),
-        &mut state,
-        Some(&mut agent),
-    );
-    assert_eq!(agent.persona(), "ENFP");
     assert_eq!(
-        Agent::with_echo(SessionStore::open(&path).unwrap()).persona(),
-        "ENFP"
+        slash::parse("/personas ENFP"),
+        Err(slash::SlashError::RetiredCommand("personas"))
     );
-    assert!(slash::parse("/persona nope").is_err());
+    assert_eq!(
+        slash::parse("/persona nope"),
+        Err(slash::SlashError::RetiredCommand("persona"))
+    );
     state.push_message(MessageRole::User, "hello");
     state.push_message(MessageRole::Assistant, "world");
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -92,12 +99,7 @@ fn persona_is_durable_and_conversation_has_colored_dots_not_names() {
     let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
     assert!(!text.contains("you:"));
     assert!(!text.contains("zenpi:"));
-    assert!(
-        buffer
-            .content
-            .iter()
-            .any(|c| c.symbol() == "●" && c.fg == zenpi::persona::color("ENFP"))
-    );
+    assert!(buffer.content.iter().any(|c| c.symbol() == "●"));
 }
 
 #[test]
@@ -154,24 +156,6 @@ fn mouse_focus_tabs_and_split_drag_preserve_draft_and_layout() {
     state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 12, 1));
     assert_eq!(state.active_project(), "default");
     assert_eq!(state.input(), "draft");
-}
-
-#[test]
-fn selecting_persona_does_not_start_a_provider_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut agent = Agent::with_echo(SessionStore::open(dir.path().join("s.jsonl")).unwrap());
-    let mut state = TuiState::default();
-    for name in zenpi::persona::TYPES {
-        dispatch_slash_command(
-            SlashCommand::Persona {
-                name: Some(name.into()),
-            },
-            &mut state,
-            Some(&mut agent),
-        );
-        assert_eq!(agent.persona(), name);
-    }
-    assert!(agent.history().is_empty());
 }
 
 #[test]

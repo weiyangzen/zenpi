@@ -250,18 +250,6 @@ pub fn mutate(
             {
                 return Err(ErrorCode::Busy);
             }
-            let arch = pool.existing_arch_owner(project);
-            let arch_guard = arch
-                .as_ref()
-                .map(|owner| owner.try_lock().map_err(|_| ErrorCode::Busy))
-                .transpose()?;
-            if arch_guard.as_ref().is_some_and(|agent| {
-                agent.phase() == crate::core::AgentPhase::Running
-                    || agent.input_port().has_pending()
-                    || agent.input_port().is_preparing()
-            }) {
-                return Err(ErrorCode::Busy);
-            }
             let workers = pool.worker_handles(project);
             let mut worker_guards = Vec::new();
             for worker in &workers {

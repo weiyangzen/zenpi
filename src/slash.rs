@@ -61,119 +61,43 @@ pub enum SlashCommand {
         #[serde(default)]
         level: Option<String>,
     },
-    Persona {
-        name: Option<String>,
-    },
     /// Show command help, optionally narrowed to one command name.
-    Help {
-        topic: Option<String>,
-    },
-    /// Submit a b3ehive goal to the host's first-class goal owner.
-    Goal {
-        instruction: String,
-    },
-    /// Persist one validated Goal JSON document in the session's domain
-    /// store.  Keeping this as a distinct variant prevents an input such as
-    /// `putative migration` from being mistaken for a persistence request.
-    GoalPut {
-        path: String,
-    },
-    /// Propose a plan without pretending that it has been persisted or run.
-    Plan {
-        instruction: Option<String>,
-    },
+    Help { topic: Option<String> },
     /// Query the active model when omitted, or request a model change.
-    Model {
-        name: Option<String>,
-    },
+    Model { name: Option<String> },
     /// List the bounded model/profile catalog visible to the host.
     Models,
     /// Run redacted local configuration and runtime diagnostics.
     Doctor,
-    /// Operate on the first-class blueprint owner.
-    Blueprint {
-        action: BlueprintAction,
-    },
-    /// Read or transform a learning target through the first-class learn
-    /// owner.  An omitted target asks the host for the current learn status.
-    Learn {
-        target: Option<String>,
-    },
-    /// Persist one validated Learn JSON document in the session's domain
-    /// store.  The source file is read with a bounded, symlink-free reader by
-    /// the host; it is never sent to the provider.
-    LearnPut {
-        path: String,
-    },
-    /// Attach one existing repository-relative artifact as durable Learn
-    /// evidence. The host validates the path before touching the domain
-    /// store; submitting the same reference again is idempotent.
-    LearnEvidence {
-        id: String,
-        reference: String,
-    },
-    /// Import a bounded result manifest produced by an external Learn owner.
-    LearnImport {
-        id: String,
-        path: String,
-    },
-    /// Inspect a validated Learn checkpoint. This is deliberately a
-    /// read-only recovery projection until an external owner supplies a
-    /// worker; it never pretends to resume model execution locally.
-    LearnResume {
-        id: String,
-    },
     /// Display recent session entries.
-    History {
-        limit: Option<usize>,
-    },
+    History { limit: Option<usize> },
     /// Collect a bounded workspace/resource snapshot without contacting the
     /// provider. The optional path is resolved by the host.
-    Resources {
-        path: Option<String>,
-    },
+    Resources { path: Option<String> },
     /// Inspect or mutate the user-owned BentoBox layout. Layout commands are
     /// local control-plane messages and never become provider prompts.
-    Layout {
-        action: LayoutAction,
-    },
+    Layout { action: LayoutAction },
     /// Focus or change visibility of one BentoBox pane.
-    Pane {
-        action: PaneAction,
-    },
+    Pane { action: PaneAction },
     /// Switch the live TUI into or out of the Synergy shell (`freeform`,
     /// `preset [project|goal|learn|review|session]`, `dashboard`, or `off`).
-    Synergy {
-        action: SynergyAction,
-    },
+    Synergy { action: SynergyAction },
     /// Navigate the durable session owner. Parsing never touches the file
     /// system; hosts must execute supported actions explicitly.
-    Session {
-        action: SessionAction,
-    },
+    Session { action: SessionAction },
     /// Inspect or mutate the active session's durable mailbox. The mailbox
     /// owner remains the session host; parsing never opens a journal.
-    Mailbox {
-        action: MailboxAction,
-    },
+    Mailbox { action: MailboxAction },
     /// Replay or recover a bounded event suffix.
-    Resume {
-        sequence: Option<u64>,
-    },
+    Resume { sequence: Option<u64> },
     /// Inspect or explicitly resolve an uncertain operation without rerunning it.
-    Recovery {
-        action: RecoveryAction,
-    },
+    Recovery { action: RecoveryAction },
     /// Compact the current context through the host's context manager.
     Compact,
     /// Inspect a bounded file diff. The path remains workspace-relative data.
-    Diff {
-        path: Option<String>,
-    },
+    Diff { path: Option<String> },
     /// Attach a workspace-relative file to the next provider turn.
-    Attach {
-        path: String,
-    },
+    Attach { path: String },
     /// Resolve a pending side-effect approval.
     Approve {
         id: String,
@@ -186,38 +110,11 @@ pub enum SlashCommand {
     /// Ask the active request to stop.
     Cancel,
     /// Create, select, or close a top-level project workspace tab.
-    Project {
-        action: ProjectAction,
-    },
+    Project { action: ProjectAction },
     /// Leave the interactive host.
     Exit,
-    /// A command understood by the b3ehive runtime, but intentionally not
-    /// interpreted by zenpi's local core.
-    Compete {
-        args: Vec<String>,
-    },
-    Loop {
-        args: Vec<String>,
-    },
-    /// Sync one user requirement into the single-authority blueprint and queue
-    /// its execution. This is a host control-plane action; parsing only keeps
-    /// the raw requirement text.
-    Sync {
-        requirement: String,
-    },
     /// Operate on the active project's layer-2 worktree sub-tabs.
-    Worktree {
-        action: WorktreeAction,
-    },
-    /// Dispatch one bounded Blueprint/domain execution target to the external
-    /// execution owner.
-    Execute {
-        args: Vec<String>,
-    },
-    /// Dispatch an automatic research loop to the external owner.
-    Explore {
-        args: Vec<String>,
-    },
+    Worktree { action: WorktreeAction },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,47 +344,10 @@ pub enum ApproveDecision {
     Deny,
 }
 
-/// Operations supported by `/blueprint`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlueprintAction {
-    /// Show the active blueprint (the default for `/blueprint`).
-    Show,
-    /// Report checklist/worker progress.
-    Status,
-    /// Validate a blueprint file or the configured default.
-    Validate { path: Option<String> },
-    /// Persist one validated Blueprint JSON document in the session's domain
-    /// store.  This is deliberately an explicit path-based operation rather
-    /// than an arbitrary inline payload, keeping command framing bounded.
-    Put { path: String },
-    /// Ask the runtime host to execute one bounded blueprint target.
-    Run { target: String },
-    /// Queue one declarative task for an external b3ehive owner.
-    Handoff { target: String },
-    /// List durable queued external-worker claims without mutating state.
-    Handoffs,
-    /// Import a validated external worker result manifest for one receipt.
-    Import { target: String, path: String },
-    /// Freeze host authority and baseline before external worker file changes.
-    Prepare { target: String, path: String },
-    /// Run frozen host validators and accept one imported candidate.
-    Accept { target: String, claim: String },
-    /// Open a blueprint path in the host's resource view.
-    Open { path: String },
-}
-
 impl SlashCommand {
     /// Return the routing boundary for this command.
     pub const fn route(&self) -> SlashRoute {
-        match self {
-            Self::Compete { .. }
-            | Self::Loop { .. }
-            | Self::Sync { .. }
-            | Self::Execute { .. }
-            | Self::Explore { .. } => SlashRoute::Runtime,
-            _ => SlashRoute::Local,
-        }
+        SlashRoute::Local
     }
 
     /// Canonical command spelling, useful for status messages and telemetry.
@@ -496,20 +356,10 @@ impl SlashCommand {
             Self::Yolo { .. } => "yolo",
             Self::Approval { .. } => "approval",
             Self::Reasoning { .. } => "reasoning",
-            Self::Persona { .. } => "persona",
             Self::Help { .. } => "help",
-            Self::Goal { .. } => "goal",
-            Self::GoalPut { .. } => "goal",
-            Self::Plan { .. } => "plan",
             Self::Model { .. } => "model",
             Self::Models => "models",
             Self::Doctor => "doctor",
-            Self::Blueprint { .. } => "blueprint",
-            Self::Learn { .. } => "learn",
-            Self::LearnPut { .. } => "learn",
-            Self::LearnEvidence { .. } => "learn",
-            Self::LearnImport { .. } => "learn",
-            Self::LearnResume { .. } => "learn",
             Self::History { .. } => "history",
             Self::Resources { .. } => "resources",
             Self::Layout { .. } => "layout",
@@ -531,11 +381,6 @@ impl SlashCommand {
             Self::Cancel => "cancel",
             Self::Project { .. } => "project",
             Self::Exit => "exit",
-            Self::Compete { .. } => "compete",
-            Self::Loop { .. } => "loop",
-            Self::Sync { .. } => "sync",
-            Self::Execute { .. } => "execute",
-            Self::Explore { .. } => "explore",
             Self::Worktree { .. } => "worktree",
         }
     }
@@ -548,34 +393,21 @@ impl SlashCommand {
             Self::Yolo { .. }
                 | Self::Approval { .. }
                 | Self::Reasoning { .. }
-                | Self::Persona { .. }
-                | Self::Goal { .. }
-                | Self::GoalPut { .. }
-                | Self::Plan { .. }
                 | Self::Model { .. }
                 | Self::Models
                 | Self::Doctor
-                | Self::Blueprint { .. }
-                | Self::Learn { .. }
-                | Self::LearnPut { .. }
-                | Self::LearnEvidence { .. }
-                | Self::LearnImport { .. }
-                | Self::LearnResume { .. }
                 | Self::Layout { .. }
                 | Self::Pane { .. }
                 | Self::Synergy { .. }
                 | Self::Session { .. }
                 | Self::Mailbox { .. }
                 | Self::Recovery { .. }
-                | Self::Sync { .. }
-                | Self::Execute { .. }
-                | Self::Explore { .. }
                 | Self::Worktree { .. }
                 | Self::Project { .. }
         )
     }
 
-    /// Whether execution must be handed to the b3ehive runtime.
+    /// Whether execution must be handed to an external runtime.
     pub const fn is_runtime(&self) -> bool {
         matches!(self.route(), SlashRoute::Runtime)
     }
@@ -594,13 +426,68 @@ pub struct SlashCommandSpec {
 
 const NO_ALIASES: &[&str] = &[];
 const HELP_ALIASES: &[&str] = &["?"];
-const BLUEPRINT_ALIASES: &[&str] = &["bp"];
 const SESSION_ALIASES: &[&str] = &["sessions", "agents"];
 const EXIT_ALIASES: &[&str] = &["quit", "q"];
 
-/// Commands exposed by the current control plane.  `compete` and `loop` are
-/// deliberately listed so clients can complete them, while their route keeps
-/// execution in the b3ehive runtime rather than the local agent core.
+/// Retired slash commands and aliases kept reserved so invoking them returns
+/// a deterministic retired-command error and never falls through to a skill,
+/// prompt template, or LLM turn.
+pub const RETIRED_COMMANDS: &[&str] = &[
+    "persona",
+    "personas",
+    "goal",
+    "plan",
+    "blueprint",
+    "bp",
+    "learn",
+    "compete",
+    "loop",
+    "addloop",
+    "sync",
+    "execute",
+    "explore",
+];
+
+/// Return the canonical retired command spelling if `name` (with optional
+/// leading `/`) was retired in zenpi v0.3.
+pub fn retired_command(name: &str) -> Option<&'static str> {
+    let name = name.trim().strip_prefix('/').unwrap_or(name.trim());
+    RETIRED_COMMANDS
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+/// Preserve historical `request_fingerprint` normalization in headless replay
+/// for committed runtime-intent requests (`/compete`, `/loop`, `/addloop`,
+/// `/sync <req>`, `/execute`, `/explore`).
+pub fn is_historical_runtime_intent(input: &str) -> bool {
+    if input.trim().is_empty() || input.len() > MAX_SLASH_INPUT_BYTES {
+        return false;
+    }
+    let trimmed = input.trim_start_matches(char::is_whitespace);
+    if !trimmed.starts_with('/') || validate_controls(trimmed).is_err() {
+        return false;
+    }
+    let body = trimmed[1..].trim();
+    if body.is_empty() {
+        return false;
+    }
+    let Ok(tokens) = tokenize(body) else {
+        return false;
+    };
+    let Some(command) = tokens.first() else {
+        return false;
+    };
+    let args = &tokens[1..];
+    match command.to_ascii_lowercase().as_str() {
+        "compete" | "loop" | "addloop" | "execute" | "explore" => true,
+        "sync" => !args.join(" ").trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Commands exposed by the current control plane.
 pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "new",
@@ -631,13 +518,6 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         summary: "show or select the model reasoning effort for the next request",
     },
     SlashCommandSpec {
-        name: "persona",
-        aliases: &["personas"],
-        route: SlashRoute::Local,
-        usage: "/persona [MBTI]",
-        summary: "conversation style",
-    },
-    SlashCommandSpec {
         name: "project",
         aliases: NO_ALIASES,
         route: SlashRoute::Local,
@@ -650,20 +530,6 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         route: SlashRoute::Local,
         usage: "/help [command]",
         summary: "show slash-command help",
-    },
-    SlashCommandSpec {
-        name: "goal",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Local,
-        usage: "/goal [show|list|status|run GOAL_ID [STEPS|until]|daemon|daemon-status|daemon-stop|explore PLAN|resume|cancel|transition|create GOAL_ID BLUEPRINT[@VERSION]] [STATE] | /goal put <json-path>",
-        summary: "inspect, execute, retry, cancel, or persist a bounded b3ehive goal",
-    },
-    SlashCommandSpec {
-        name: "plan",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Local,
-        usage: "/plan [instruction]",
-        summary: "propose a plan for the first-class blueprint owner",
     },
     SlashCommandSpec {
         name: "model",
@@ -685,20 +551,6 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         route: SlashRoute::Local,
         usage: "/doctor",
         summary: "run redacted configuration and runtime diagnostics",
-    },
-    SlashCommandSpec {
-        name: "blueprint",
-        aliases: BLUEPRINT_ALIASES,
-        route: SlashRoute::Local,
-        usage: "/blueprint [show|status|validate|put|run|handoff|handoffs|import|open]",
-        summary: "inspect and control the first-class blueprint",
-    },
-    SlashCommandSpec {
-        name: "learn",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Local,
-        usage: "/learn [show] | /learn put <json-path> | /learn evidence <id> <ref> | /learn import <id> <manifest> | /learn resume <id>",
-        summary: "inspect, evidence, or validate a first-class learn target",
     },
     SlashCommandSpec {
         name: "history",
@@ -820,41 +672,6 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         summary: "leave the interactive session",
     },
     SlashCommandSpec {
-        name: "compete",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Runtime,
-        usage: "/compete [submit] <task...> | /compete status",
-        summary: "persist a bounded request for an external competition owner",
-    },
-    SlashCommandSpec {
-        name: "loop",
-        aliases: &["addloop"],
-        route: SlashRoute::Runtime,
-        usage: "/loop (/addloop) [start] <task...> | /loop status",
-        summary: "persist a bounded request for an external loop owner",
-    },
-    SlashCommandSpec {
-        name: "sync",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Runtime,
-        usage: "/sync <requirement...>",
-        summary: "sync a requirement into the single-authority blueprint and queue its execution",
-    },
-    SlashCommandSpec {
-        name: "execute",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Runtime,
-        usage: "/execute [start] <blueprint-target...> | /execute status",
-        summary: "dispatch a bounded Blueprint/domain execution target to an external owner",
-    },
-    SlashCommandSpec {
-        name: "explore",
-        aliases: NO_ALIASES,
-        route: SlashRoute::Runtime,
-        usage: "/explore [start] <research-question...> | /explore status",
-        summary: "dispatch an automatic research loop to an external owner",
-    },
-    SlashCommandSpec {
         name: "worktree",
         aliases: &["wt", "subtab"],
         route: SlashRoute::Local,
@@ -955,16 +772,14 @@ pub enum SlashError {
     TrailingEscape,
     #[error("unknown slash command `/{0}`; type /help")]
     UnknownCommand(String),
+    #[error("slash command `/{0}` is retired and no longer supported; type /help")]
+    RetiredCommand(&'static str),
     #[error("/{command} requires an argument")]
     MissingArgument { command: &'static str },
     #[error("/{command} received an unexpected argument")]
     UnexpectedArgument { command: &'static str },
     #[error("/{command} is a session control that this host does not support")]
     HostControl { command: &'static str },
-    #[error("/learn {action} requires a learn id and repository-relative reference")]
-    MissingLearnArgument { action: &'static str },
-    #[error("/learn {action} received an unexpected argument")]
-    UnexpectedLearnArgument { action: &'static str },
     #[error("/history count must be a positive integer")]
     InvalidHistoryLimit,
     #[error("/resume sequence must be a non-negative integer")]
@@ -993,8 +808,6 @@ pub enum SlashError {
     MissingSessionGcConfirmation,
     #[error("/approve decision must be once, always, or deny")]
     InvalidApproveDecision,
-    #[error("/blueprint has unknown action `/{action}`")]
-    UnknownBlueprintAction { action: String },
     #[error("/layout has unknown action `/{action}`")]
     UnknownLayoutAction { action: String },
     #[error("/layout {action} requires a tab name")]
@@ -1033,13 +846,14 @@ pub enum InputRoute {
 
 /// Resource candidates are resolved by the Agent against its admitted snapshot.
 /// This is not permission to submit unknown slash text to a provider. Built-in
-/// names and aliases remain reserved, including malformed built-in arguments.
+/// and retired command names and aliases remain reserved, including malformed
+/// arguments, so retired commands never fall through to a skill or template.
 pub fn resource_input_candidate(input: &str) -> bool {
     let Some(body) = input.strip_prefix('/') else {
         return false;
     };
     let name = body.split_whitespace().next().unwrap_or("");
-    !name.is_empty() && spec(name).is_none()
+    !name.is_empty() && spec(name).is_none() && retired_command(name).is_none()
 }
 
 pub fn resource_control(input: &str) -> Option<&'static str> {
@@ -1161,6 +975,9 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
     let command = tokens.first().ok_or(SlashError::Empty)?;
     let command_lower = command.to_ascii_lowercase();
     let args = &tokens[1..];
+    if let Some(retired) = retired_command(&command_lower) {
+        return Err(SlashError::RetiredCommand(retired));
+    }
     let spec = spec_exact(&command_lower)
         .ok_or_else(|| SlashError::UnknownCommand(command_lower.clone()))?;
     let parsed = match spec.name {
@@ -1172,10 +989,6 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
                 topic: args.first().cloned(),
             }
         }
-        "goal" => parse_goal(args)?,
-        "plan" => SlashCommand::Plan {
-            instruction: optional_join(args),
-        },
         "model" => {
             if args.len() > 1 {
                 return Err(SlashError::UnexpectedArgument { command: "model" });
@@ -1186,10 +999,6 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
         }
         "models" => unit_command(args, "models", SlashCommand::Models)?,
         "doctor" => unit_command(args, "doctor", SlashCommand::Doctor)?,
-        "blueprint" => SlashCommand::Blueprint {
-            action: parse_blueprint(args)?,
-        },
-        "learn" => parse_learn(args)?,
         "history" => {
             if args.len() > 1 {
                 return Err(SlashError::UnexpectedArgument { command: "history" });
@@ -1278,21 +1087,6 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
                     }
                 }
                 _ => return Err(SlashError::InvalidRecoveryAction),
-            },
-        },
-        "persona" => SlashCommand::Persona {
-            name: match args {
-                [] => None,
-                [value] => Some(
-                    crate::persona::normalize(value)
-                        .ok_or_else(|| SlashError::UnknownCommand(format!("persona {value}")))?
-                        .into(),
-                ),
-                _ => {
-                    return Err(SlashError::UnknownCommand(
-                        "persona expects one MBTI type".into(),
-                    ));
-                }
             },
         },
         "project" => match args {
@@ -1439,28 +1233,9 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
         "clear" => unit_command(args, "clear", SlashCommand::Clear)?,
         "cancel" => unit_command(args, "cancel", SlashCommand::Cancel)?,
         "exit" => unit_command(args, "exit", SlashCommand::Exit)?,
-        "compete" => SlashCommand::Compete {
-            args: args.to_vec(),
-        },
-        "loop" => SlashCommand::Loop {
-            args: args.to_vec(),
-        },
-        "execute" => SlashCommand::Execute {
-            args: args.to_vec(),
-        },
-        "explore" => SlashCommand::Explore {
-            args: args.to_vec(),
-        },
         "worktree" => SlashCommand::Worktree {
             action: parse_worktree(args)?,
         },
-        "sync" => {
-            let requirement = args.join(" ");
-            if requirement.trim().is_empty() {
-                return Err(SlashError::MissingArgument { command: "sync" });
-            }
-            SlashCommand::Sync { requirement }
-        }
         other => return Err(SlashError::UnknownCommand(other.to_owned())),
     };
     Ok(Some(parsed))
@@ -1489,17 +1264,12 @@ pub fn help(topic: Option<&str>) -> Option<String> {
     match topic {
         Some(topic) => {
             let spec = spec(topic)?;
-            let suffix = (topic.eq_ignore_ascii_case("goal"))
-                .then_some(format!("\n{}", parity_note()))
-                .unwrap_or_default();
-            Some(
-                format!(
-                    "{} - {}\n{}",
-                    spec.usage,
-                    spec.summary,
-                    route_label(spec.route)
-                ) + &suffix,
-            )
+            Some(format!(
+                "{} - {}\n{}",
+                spec.usage,
+                spec.summary,
+                route_label(spec.route)
+            ))
         }
         None => Some(
             COMMAND_SPECS
@@ -1511,17 +1281,10 @@ pub fn help(topic: Option<&str>) -> Option<String> {
     }
 }
 
-/// Codex-compatible command aliases exposed by zenpi.  These are intentionally
-/// explicit so `/goal` remains a local b3ehive projection rather than implying
-/// parity with an internal Codex implementation.
-pub fn parity_note() -> &'static str {
-    "Zenpi /goal manages a bounded b3ehive goal; Codex /goal is a separate host primitive. Use /help goal for Zenpi semantics."
-}
-
 const fn route_label(route: SlashRoute) -> &'static str {
     match route {
         SlashRoute::Local => "route: local",
-        SlashRoute::Runtime => "route: b3ehive runtime",
+        SlashRoute::Runtime => "route: runtime",
     }
 }
 
@@ -1533,18 +1296,6 @@ fn validate_controls(input: &str) -> Result<(), SlashError> {
         return Err(SlashError::ControlCharacter);
     }
     Ok(())
-}
-
-fn required_join(args: &[String], command: &'static str) -> Result<String, SlashError> {
-    let value = optional_join(args).unwrap_or_default();
-    if value.trim().is_empty() {
-        return Err(SlashError::MissingArgument { command });
-    }
-    Ok(value)
-}
-
-fn optional_join(args: &[String]) -> Option<String> {
-    (!args.is_empty()).then(|| args.join(" "))
 }
 
 fn unit_command(
@@ -1702,214 +1453,6 @@ fn parse_pane_name(value: &str) -> Result<PaneId, SlashError> {
         _ => return Err(SlashError::UnknownPane(value.to_owned())),
     };
     Ok(pane)
-}
-
-fn parse_blueprint(args: &[String]) -> Result<BlueprintAction, SlashError> {
-    let Some(action) = args.first() else {
-        return Ok(BlueprintAction::Show);
-    };
-    let action_lower = action.to_ascii_lowercase();
-    match action_lower.as_str() {
-        "show" | "list" => {
-            if args.len() > 1 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Show)
-        }
-        "status" => {
-            if args.len() > 1 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Status)
-        }
-        "validate" => {
-            if args.len() > 2 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Validate {
-                path: args.get(1).cloned(),
-            })
-        }
-        "run" => {
-            if args.len() < 2 {
-                return Err(SlashError::MissingArgument {
-                    command: "blueprint run",
-                });
-            }
-            if args.len() > 2 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Run {
-                target: args[1].clone(),
-            })
-        }
-        "handoff" => {
-            if args.len() < 2 {
-                return Err(SlashError::MissingArgument {
-                    command: "blueprint handoff",
-                });
-            }
-            if args.len() > 2 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Handoff {
-                target: args[1].clone(),
-            })
-        }
-        "handoffs" | "queue" => {
-            if args.len() > 1 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Handoffs)
-        }
-        "prepare" | "accept" => {
-            if args.len() != 3 {
-                return Err(SlashError::MissingArgument {
-                    command: "blueprint prepare <target> <request-file> | blueprint accept <target> <claim-digest>",
-                });
-            }
-            if action_lower == "prepare" {
-                Ok(BlueprintAction::Prepare {
-                    target: args[1].clone(),
-                    path: args[2].clone(),
-                })
-            } else {
-                Ok(BlueprintAction::Accept {
-                    target: args[1].clone(),
-                    claim: args[2].clone(),
-                })
-            }
-        }
-        "import" => {
-            if args.len() < 3 {
-                return Err(SlashError::MissingArgument {
-                    command: "blueprint import",
-                });
-            }
-            if args.len() > 3 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Import {
-                target: args[1].clone(),
-                path: args[2].clone(),
-            })
-        }
-        "open" => {
-            if args.len() < 2 {
-                return Err(SlashError::MissingArgument {
-                    command: "blueprint open",
-                });
-            }
-            if args.len() > 2 {
-                return Err(SlashError::UnexpectedArgument {
-                    command: "blueprint",
-                });
-            }
-            Ok(BlueprintAction::Open {
-                path: args[1].clone(),
-            })
-        }
-        "put" => Ok(BlueprintAction::Put {
-            path: required_domain_path(args, "blueprint put")?,
-        }),
-        _ => Err(SlashError::UnknownBlueprintAction {
-            action: action.clone(),
-        }),
-    }
-}
-
-fn parse_goal(args: &[String]) -> Result<SlashCommand, SlashError> {
-    let Some(action) = args.first() else {
-        return Err(SlashError::MissingArgument { command: "goal" });
-    };
-    if action.eq_ignore_ascii_case("put") {
-        return Ok(SlashCommand::GoalPut {
-            path: required_domain_path(args, "goal put")?,
-        });
-    }
-    Ok(SlashCommand::Goal {
-        instruction: required_join(args, "goal")?,
-    })
-}
-
-fn parse_learn(args: &[String]) -> Result<SlashCommand, SlashError> {
-    let Some(action) = args.first() else {
-        return Ok(SlashCommand::Learn { target: None });
-    };
-    if action.eq_ignore_ascii_case("put") {
-        return Ok(SlashCommand::LearnPut {
-            path: required_domain_path(args, "learn put")?,
-        });
-    }
-    if action.eq_ignore_ascii_case("evidence") {
-        if args.len() < 3 {
-            return Err(SlashError::MissingLearnArgument { action: "evidence" });
-        }
-        if args.len() > 3 {
-            return Err(SlashError::UnexpectedLearnArgument { action: "evidence" });
-        }
-        if args[1].trim().is_empty() || args[2].trim().is_empty() {
-            return Err(SlashError::MissingLearnArgument { action: "evidence" });
-        }
-        return Ok(SlashCommand::LearnEvidence {
-            id: args[1].clone(),
-            reference: args[2].clone(),
-        });
-    }
-    if action.eq_ignore_ascii_case("import") {
-        if args.len() != 3 || args[1].trim().is_empty() || args[2].trim().is_empty() {
-            return Err(SlashError::MissingLearnArgument { action: "import" });
-        }
-        return Ok(SlashCommand::LearnImport {
-            id: args[1].clone(),
-            path: args[2].clone(),
-        });
-    }
-    if action.eq_ignore_ascii_case("resume") {
-        if args.len() < 2 {
-            return Err(SlashError::MissingLearnArgument { action: "resume" });
-        }
-        if args.len() > 2 {
-            return Err(SlashError::UnexpectedLearnArgument { action: "resume" });
-        }
-        if args[1].trim().is_empty() {
-            return Err(SlashError::MissingLearnArgument { action: "resume" });
-        }
-        return Ok(SlashCommand::LearnResume {
-            id: args[1].clone(),
-        });
-    }
-    Ok(SlashCommand::Learn {
-        target: optional_join(args),
-    })
-}
-
-fn required_domain_path(args: &[String], command: &'static str) -> Result<String, SlashError> {
-    if args.len() < 2 {
-        return Err(SlashError::MissingArgument { command });
-    }
-    if args.len() > 2 {
-        return Err(SlashError::UnexpectedArgument { command });
-    }
-    let path = &args[1];
-    if path.trim().is_empty() {
-        return Err(SlashError::MissingArgument { command });
-    }
-    Ok(path.clone())
 }
 
 fn parse_session(args: &[String]) -> Result<SessionAction, SlashError> {
@@ -2449,56 +1992,52 @@ pub fn input_queue_control(
     })())
 }
 
-/// These host controls run in the existing cancellable resource job lane.
-pub fn external_evidence_control(input: &str) -> bool {
-    matches!(
-        parse(input),
-        Ok(Some(SlashCommand::Blueprint {
-            action: BlueprintAction::Prepare { .. } | BlueprintAction::Accept { .. }
-        }))
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ordinary_text_is_not_a_command() {
-        assert_eq!(parse("explain /goal syntax").unwrap(), None);
+        assert_eq!(parse("explain /status syntax").unwrap(), None);
     }
 
     #[test]
-    fn first_class_commands_have_local_route() {
-        assert_eq!(
-            parse("/goal ship it").unwrap().unwrap().route(),
-            SlashRoute::Local
-        );
-        assert_eq!(
-            parse("/blueprint status").unwrap().unwrap().route(),
-            SlashRoute::Local
-        );
-        assert_eq!(
-            parse("/learn src/core.rs").unwrap().unwrap().route(),
-            SlashRoute::Local
-        );
-    }
-
-    #[test]
-    fn runtime_commands_are_not_executed_locally() {
-        let command = parse("/compete --workers 2").unwrap().unwrap();
-        assert_eq!(command.route(), SlashRoute::Runtime);
-        assert_eq!(command.name(), "compete");
+    fn retired_commands_return_deterministic_error_and_never_fall_through() {
+        for name in RETIRED_COMMANDS {
+            let input = format!("/{name} arg1");
+            assert_eq!(
+                parse(&input).unwrap_err(),
+                SlashError::RetiredCommand(name),
+                "expected RetiredCommand for {input}"
+            );
+            assert!(
+                !resource_input_candidate(&input),
+                "retired command {input} must not be a resource candidate"
+            );
+            assert!(
+                spec(name).is_none(),
+                "retired command {name} must not appear in COMMAND_SPECS"
+            );
+        }
+        assert!(is_historical_runtime_intent("/compete --workers 2"));
+        assert!(is_historical_runtime_intent("/addloop start audit"));
+        assert!(is_historical_runtime_intent("/sync add feature"));
+        assert!(!is_historical_runtime_intent("/sync"));
+        assert!(!is_historical_runtime_intent("/status"));
     }
 
     #[test]
     fn quotes_and_escapes_are_decoded_without_shell_expansion() {
         assert_eq!(
-            parse(r#"/goal "read my file" path\ with\ spaces"#)
-                .unwrap()
-                .unwrap(),
-            SlashCommand::Goal {
-                instruction: "read my file path with spaces".into()
+            parse(r#"/attach "path with spaces""#).unwrap().unwrap(),
+            SlashCommand::Attach {
+                path: "path with spaces".into()
+            }
+        );
+        assert_eq!(
+            parse(r#"/attach path\ with\ spaces"#).unwrap().unwrap(),
+            SlashCommand::Attach {
+                path: "path with spaces".into()
             }
         );
     }
