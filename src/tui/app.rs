@@ -268,7 +268,7 @@ pub(crate) struct TuiScheduledInput {
     pub interrupted: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ModelCatalogView {
     pub entries: Vec<crate::providers::registry::ModelDescriptor>,
     pub active: Option<crate::providers::registry::ModelDescriptor>,
@@ -310,7 +310,7 @@ pub struct TuiState {
     pub(crate) session_snapshot: Option<SessionPaneSnapshot>,
     pub(crate) session_name: Option<String>,
     pub(crate) project_approvals: BTreeMap<String, Vec<ApprovalRequest>>,
-    pub(crate) last_approval_feedback: Option<String>,
+    pub(crate) last_approval_feedback: Option<(String, String)>,
     pub(crate) queued_inputs: Vec<QueuedInput>,
     pub(crate) scheduled_inputs: Vec<TuiScheduledInput>,
     pub(crate) model_catalog: ModelCatalogView,
@@ -370,6 +370,9 @@ impl TuiState {
         let mut workspace_layouts = BTreeMap::new();
         workspace_layouts.insert(TabId::Project, workspace_layout.clone());
 
+        let mut transcript = TranscriptState::new();
+        transcript.set_max_messages(max_messages.max(1));
+
         Self {
             shell,
             rail: RailState {
@@ -378,7 +381,7 @@ impl TuiState {
             },
             navigator: None,
             panes,
-            transcript: TranscriptState::new(),
+            transcript,
             composer: ComposerState::new("default"),
             palette: PaletteState::new(),
             approvals: ApprovalInspectorState::new(),
@@ -394,7 +397,7 @@ impl TuiState {
             approval_modal_open: false,
             dirty: true,
             messages: VecDeque::new(),
-            max_messages: max_messages.max(16),
+            max_messages: max_messages.max(1),
             busy: false,
             busy_since: None,
             status: "Ready".into(),
@@ -449,14 +452,40 @@ impl TuiState {
             Event::Key(key) => crate::tui::keys::handle_key(self, key),
             Event::Mouse(mouse) => crate::tui::mouse::handle_mouse(self, mouse),
             Event::Paste(text) => {
+                if self.navigator.is_some() {
+                    if let Some(nav) = self.navigator.as_mut() {
+                        for ch in crate::tui::composer::sanitize_composer_text(&text)
+                            .replace('\n', " ")
+                            .chars()
+                        {
+                            let _ = nav.handle_key(crossterm::event::KeyEvent::new(
+                                crossterm::event::KeyCode::Char(ch),
+                                crossterm::event::KeyModifiers::NONE,
+                            ));
+                        }
+                    }
+                    self.dirty = true;
+                    return TuiAction::Redraw;
+                }
+                if self.composer.is_searching_history() {
+                    self.composer.paste_into_search(&text);
+                    self.dirty = true;
+                    return TuiAction::Redraw;
+                }
                 if self.focused_live_pane_kind() == LivePaneKind::PtyShell
                     && let Some(shell) = self.pty_shell.as_mut()
                 {
                     shell.write_input(text.as_bytes());
                     self.push_effect(TuiEffect::WritePty(text.into_bytes()));
                 } else {
-                    let _ = self.composer.insert_paste(&text);
-                    self.sync_palette_from_composer();
+                    match self.composer.try_insert_paste(&text) {
+                        Ok(_) => {
+                            self.draft_epoch = self.draft_epoch.saturating_add(1);
+                            self.workspace.checkpoint_dirty = true;
+                            self.palette.close();
+                        }
+                        Err(msg) => self.set_status(msg),
+                    }
                 }
                 self.dirty = true;
                 TuiAction::Redraw
@@ -719,6 +748,10 @@ impl TuiState {
     }
 
     pub fn sync_palette_from_composer(&mut self) {
+        if self.composer.is_searching_history() {
+            self.palette.close();
+            return;
+        }
         if let Some(s) = self.composer.active_slash_trigger() {
             self.palette.open_slash(s.query);
         } else if let Some(a) = self.composer.active_at_trigger() {
@@ -824,21 +857,18 @@ impl TuiState {
         role: MessageRole,
         content: impl Into<String>,
     ) {
+        if self.streaming_job_id != Some(job_id) {
+            return;
+        }
         let final_text = bound_text(content.into());
-        if self.streaming_job_id == Some(job_id) && self.streaming_role == Some(role) {
+        if self.streaming_role == Some(role) {
             if let Some(last) = self.messages.back_mut()
                 && last.role == role
             {
                 last.text = final_text.clone();
             }
-            if let Some(last_t) = self.transcript.messages().last()
-                && last_t.role == role.to_transcript_role()
-                && last_t.body != final_text
-            {
-                let _ = self
-                    .transcript
-                    .push_message(role.to_transcript_role(), final_text);
-            }
+            self.transcript
+                .finalize_last(role.to_transcript_role(), final_text);
         } else {
             self.push_message(role, final_text);
         }
@@ -875,8 +905,25 @@ impl TuiState {
                 };
                 self.tool_call_finished(call_id, st);
             }
+            ViewEventKind::Usage {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+            } => {
+                self.usage = Some(Usage {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    total_tokens: *total_tokens,
+                    ..Usage::default()
+                });
+                self.dirty = true;
+            }
+            ViewEventKind::TurnCancelled { .. } | ViewEventKind::TurnCompleted { .. } => {
+                self.clear_activity_approvals();
+            }
             ViewEventKind::TurnFailed { message, .. } => {
-                self.push_message(MessageRole::Error, message)
+                self.clear_activity_approvals();
+                self.push_message(MessageRole::Error, message);
             }
             ViewEventKind::Warning { message } => self.push_message(MessageRole::System, message),
             _ => {}
@@ -909,9 +956,26 @@ impl TuiState {
     }
 
     pub fn tool_call_started(&mut self, call_id: impl AsRef<str>, name: impl AsRef<str>) {
+        let (cid, tname) = (call_id.as_ref().to_owned(), name.as_ref().to_owned());
+        self.streaming_role = None;
+        let label = format!("{tname} [running]");
+        if let Some(existing) =
+            self.messages.iter_mut().rev().find(|m| {
+                m.role == MessageRole::Tool && m.block_id.as_deref() == Some(cid.as_str())
+            })
+        {
+            existing.text = label;
+        } else {
+            let mut msg = TuiMessage::new(MessageRole::Tool, label);
+            msg.block_id = Some(cid.clone());
+            self.messages.push_back(msg);
+            while self.messages.len() > self.max_messages {
+                self.messages.pop_front();
+            }
+        }
         let _ = self.transcript.push_tool_card(ToolCard {
-            call_id: call_id.as_ref().to_owned(),
-            tool_name: name.as_ref().to_owned(),
+            call_id: cid,
+            tool_name: tname,
             target: String::new(),
             status: ToolCardStatus::Running,
             output: String::new(),
@@ -920,9 +984,29 @@ impl TuiState {
     }
 
     pub fn tool_call_finished(&mut self, call_id: impl AsRef<str>, status: ToolRunStatus) {
+        let cid = call_id.as_ref();
+        let tag = match status {
+            ToolRunStatus::Running => "[running]",
+            ToolRunStatus::Succeeded => "[ok]",
+            ToolRunStatus::Failed => "[failed]",
+            ToolRunStatus::Cancelled => "[cancelled]",
+        };
+        if let Some(existing) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == MessageRole::Tool && m.block_id.as_deref() == Some(cid))
+        {
+            let name = existing
+                .text
+                .split_once(" [")
+                .map_or(existing.text.as_str(), |(n, _)| n)
+                .to_owned();
+            existing.text = format!("{name} {tag}");
+        }
         let _ = self
             .transcript
-            .update_tool_card(call_id.as_ref(), status.to_card_status(), None);
+            .update_tool_card(cid, status.to_card_status(), None);
         self.dirty = true;
     }
 
@@ -993,10 +1077,11 @@ impl TuiState {
         self.composer.cursor_byte()
     }
     pub fn set_input(&mut self, input: impl Into<String>) {
-        let text = input.into();
-        let len = self.composer.text().len();
-        self.composer.apply_completion(0, len, &text);
+        let text = crate::tui::composer::sanitize_composer_text(&input.into());
+        let cursor = text.len();
+        self.composer.set_text_and_cursor(text, cursor);
         self.draft_epoch = self.draft_epoch.saturating_add(1);
+        self.workspace.checkpoint_dirty = true;
         self.sync_palette_from_composer();
         self.dirty = true;
     }
@@ -1101,18 +1186,21 @@ impl TuiState {
         agent: &crate::core::Agent,
     ) -> Result<(), crate::core::AgentError> {
         let status = agent.model_status()?;
-        self.model_catalog.entries =
-            serde_json::from_value(status["catalog"].clone()).unwrap_or_default();
-        self.model_catalog.active = serde_json::from_value(status["active"].clone()).ok();
-        self.model_catalog.reasoning_supported =
-            status["capabilities"]["reasoning"].as_bool() == Some(true);
-        self.model_catalog.effort = agent.reasoning_effort().map(str::to_owned);
-        if let Some(active) = &self.model_catalog.active
-            && !self.model_catalog.entries.iter().any(|m| m.id == active.id)
+        let mut next = ModelCatalogView {
+            entries: serde_json::from_value(status["catalog"].clone()).unwrap_or_default(),
+            active: serde_json::from_value(status["active"].clone()).ok(),
+            reasoning_supported: status["capabilities"]["reasoning"].as_bool() == Some(true),
+            effort: agent.reasoning_effort().map(str::to_owned),
+        };
+        if let Some(active) = &next.active
+            && !next.entries.iter().any(|m| m.id == active.id)
         {
-            self.model_catalog.entries.push(active.clone());
+            next.entries.push(active.clone());
         }
-        self.dirty = true;
+        if next != self.model_catalog {
+            self.model_catalog = next;
+            self.dirty = true;
+        }
         Ok(())
     }
 
@@ -1182,14 +1270,25 @@ impl TuiState {
     }
 
     pub fn present_approval_for(&mut self, project: String, request: ApprovalRequest) {
+        if request.validate().is_err() {
+            return;
+        }
         let item = ApprovalItem::from_request(&request, Some(project.clone()));
         let list = self.project_approvals.entry(project.clone()).or_default();
-        if !list.iter().any(|r| r.request_id == request.request_id) {
-            list.push(request);
+        let dup = list.iter().any(|r| {
+            r.request_id == request.request_id
+                && r.turn_id == request.turn_id
+                && r.call_id == request.call_id
+        });
+        if dup || list.len() >= 128 {
+            return;
         }
+        list.push(request);
         if project == self.active_project() {
             self.approvals.push_item(item);
-            self.approval_modal_open = true;
+            if self.navigator.is_none() {
+                self.approval_modal_open = true;
+            }
         }
         self.refresh_background_approval_count();
         self.dirty = true;

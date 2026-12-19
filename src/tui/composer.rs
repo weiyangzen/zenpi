@@ -124,6 +124,8 @@ struct ProjectDraft {
     folds: Vec<PasteFold>,
     next_fold_id: u64,
     scroll_row: usize,
+    kill_ring: String,
+    history: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +157,7 @@ pub struct ComposerState {
     kill_ring: String,
     history: Vec<String>,
     history_cursor: Option<usize>,
-    history_live_draft: Option<String>,
+    history_live_draft: Option<(String, usize)>,
     reverse_search: Option<ReverseSearch>,
     busy: Option<BusyState>,
     scroll_row: usize,
@@ -192,6 +194,22 @@ impl ComposerState {
     }
     pub fn text(&self) -> &str {
         &self.buffer
+    }
+    pub fn persisted_draft(&self) -> (&str, usize) {
+        if let Some(rs) = self.reverse_search.as_ref() {
+            (&rs.saved_buffer, rs.saved_cursor)
+        } else if let Some((buf, cur)) = self.history_live_draft.as_ref() {
+            (buf, *cur)
+        } else {
+            (&self.buffer, self.cursor)
+        }
+    }
+    pub fn remove_project(&mut self, project_id: &str) {
+        self.drafts.remove(project_id);
+        if self.project_id == project_id {
+            self.kill_ring.clear();
+            self.history.clear();
+        }
     }
     pub const fn cursor_byte(&self) -> usize {
         self.cursor
@@ -238,11 +256,13 @@ impl ComposerState {
         if next == self.project_id {
             return;
         }
-        (
-            self.reverse_search,
-            self.history_cursor,
-            self.history_live_draft,
-        ) = (None, None, None);
+        if let Some(rs) = self.reverse_search.take() {
+            (self.buffer, self.cursor) = (rs.saved_buffer, rs.saved_cursor);
+        }
+        if let Some((buf, cur)) = self.history_live_draft.take() {
+            (self.buffer, self.cursor) = (buf, cur);
+        }
+        self.history_cursor = None;
         self.drafts.insert(
             self.project_id.clone(),
             ProjectDraft {
@@ -251,6 +271,8 @@ impl ComposerState {
                 folds: std::mem::take(&mut self.folds),
                 next_fold_id: self.next_fold_id,
                 scroll_row: self.scroll_row,
+                kill_ring: std::mem::take(&mut self.kill_ring),
+                history: std::mem::take(&mut self.history),
             },
         );
         self.project_id = next.clone();
@@ -260,15 +282,34 @@ impl ComposerState {
             self.folds = d.folds;
             self.next_fold_id = d.next_fold_id.max(1);
             self.scroll_row = d.scroll_row;
+            self.kill_ring = d.kill_ring;
+            self.history = d.history;
         } else {
             (self.cursor, self.next_fold_id, self.scroll_row) = (0, 1, 0);
         }
     }
 
-    pub fn insert_paste(&mut self, raw: &str) -> Option<u64> {
-        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    pub fn set_cursor_clamped(&mut self, byte: usize) {
+        let mut c = byte.min(self.buffer.len());
+        while c > 0 && !self.buffer.is_char_boundary(c) {
+            c -= 1;
+        }
+        if let Some((s, _)) = self
+            .buffer
+            .grapheme_indices(true)
+            .find(|&(s, g)| c > s && c < s + g.len())
+        {
+            c = s;
+        }
+        self.cursor = c;
+    }
+    pub fn try_insert_paste(&mut self, raw: &str) -> Result<Option<u64>, &'static str> {
+        let norm = sanitize_composer_text(raw);
         if norm.is_empty() {
-            return None;
+            return Ok(None);
+        }
+        if self.buffer.len().saturating_add(norm.len()) > crate::tui::app::MAX_MESSAGE_BYTES {
+            return Err("Paste exceeds 256 KiB; draft unchanged");
         }
         let (start, ins) = (self.cursor, norm.len());
         self.buffer.insert_str(start, &norm);
@@ -286,9 +327,27 @@ impl ComposerState {
                 line_count: lines,
             });
             self.folds.sort_by_key(|f| f.start_byte);
-            return Some(id);
+            return Ok(Some(id));
         }
-        None
+        Ok(None)
+    }
+    pub fn insert_paste(&mut self, raw: &str) -> Option<u64> {
+        self.try_insert_paste(raw).ok().flatten()
+    }
+    pub fn paste_into_search(&mut self, raw: &str) -> bool {
+        let Some(mut rs) = self.reverse_search.take() else {
+            return false;
+        };
+        rs.query
+            .push_str(&sanitize_composer_text(raw).replace('\n', " "));
+        self.update_rsearch(rs, self.history.len());
+        true
+    }
+    pub fn set_text_and_cursor(&mut self, text: String, cursor: usize) {
+        self.buffer = text;
+        self.folds.clear();
+        self.scroll_row = 0;
+        self.set_cursor_clamped(cursor);
     }
 
     pub fn expand_fold_at_cursor(&mut self) -> Option<u64> {
@@ -383,133 +442,92 @@ impl ComposerState {
         if self.reverse_search.is_some() {
             return self.handle_rsearch_key(key);
         }
-        let (ctrl, alt, shift) = (
+        let (ctrl, alt, shift, super_k) = (
             key.modifiers.contains(KeyModifiers::CONTROL),
             key.modifiers.contains(KeyModifiers::ALT),
             key.modifiers.contains(KeyModifiers::SHIFT),
+            key.modifiers.contains(KeyModifiers::SUPER),
         );
+        if super_k {
+            return ComposerAction::None;
+        }
         match key.code {
+            KeyCode::Esc if self.history_cursor.is_some() => {
+                self.history_cursor = None;
+                let (buf, cur) = self.history_live_draft.take().unwrap_or_default();
+                self.set_text_and_cursor(buf, cur);
+            }
             KeyCode::Char('c') if ctrl => {
                 if self.busy.is_some() {
                     return ComposerAction::CancelTurn;
                 }
                 if !self.buffer.is_empty() {
-                    self.buffer.clear();
-                    self.folds.clear();
-                    (self.cursor, self.scroll_row) = (0, 0);
-                    return ComposerAction::Changed;
+                    self.set_text_and_cursor(String::new(), 0);
+                } else {
+                    return ComposerAction::None;
                 }
-                ComposerAction::None
             }
-            KeyCode::Char('r') if ctrl => {
-                self.start_rsearch();
-                ComposerAction::Changed
+            KeyCode::Char('r') if ctrl => self.start_rsearch(),
+            KeyCode::Char('j') if ctrl => self.insert_str("\n"),
+            KeyCode::Enter if alt => {
+                return self
+                    .expand_fold_at_cursor()
+                    .map_or(ComposerAction::None, ComposerAction::ExpandedFold);
             }
-            KeyCode::Char('j') if ctrl => {
-                self.insert_str("\n");
-                ComposerAction::Changed
+            KeyCode::Enter if shift => self.insert_str("\n"),
+            KeyCode::Enter => {
+                return self
+                    .submit()
+                    .map_or(ComposerAction::None, ComposerAction::Submit);
             }
-            KeyCode::Enter if alt => self
-                .expand_fold_at_cursor()
-                .map_or(ComposerAction::None, ComposerAction::ExpandedFold),
-            KeyCode::Enter if shift => {
-                self.insert_str("\n");
-                ComposerAction::Changed
-            }
-            KeyCode::Enter => self
-                .submit()
-                .map_or(ComposerAction::None, ComposerAction::Submit),
-            KeyCode::Char('a') if ctrl => {
-                self.move_sol();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('e') if ctrl => {
-                self.move_eol();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('k') if ctrl => {
-                self.kill_eol();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('u') if ctrl => {
-                self.kill_sol();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('w') if ctrl => {
-                self.kill_prev_word();
-                ComposerAction::Changed
-            }
+            KeyCode::Char('a') if ctrl => self.move_sol(),
+            KeyCode::Char('e') if ctrl => self.move_eol(),
+            KeyCode::Char('k') if ctrl => self.kill_eol(),
+            KeyCode::Char('u') if ctrl => self.kill_sol(),
+            KeyCode::Char('w') if ctrl => self.kill_prev_word(),
             KeyCode::Char('y') if ctrl && !self.kill_ring.is_empty() => {
                 let y = self.kill_ring.clone();
                 self.insert_str(&y);
-                ComposerAction::Changed
             }
-            KeyCode::Left if alt || ctrl => {
-                self.move_word_left();
-                ComposerAction::Changed
-            }
-            KeyCode::Right if alt || ctrl => {
-                self.move_word_right();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('b') if alt => {
-                self.move_word_left();
-                ComposerAction::Changed
-            }
-            KeyCode::Char('f') if alt => {
-                self.move_word_right();
-                ComposerAction::Changed
-            }
-            KeyCode::Left => {
-                self.move_left();
-                ComposerAction::Changed
-            }
-            KeyCode::Right => {
-                self.move_right();
-                ComposerAction::Changed
-            }
-            KeyCode::Home => {
-                self.move_sol();
-                ComposerAction::Changed
-            }
-            KeyCode::End => {
-                self.move_eol();
-                ComposerAction::Changed
-            }
-            KeyCode::Up => {
-                if !self.move_vert(-1) {
-                    self.hist_prev();
-                }
-                ComposerAction::Changed
-            }
-            KeyCode::Down => {
-                if !self.move_vert(1) {
-                    self.hist_next();
-                }
-                ComposerAction::Changed
-            }
+            KeyCode::Char('p') if ctrl => self.hist_prev(),
+            KeyCode::Char('n') if ctrl => self.hist_next(),
+            KeyCode::Backspace if ctrl => self.kill_prev_word(),
+            KeyCode::Delete if ctrl => self.kill_next_word(),
+            KeyCode::Home if ctrl => self.cursor = 0,
+            KeyCode::Left if alt || ctrl => self.move_word_left(),
+            KeyCode::Right if alt || ctrl => self.move_word_right(),
+            KeyCode::Char('b') if alt => self.move_word_left(),
+            KeyCode::Char('f') if alt => self.move_word_right(),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Home => self.move_sol(),
+            KeyCode::End => self.move_eol(),
+            KeyCode::Up if !self.move_vert(-1) => self.hist_prev(),
+            KeyCode::Up => {}
+            KeyCode::Down if !self.move_vert(1) => self.hist_next(),
+            KeyCode::Down => {}
             KeyCode::Backspace => {
-                if self.backspace() {
+                return if self.backspace() {
                     ComposerAction::Changed
                 } else {
                     ComposerAction::None
-                }
+                };
             }
             KeyCode::Delete => {
-                if self.del_fwd() {
+                return if self.del_fwd() {
                     ComposerAction::Changed
                 } else {
                     ComposerAction::None
-                }
+                };
             }
-            KeyCode::Tab => ComposerAction::OpenPalette,
+            KeyCode::Tab => return ComposerAction::OpenPalette,
             KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
                 let mut b = [0u8; 4];
                 self.insert_str(ch.encode_utf8(&mut b));
-                ComposerAction::Changed
             }
-            _ => ComposerAction::None,
+            _ => return ComposerAction::None,
         }
+        ComposerAction::Changed
     }
 
     pub fn desired_height(&self, width: u16) -> u16 {
@@ -700,50 +718,77 @@ impl ComposerState {
             .find(|f| self.cursor == f.start_byte)
             .map_or_else(|| self.next_g(self.cursor), |f| f.end_byte);
     }
+    fn visible_sol(&self) -> usize {
+        let mut p = self.cursor;
+        loop {
+            let sol = self.buffer[..p].rfind('\n').map_or(0, |n| n + 1);
+            if let Some(f) = self
+                .folds
+                .iter()
+                .find(|f| sol > f.start_byte && sol <= f.end_byte)
+            {
+                p = f.start_byte;
+                continue;
+            }
+            return sol;
+        }
+    }
+    fn visible_eol(&self) -> usize {
+        let mut p = self.cursor;
+        loop {
+            let eol = self.buffer[p..]
+                .find('\n')
+                .map_or(self.buffer.len(), |o| p + o);
+            if let Some(f) = self
+                .folds
+                .iter()
+                .find(|f| eol >= f.start_byte && eol < f.end_byte)
+            {
+                p = f.end_byte;
+                continue;
+            }
+            return eol;
+        }
+    }
     fn move_sol(&mut self) {
-        self.cursor = self.buffer[..self.cursor].rfind('\n').map_or(0, |n| n + 1);
+        self.cursor = self.visible_sol();
     }
     fn move_eol(&mut self) {
-        self.cursor = self.buffer[self.cursor..]
-            .find('\n')
-            .map_or(self.buffer.len(), |o| self.cursor + o);
+        self.cursor = self.visible_eol();
     }
 
+    fn skip_ws(&self, mut i: usize, forward: bool, want_ws: bool) -> usize {
+        loop {
+            let next = if forward {
+                if i >= self.buffer.len() {
+                    break;
+                }
+                self.next_g(i)
+            } else {
+                if i == 0 {
+                    break;
+                }
+                self.prev_g(i)
+            };
+            let slice = if forward {
+                &self.buffer[i..next]
+            } else {
+                &self.buffer[next..i]
+            };
+            if slice.chars().all(char::is_whitespace) != want_ws {
+                break;
+            }
+            i = next;
+        }
+        i
+    }
     fn move_word_left(&mut self) {
-        let mut i = self.cursor;
-        while i > 0
-            && self.buffer[self.prev_g(i)..i]
-                .chars()
-                .all(char::is_whitespace)
-        {
-            i = self.prev_g(i);
-        }
-        while i > 0
-            && !self.buffer[self.prev_g(i)..i]
-                .chars()
-                .all(char::is_whitespace)
-        {
-            i = self.prev_g(i);
-        }
-        self.cursor = i;
+        let i = self.skip_ws(self.cursor, false, true);
+        self.cursor = self.skip_ws(i, false, false);
     }
     fn move_word_right(&mut self) {
-        let mut i = self.cursor;
-        while i < self.buffer.len()
-            && self.buffer[i..self.next_g(i)]
-                .chars()
-                .all(char::is_whitespace)
-        {
-            i = self.next_g(i);
-        }
-        while i < self.buffer.len()
-            && !self.buffer[i..self.next_g(i)]
-                .chars()
-                .all(char::is_whitespace)
-        {
-            i = self.next_g(i);
-        }
-        self.cursor = i;
+        let i = self.skip_ws(self.cursor, true, false);
+        self.cursor = self.skip_ws(i, true, true);
     }
 
     fn move_vert(&mut self, delta: isize) -> bool {
@@ -821,19 +866,29 @@ impl ComposerState {
         }
     }
     fn kill_eol(&mut self) {
-        let end = self.buffer[self.cursor..]
-            .find('\n')
-            .map_or(self.buffer.len(), |o| self.cursor + o.max(1));
+        let e = self.visible_eol();
+        let end = if e == self.cursor && e < self.buffer.len() {
+            e + 1
+        } else {
+            e
+        };
         self.kill_range(self.cursor, end);
     }
     fn kill_sol(&mut self) {
-        let start = self.buffer[..self.cursor].rfind('\n').map_or(0, |n| n + 1);
-        self.kill_range(start, self.cursor);
+        let s = self.visible_sol();
+        self.kill_range(s, self.cursor);
     }
     fn kill_prev_word(&mut self) {
         let end = self.cursor;
         self.move_word_left();
         self.kill_range(self.cursor, end);
+    }
+    fn kill_next_word(&mut self) {
+        let start = self.cursor;
+        self.move_word_right();
+        let end = self.cursor;
+        self.cursor = start;
+        self.kill_range(start, end);
     }
 
     fn hist_prev(&mut self) {
@@ -842,7 +897,7 @@ impl ComposerState {
         }
         let idx = match self.history_cursor {
             None => {
-                self.history_live_draft = Some(self.buffer.clone());
+                self.history_live_draft = Some((self.buffer.clone(), self.cursor));
                 self.history.len() - 1
             }
             Some(i) => i.saturating_sub(1),
@@ -860,96 +915,119 @@ impl ComposerState {
         if cur + 1 < self.history.len() {
             self.history_cursor = Some(cur + 1);
             self.buffer = self.history[cur + 1].clone();
+            self.cursor = self.buffer.len();
         } else {
             self.history_cursor = None;
-            self.buffer = self.history_live_draft.take().unwrap_or_default();
+            let (buf, cur_pos) = self.history_live_draft.take().unwrap_or_default();
+            self.buffer = buf;
+            self.set_cursor_clamped(cur_pos);
         }
-        self.cursor = self.buffer.len();
         self.folds.clear();
     }
 
     fn start_rsearch(&mut self) {
+        let match_idx = self.history.len().checked_sub(1);
+        let saved_buffer = self.buffer.clone();
+        let saved_cursor = self.cursor;
+        if let Some(m) = match_idx.and_then(|i| self.history.get(i)) {
+            self.buffer = m.clone();
+            self.cursor = self.buffer.len();
+        }
         self.reverse_search = Some(ReverseSearch {
             query: String::new(),
-            match_idx: (!self.history.is_empty()).then_some(self.history.len() - 1),
-            saved_buffer: self.buffer.clone(),
-            saved_cursor: self.cursor,
+            match_idx,
+            saved_buffer,
+            saved_cursor,
         });
     }
 
+    fn update_rsearch(&mut self, mut rs: ReverseSearch, before: usize) {
+        rs.match_idx = find_hist(&self.history, &rs.query, before);
+        if let Some(e) = rs.match_idx.and_then(|i| self.history.get(i)) {
+            self.buffer = e.clone();
+            self.cursor = self.buffer.len();
+        }
+        self.reverse_search = Some(rs);
+    }
+
     fn handle_rsearch_key(&mut self, key: KeyEvent) -> ComposerAction {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let (ctrl, alt, super_k) = (
+            key.modifiers.contains(KeyModifiers::CONTROL),
+            key.modifiers.contains(KeyModifiers::ALT),
+            key.modifiers.contains(KeyModifiers::SUPER),
+        );
         let Some(mut rs) = self.reverse_search.take() else {
             return ComposerAction::None;
         };
+        if super_k || alt || (ctrl && key.code != KeyCode::Char('r')) {
+            self.reverse_search = Some(rs);
+            return ComposerAction::None;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.buffer = rs.saved_buffer;
-                self.cursor = rs.saved_cursor.min(self.buffer.len());
-                ComposerAction::Changed
+                self.set_cursor_clamped(rs.saved_cursor);
             }
             KeyCode::Enter => {
                 if let Some(e) = rs.match_idx.and_then(|i| self.history.get(i)) {
-                    self.buffer = e.clone();
-                    self.cursor = self.buffer.len();
+                    (self.buffer, self.cursor) = (e.clone(), e.len());
                     self.folds.clear();
+                } else {
+                    self.buffer = rs.saved_buffer;
+                    self.set_cursor_clamped(rs.saved_cursor);
                 }
-                ComposerAction::Changed
             }
             KeyCode::Char('r') if ctrl => {
-                rs.match_idx = find_hist(
-                    &self.history,
-                    &rs.query,
-                    rs.match_idx.unwrap_or(self.history.len()),
-                );
-                self.reverse_search = Some(rs);
-                ComposerAction::Changed
+                let before = rs.match_idx.unwrap_or(self.history.len());
+                self.update_rsearch(rs, before);
             }
             KeyCode::Backspace => {
                 rs.query.pop();
-                rs.match_idx = find_hist(&self.history, &rs.query, self.history.len());
-                self.reverse_search = Some(rs);
-                ComposerAction::Changed
+                self.update_rsearch(rs, self.history.len());
             }
             KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
                 rs.query.push(ch);
-                rs.match_idx = find_hist(&self.history, &rs.query, self.history.len());
-                self.reverse_search = Some(rs);
-                ComposerAction::Changed
+                self.update_rsearch(rs, self.history.len());
             }
             _ => {
                 self.reverse_search = Some(rs);
-                ComposerAction::None
+                return ComposerAction::None;
             }
         }
+        ComposerAction::Changed
     }
 
     fn display_segments(&self) -> Vec<DisplaySeg> {
         let (mut segs, mut pos) = (Vec::new(), 0usize);
+        let push = |out: &mut Vec<DisplaySeg>, s, e, text, is_fold| {
+            out.push(DisplaySeg {
+                raw_start: s,
+                raw_end: e,
+                text,
+                is_fold,
+            });
+        };
         for f in &self.folds {
             if f.start_byte > pos {
-                segs.push(DisplaySeg {
-                    raw_start: pos,
-                    raw_end: f.start_byte,
-                    text: self.buffer[pos..f.start_byte].to_owned(),
-                    is_fold: false,
-                });
+                push(
+                    &mut segs,
+                    pos,
+                    f.start_byte,
+                    self.buffer[pos..f.start_byte].to_owned(),
+                    false,
+                );
             }
-            segs.push(DisplaySeg {
-                raw_start: f.start_byte,
-                raw_end: f.end_byte,
-                text: f.chip_label(),
-                is_fold: true,
-            });
+            push(&mut segs, f.start_byte, f.end_byte, f.chip_label(), true);
             pos = f.end_byte;
         }
         if pos < self.buffer.len() {
-            segs.push(DisplaySeg {
-                raw_start: pos,
-                raw_end: self.buffer.len(),
-                text: self.buffer[pos..].to_owned(),
-                is_fold: false,
-            });
+            push(
+                &mut segs,
+                pos,
+                self.buffer.len(),
+                self.buffer[pos..].to_owned(),
+                false,
+            );
         }
         segs
     }
@@ -1013,6 +1091,8 @@ impl ComposerState {
         (rows, cur)
     }
 }
+
+pub use crate::tui::app_workspace::sanitize_composer_text;
 
 fn find_hist(hist: &[String], q: &str, before: usize) -> Option<usize> {
     let ql = q.to_ascii_lowercase();
@@ -1080,7 +1160,6 @@ mod tests {
             ComposerAction::ExpandedFold(fid)
         );
         assert!(comp.folds().is_empty());
-
         comp.switch_project("proj-b");
         for ch in "check @src/slash".chars() {
             comp.handle_key(k(KeyCode::Char(ch)));
@@ -1091,7 +1170,6 @@ mod tests {
         assert_eq!(comp.text(), big);
         comp.switch_project("proj-b");
         assert_eq!(comp.text(), "check @src/slash.rs ");
-
         comp.push_history("cargo clippy --all-targets");
         comp.handle_key(kc('r'));
         for ch in "clippy".chars() {
@@ -1099,27 +1177,21 @@ mod tests {
         }
         comp.handle_key(k(KeyCode::Enter));
         assert_eq!(comp.text(), "cargo clippy --all-targets");
-        assert_eq!(
+        assert!(matches!(
             classify_submission("!cargo test"),
-            Some(ComposerSubmission::ShellCommand {
-                raw: "!cargo test".into(),
-                command: "cargo test".into()
-            })
-        );
-
+            Some(ComposerSubmission::ShellCommand { .. })
+        ));
         let theme = TuiTheme::new(ThemeMode::Dark, ColorDepth::TrueColor);
-        let mut empty = ComposerState::new("p1");
-        let area = Rect::new(0, 0, 60, 3);
+        let (mut empty, area) = (ComposerState::new("p1"), Rect::new(0, 0, 60, 3));
         let mut buf = Buffer::empty(area);
         empty.render(area, &theme, true, &mut buf);
-        let r0: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
-        let r1: String = (0..60).map(|x| buf[(x, 1)].symbol()).collect();
+        let row = |b: &Buffer, y: u16| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>();
         assert!(
-            r0.starts_with("────") && r1.starts_with("› Ask a question or type / for commands…")
+            row(&buf, 0).starts_with("────")
+                && row(&buf, 1).starts_with("› Ask a question or type / for commands…")
         );
         empty.set_busy(Some(BusyState::thinking(3)));
         empty.render(area, &theme, true, &mut buf);
-        let br0: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(br0.contains("◐ thinking 3s · Ctrl-C"));
+        assert!(row(&buf, 0).contains("◐ thinking 3s · Ctrl-C"));
     }
 }

@@ -45,11 +45,11 @@ pub enum FocusContext {
 
 /// Determine the current keyboard ownership context from authoritative state.
 pub fn active_focus_context(state: &TuiState) -> FocusContext {
-    if state.approval_modal_open && !state.approvals.queue().is_empty() {
-        return FocusContext::ApprovalModal;
-    }
     if state.navigator.is_some() {
         return FocusContext::Navigator;
+    }
+    if state.approval_modal_open && !state.approvals.queue().is_empty() {
+        return FocusContext::ApprovalModal;
     }
     if state.shell.chrome.rename.is_some() {
         return FocusContext::ChromeRename;
@@ -75,11 +75,11 @@ pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    if state.approval_modal_open && !state.approvals.queue().is_empty() {
-        return handle_approval_key(state, key, true);
-    }
     if state.navigator.is_some() {
         return handle_navigator_key(state, key);
+    }
+    if state.approval_modal_open && !state.approvals.queue().is_empty() {
+        return handle_approval_key(state, key, true);
     }
     if state.shell.chrome.rename.is_some() {
         return handle_chrome_rename_key(state, key);
@@ -122,6 +122,10 @@ fn handle_global_shortcut(
         KeyCode::Char('t' | 'T') if ctrl => state.open_navigator(NavigatorMode::Directory),
         KeyCode::Char('p' | 'P') if alt => state.open_navigator(NavigatorMode::All),
         KeyCode::F(2) => state.open_navigator(NavigatorMode::All),
+        KeyCode::F(3) if !ctrl && !alt && key.modifiers == KeyModifiers::NONE => {
+            state.push_effect(TuiEffect::OpenPairing);
+            return Some(TuiAction::OpenPairing);
+        }
         KeyCode::Char('a' | 'A') if alt => {
             if !state.approvals.queue().is_empty() {
                 state.approval_modal_open = !state.approval_modal_open;
@@ -196,11 +200,11 @@ fn handle_navigate_mode_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
                 matches: None,
             }
         }
-        KeyCode::Char('s') => {
+        KeyCode::Char('s' | '|') => {
             state.open_auxiliary_split(Direction::Right);
             exit = true;
         }
-        KeyCode::Char('v') => {
+        KeyCode::Char('v' | '-') => {
             state.open_auxiliary_split(Direction::Down);
             exit = true;
         }
@@ -340,10 +344,21 @@ fn handle_copy_mode_key(
 }
 
 fn handle_approval_key(state: &mut TuiState, key: KeyEvent, is_modal: bool) -> TuiAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        state.push_effect(TuiEffect::Cancel);
+        return TuiAction::Interrupt;
+    }
     let action = state.approvals.handle_key(key);
     state.dirty = true;
     match action {
-        ApprovalUiAction::None => TuiAction::Redraw,
+        ApprovalUiAction::None => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                TuiAction::None
+            } else {
+                TuiAction::Redraw
+            }
+        }
         ApprovalUiAction::Dismiss => {
             if is_modal {
                 state.approval_modal_open = false;
@@ -386,7 +401,7 @@ fn emit_approval_decision(
     feedback: Option<String>,
 ) -> TuiAction {
     let project = state.active_project().to_owned();
-    state.last_approval_feedback = feedback.clone();
+    state.last_approval_feedback = feedback.clone().map(|f| (request_id.clone(), f));
     state.push_effect(TuiEffect::RespondApproval {
         project: project.clone(),
         request_id: request_id.clone(),
@@ -396,9 +411,6 @@ fn emit_approval_decision(
         remember,
         feedback,
     });
-    if state.approvals.queue().len() <= 1 {
-        state.approval_modal_open = false;
-    }
     TuiAction::RespondApproval {
         project,
         request_id,
@@ -551,6 +563,7 @@ fn handle_sessions_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
 fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.palette.is_open()
+        && !state.palette.items().is_empty()
         && matches!(
             key.code,
             KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter | KeyCode::Esc
@@ -573,27 +586,50 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
         };
     }
     if ctrl && matches!(key.code, KeyCode::Char('g' | 'G')) {
+        if state.palette.is_open() || state.composer.is_searching_history() {
+            return TuiAction::None;
+        }
         state.push_effect(TuiEffect::OpenExternalEditor);
         return TuiAction::OpenExternalEditor;
     }
+    if ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) {
+        if state.composer.text().is_empty() && !state.composer.is_searching_history() {
+            state.push_effect(TuiEffect::Quit);
+            return TuiAction::Quit;
+        }
+        return TuiAction::None;
+    }
     if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+        let now = Instant::now();
+        if state
+            .last_ctrl_c
+            .is_some_and(|p| now.saturating_duration_since(p) <= INTERRUPT_ESCALATION_WINDOW)
+        {
+            state.last_ctrl_c = None;
+            state.push_effect(TuiEffect::ForceKill);
+            return TuiAction::ForceKill;
+        }
+        state.last_ctrl_c = Some(now);
         if state.is_busy() {
-            let now = Instant::now();
-            if state
-                .last_ctrl_c
-                .is_some_and(|p| now.saturating_duration_since(p) <= INTERRUPT_ESCALATION_WINDOW)
-            {
-                state.last_ctrl_c = None;
-                state.push_effect(TuiEffect::ForceKill);
-                return TuiAction::ForceKill;
-            }
-            state.last_ctrl_c = Some(now);
+            state.push_effect(TuiEffect::Cancel);
+            return TuiAction::Interrupt;
+        }
+        return TuiAction::None;
+    }
+    if key.code == KeyCode::Esc && !state.composer.is_searching_history() {
+        if state.is_busy() {
             state.push_effect(TuiEffect::Cancel);
             return TuiAction::Interrupt;
         }
         let _ = state.composer.handle_key(key);
-        state.sync_palette_from_composer();
-        state.dirty = true;
+        return TuiAction::None;
+    }
+    if key.code == KeyCode::End
+        && key.modifiers == KeyModifiers::NONE
+        && state.composer.text().is_empty()
+        && state.transcript.offset_from_bottom() > 0
+    {
+        state.follow_latest();
         return TuiAction::Redraw;
     }
     if (matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -604,9 +640,21 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
         return TuiAction::Redraw;
     }
 
+    let before_text = state.composer.text().to_owned();
+    let before_cursor = state.composer.cursor_byte();
     let action = state.composer.handle_key(key);
-    state.sync_palette_from_composer();
-    state.dirty = true;
+    let text_changed = state.composer.text() != before_text;
+    let cursor_changed = state.composer.cursor_byte() != before_cursor;
+    if text_changed {
+        state.draft_epoch = state.draft_epoch.saturating_add(1);
+        state.workspace.checkpoint_dirty = true;
+        state.sync_palette_from_composer();
+    } else if cursor_changed {
+        state.draft_epoch = state.draft_epoch.saturating_add(1);
+    }
+    if text_changed || cursor_changed || action != ComposerAction::None {
+        state.dirty = true;
+    }
     match action {
         ComposerAction::None => TuiAction::None,
         ComposerAction::Changed | ComposerAction::ExpandedFold(_) => TuiAction::Redraw,
@@ -624,7 +672,10 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
             state.push_effect(TuiEffect::Cancel);
             TuiAction::Interrupt
         }
-        ComposerAction::Submit(sub) => finish_composer_submission(state, sub),
+        ComposerAction::Submit(sub) => {
+            state.workspace.checkpoint_dirty = true;
+            finish_composer_submission(state, sub)
+        }
     }
 }
 

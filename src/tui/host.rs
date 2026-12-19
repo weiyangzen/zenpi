@@ -223,61 +223,86 @@ impl ProjectRuntimeHost {
     }
 
     #[cfg(feature = "remote")]
+    fn selected_host_subtab(&self, state: &TuiState) -> Result<String, ()> {
+        use crate::worktree::subtab::SubtabKind;
+        let tabs = self
+            .pool
+            .subtab_state(state.active_project())
+            .map_err(|_| ())?;
+        let subtabs = state.subtabs();
+        let sel = subtabs.get(state.active_subtab()).ok_or(())?;
+        let act = tabs
+            .tabs
+            .iter()
+            .find(|t| t.id == tabs.active_id)
+            .ok_or(())?;
+        if std::path::Path::new(&sel.root) != act.root
+            || SubtabKind::from(&sel.kind) != act.kind
+            || sel.name != act.name
+        {
+            return Err(());
+        }
+        Ok(tabs.active_id)
+    }
+
+    #[cfg(feature = "remote")]
     pub fn dispatch_local_worktree_status(&self, state: &mut TuiState, input: &str) -> bool {
         if !matches!(slash::parse(input), Ok(Some(SlashCommand::Status))) {
             return false;
         }
-        let Ok(tabs) = self.pool.subtab_state(state.active_project()) else {
-            return false;
-        };
-        let Ok(tasks) =
+        let result = self.selected_host_subtab(state).and_then(|tab| {
             self.worktrees
-                .local_status(&self.pool, state.active_project(), &tabs.active_id)
-        else {
-            return false;
-        };
-        if tasks.is_empty() {
-            return false;
+                .local_status(&self.pool, state.active_project(), &tab)
+                .map_err(|_| ())
+        });
+        match result {
+            Ok(tasks) if tasks.is_empty() => return false,
+            Ok(tasks) => {
+                let mut lines = vec![format!("Worktree tasks ({}):", tasks.len())];
+                for t in tasks {
+                    let phase = serde_json::to_value(t.state)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "unknown_outcome".into());
+                    let suffix = if t.runtime_active {
+                        " (runtime active)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "{} / {}: {phase}{suffix}",
+                        t.device,
+                        crate::security::redact_text(&t.request, &[]),
+                    ));
+                }
+                state.push_message(MessageRole::System, lines.join("\n"));
+                state.set_status("Worktree status inspected");
+            }
+            Err(_) => state.set_status("Worktree status unavailable; no task outcome inferred"),
         }
-        let mut lines = vec![format!("Worktree tasks ({}):", tasks.len())];
-        for t in tasks {
-            lines.push(format!(
-                "{} / {}: {:?}",
-                t.device,
-                crate::security::redact_text(&t.request, &[]),
-                t.state
-            ));
-        }
-        state.push_message(MessageRole::System, lines.join("\n"));
         true
     }
 
     #[cfg(feature = "remote")]
     pub fn cancel_active_worktree_tasks(&mut self, state: &mut TuiState) -> bool {
         let project = state.active_project().to_owned();
-        let Ok(tabs) = self.pool.subtab_state(&project) else {
-            return false;
-        };
         if !self.worktrees.busy(&project) {
             return false;
         }
-        match self
-            .worktrees
-            .cancel_local(&self.pool, &project, &tabs.active_id)
-        {
-            Ok(r) if r.requested == 0 && r.deferred == 0 => false,
-            Ok(r) => {
-                state.set_status(format!(
-                    "Worktree interrupt requested ({} requested, {} deferred)",
-                    r.requested, r.deferred
-                ));
-                true
-            }
-            Err(_) => {
-                state.set_status("Worktree interrupt unavailable");
-                true
-            }
+        let result = self.selected_host_subtab(state).and_then(|tab| {
+            self.worktrees
+                .cancel_local(&self.pool, &project, &tab)
+                .map_err(|_| ())
+        });
+        match result {
+            Ok(r) if r.requested == 0 && r.deferred == 0 => return false,
+            Ok(r) => state.set_status(format!(
+                "Worktree interrupt requested for {} task(s); {} not admitted; waiting for task exit",
+                r.requested, r.deferred
+            )),
+            Err(_) => state.set_status("Worktree interrupt unavailable; task ownership retained"),
         }
+        true
     }
 
     #[cfg(feature = "remote")]
@@ -879,17 +904,29 @@ impl TuiPendingInputs {
                     .iter()
                     .filter(|e| e.project == state.active_project())
                     .collect();
+                let has_unconfirmed = entries.iter().any(|e| e.interrupted);
+                let note = if has_unconfirmed {
+                    " (execution unconfirmed)"
+                } else {
+                    ""
+                };
                 state.push_message(
                     MessageRole::System,
                     format!(
-                        "scheduled:\n{}",
+                        "scheduled{note}:\n{}",
                         bounded_display(&serde_json::to_string(&entries).unwrap_or_default())
                     ),
                 );
             }
             "cancel" => {
                 let id = tail.trim();
-                if let Some(pos) = self.identities.iter().position(|(i, _)| i == id) {
+                if let Some(pos) = self
+                    .identities
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, (eid, _))| eid == id && self.projects[i] == state.active_project())
+                    .map(|(i, _)| i)
+                {
                     if let Some((_, t)) = self.inputs.remove(pos) {
                         self.bytes = self.bytes.saturating_sub(t.len());
                     }
@@ -905,7 +942,64 @@ impl TuiPendingInputs {
                         .push_message(MessageRole::Error, format!("Unknown scheduled input: {id}"));
                 }
             }
-            _ => state.push_message(MessageRole::Error, "Use /scheduled list|cancel ID"),
+            "edit" => {
+                let (id, after_id) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+                let after_id = after_id.trim_start();
+                let (rev_s, new_text) = after_id.split_once(' ').unwrap_or((after_id, ""));
+                let parsed_rev = rev_s.parse::<u64>().ok();
+                let pos = self
+                    .identities
+                    .iter()
+                    .enumerate()
+                    .find(|&(i, (eid, _))| eid == id && self.projects[i] == state.active_project())
+                    .map(|(i, _)| i);
+                if let (Some(pos), Some(expected_rev)) = (pos, parsed_rev)
+                    && self.identities[pos].1 == expected_rev
+                    && !new_text.trim().is_empty()
+                {
+                    let total_bytes: usize = state
+                        .scheduled_inputs
+                        .iter()
+                        .map(|e| e.text.len())
+                        .sum::<usize>()
+                        .saturating_sub(self.inputs[pos].1.len());
+                    if total_bytes.saturating_add(new_text.len()) <= MAX_TUI_PENDING_INPUT_BYTES {
+                        self.bytes =
+                            self.bytes.saturating_sub(self.inputs[pos].1.len()) + new_text.len();
+                        self.inputs[pos].1 = new_text.to_owned();
+                        self.identities[pos].1 += 1;
+                        self.sync_projection(state);
+                        state.push_message(
+                            MessageRole::System,
+                            format!("Scheduled input updated: {id}"),
+                        );
+                        return true;
+                    }
+                }
+                state.push_message(
+                    MessageRole::Error,
+                    "Scheduled edit rejected; stale revision, unknown id, or budget exceeded",
+                );
+                state.set_rejected_input(input);
+            }
+            "retry" => {
+                let id = tail.trim();
+                if let Some(pos) = state.scheduled_inputs.iter().position(|e| {
+                    e.id == id && e.interrupted && e.project == state.active_project()
+                }) {
+                    let entry = state.scheduled_inputs.remove(pos);
+                    self.admit(entry.kind, entry.text, state);
+                } else {
+                    state.push_message(
+                        MessageRole::Error,
+                        format!("Unknown interrupted scheduled input: {id}"),
+                    );
+                }
+            }
+            _ => state.push_message(
+                MessageRole::Error,
+                "Use /scheduled list|edit|cancel|retry ...",
+            ),
         }
         true
     }

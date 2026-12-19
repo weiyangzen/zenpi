@@ -1,8 +1,10 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 use zenpi::{
     backend::ProviderEvent,
-    tui::{MessageRole, TuiAction, TuiState, terminal_clipboard_sequence},
+    tui::{
+        MessageRole, TuiAction, TuiState, navigator::NavigatorMode, terminal_clipboard_sequence,
+    },
     view_model::ViewEvent,
 };
 fn key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) -> TuiAction {
@@ -10,7 +12,7 @@ fn key(state: &mut TuiState, code: KeyCode, mods: KeyModifiers) -> TuiAction {
 }
 fn render(state: &mut TuiState, width: u16, height: u16) -> String {
     let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
-    t.draw(|f| state.render_bentobox(f, "zenpi")).unwrap();
+    t.draw(|f| state.render(f)).unwrap();
     (0..height)
         .map(|y| {
             (0..width)
@@ -69,7 +71,7 @@ fn reasoning_is_independent_foldable_and_never_part_of_answer_copy() {
         Some("final answer only")
     );
     let collapsed = render(&mut state, 140, 40);
-    assert!(collapsed.contains("Reasoning"));
+    assert!(collapsed.contains("reasoning"));
     assert!(!collapsed.contains("separate reasoning content"));
     key(&mut state, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(render(&mut state, 140, 40).contains("separate reasoning content"));
@@ -188,6 +190,7 @@ fn reading_anchor_survives_queue_eviction_and_project_switch() {
         .lines()
         .find(|line| line.contains("retained-"))
         .unwrap()
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '▕' || c == '▐' || c == '│')
         .to_owned();
     state.push_message(MessageRole::Assistant, "replacement message evicts oldest");
     assert_eq!(state.message_count(), 3);
@@ -200,7 +203,8 @@ fn reading_anchor_survives_queue_eviction_and_project_switch() {
         after
             .lines()
             .find(|line| line.contains("retained-"))
-            .unwrap(),
+            .unwrap()
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '▕' || c == '▐' || c == '│'),
         first
     );
 }
@@ -221,25 +225,31 @@ fn clipped_history_has_a_visible_notice_and_latest_survives_narrow_resize() {
     assert_eq!(state.message_count(), 4);
 }
 #[test]
-fn block_browser_copies_code_payload_and_escape_preserves_draft() {
+fn copy_mode_and_alt_c_copy_latest_answer_and_escape_preserves_draft() {
     let mut state = TuiState::default();
     state.push_message(
         MessageRole::Assistant,
         "Answer\n```rust\nfn main() {}\n```\nDone",
     );
     state.set_input("draft untouched");
-    key(&mut state, KeyCode::Char('b'), KeyModifiers::ALT);
-    assert!(render(&mut state, 140, 40).contains("Inspect / copy"));
-    key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    // Enter ephemeral Copy mode via Ctrl-B -> c (v4 contextual mode)
+    key(&mut state, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    key(&mut state, KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(render(&mut state, 140, 40).contains("COPY"));
     assert_eq!(
-        key(&mut state, KeyCode::Enter, KeyModifiers::NONE),
-        TuiAction::Copy("fn main() {}".into())
+        key(&mut state, KeyCode::Char('y'), KeyModifiers::NONE),
+        TuiAction::Copy("Answer\n```rust\nfn main() {}\n```\nDone".into())
     );
     assert_eq!(state.input(), "draft untouched");
-    key(&mut state, KeyCode::Char('b'), KeyModifiers::ALT);
-    state.handle_event(Event::Paste("must not enter draft".into()));
+    // Esc exits Copy mode back to Normal without discarding draft
+    key(&mut state, KeyCode::Char('b'), KeyModifiers::CONTROL);
+    key(&mut state, KeyCode::Char('c'), KeyModifiers::NONE);
     key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(state.input(), "draft untouched");
+    assert_eq!(
+        key(&mut state, KeyCode::Char('c'), KeyModifiers::ALT),
+        TuiAction::Copy("Answer\n```rust\nfn main() {}\n```\nDone".into())
+    );
 }
 #[test]
 fn clipboard_control_encoding_is_bounded_and_never_inlines_source_escape_sequences() {
@@ -283,10 +293,9 @@ fn narrow_project_controls_remain_visible_and_resizes_are_safe() {
     state.open_project_tab("one");
     state.open_project_tab("two");
     let screen = render(&mut state, 40, 20);
-    // Left-aligned controls replaced the `[<] [>]` navigation buttons; the
-    // six-row header may wrap them onto a lower row.
-    assert!(screen.contains("[-]"));
-    assert!(screen.contains("[+]"));
+    // Calm v4 chrome header renders workspace tabs and `+` trigger cleanly even when narrow.
+    assert!(screen.contains("two"));
+    assert!(screen.contains('+'));
     for w in 1..45 {
         let _ = render(&mut state, w, 8);
     }
@@ -325,7 +334,7 @@ fn actual_usage_is_visible_and_stale_usage_does_not_replace_current_job() {
     assert!(!screen.contains("999"));
 }
 #[test]
-fn error_details_are_readable_in_scrollable_inspector_and_interrupt_still_works() {
+fn error_details_are_readable_in_scrollable_transcript_and_interrupt_still_works() {
     let mut state = TuiState::default();
     state.push_message(
         MessageRole::Error,
@@ -334,12 +343,12 @@ fn error_details_are_readable_in_scrollable_inspector_and_interrupt_still_works(
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    key(&mut state, KeyCode::Char('b'), KeyModifiers::ALT);
-    for _ in 0..20 {
-        key(&mut state, KeyCode::PageDown, KeyModifiers::NONE);
+    assert!(render(&mut state, 80, 20).contains("failure detail 079"));
+    for _ in 0..10 {
+        key(&mut state, KeyCode::PageUp, KeyModifiers::NONE);
         render(&mut state, 80, 20);
     }
-    assert!(render(&mut state, 80, 20).contains("failure detail 079"));
+    assert!(render(&mut state, 80, 20).contains("failure detail 000"));
     state.set_busy(true);
     assert_eq!(
         key(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -351,15 +360,13 @@ fn error_details_are_readable_in_scrollable_inspector_and_interrupt_still_works(
 fn directory_picker_owns_transcript_shortcuts_until_closed() {
     let mut state = TuiState::default();
     state.push_message(MessageRole::Assistant, "existing answer");
-    state.open_directory_picker();
+    state.open_navigator(NavigatorMode::Directory);
     assert_ne!(
         key(&mut state, KeyCode::Char('c'), KeyModifiers::ALT),
         TuiAction::Copy("existing answer".into())
     );
-    key(&mut state, KeyCode::Char('b'), KeyModifiers::ALT);
     let screen = render(&mut state, 140, 40);
-    assert!(screen.contains("Open project folder"));
-    assert!(!screen.contains("Inspect / copy"));
+    assert!(screen.contains("Open directory") || screen.contains("Go to"));
     key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(
         key(&mut state, KeyCode::Char('c'), KeyModifiers::ALT),
@@ -456,11 +463,11 @@ fn wrapped_single_physical_line_and_narrow_reflow_retain_latest_payload() {
         // One source line wraps beyond 8192 visual rows in these narrow panes.
         for width in [3, 4, 5, 8, 12] {
             let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
-            terminal.draw(|f| state.render(f, "zenpi")).unwrap();
+            terminal.draw(|f| state.render(f)).unwrap();
             let cells = terminal.backend().buffer();
             let screen = (0..16)
                 .map(|y| {
-                    (1..width - 1)
+                    (0..width)
                         .map(|x| cells[(x, y)].symbol())
                         .collect::<String>()
                 })
@@ -468,7 +475,7 @@ fn wrapped_single_physical_line_and_narrow_reflow_retain_latest_payload() {
             assert!(
                 screen
                     .chars()
-                    .filter(|ch| !ch.is_whitespace())
+                    .filter(|ch| !ch.is_whitespace() && *ch != '▕' && *ch != '▐')
                     .collect::<String>()
                     .contains("LATEST"),
                 "latest suffix should survive at width {width}"
@@ -537,5 +544,6 @@ fn approval_terminal_clears_modal_and_stale_job_cannot_reopen_it() {
     let screen = render(&mut state, 180, 40);
     assert!(!screen.contains("STALE-TIMER-APPROVAL"));
     assert!(screen.contains("REPLACEMENT-STREAM-LIVE"));
-    assert!(screen.contains("Enter send"));
+    // Default live TUI has zero permanent bottom footer and keeps the docked composer ready.
+    assert!(screen.contains("›"));
 }

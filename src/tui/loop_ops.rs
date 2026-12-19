@@ -381,6 +381,7 @@ pub(crate) fn drain_runner_event(
                 JobOutcome::Cancelled => {
                     state.discard_stream();
                     state.finish_running_tools(ToolRunStatus::Cancelled);
+                    state.push_message(MessageRole::System, "Interrupted");
                     state.set_status("Interrupted");
                 }
                 JobOutcome::Panicked => {
