@@ -4,25 +4,25 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "e8aeba980cdd340c4d93e2fcc1d39dcf1003fcc2b63297e5d40ea871d8928bbf"
+      "sha256": "2e0484c112c5f9ceebfbf573be5ec5988855c3f93d74d124a7bfbb56ea670a92"
     },
     {
       "blueprint_id": "zpo",
       "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
       "role": "leaf",
-      "sha256": "d7578d4c659acd0b132b82021fcee434e5a801622e9930269a7cba7caf654208"
+      "sha256": "bc8df2098222bccb05aa4874eef9e240f52ef7b23b033c22f96bd45f54d96a75"
     },
     {
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "b331804c2362f9d452d9a7ae4648dfb53be58d710d8375abcd7ca30893a168e2"
+      "sha256": "f6577b45e0d08c8a3db52df779b54067113af5c67c544757876165d3ec06691a"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "fa49a614e1b1f645a47a75f8da3de62d1352e5fe38546b51c6b7b56dc47b62cb"
+      "sha256": "0a1aa863c3be0dc5ecc60ac905548a425544a8a8be47ddc9b80f496937e44772"
     }
   ],
   "budget_enforcement": "empirical",
@@ -514,7 +514,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpm",
@@ -547,7 +547,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpm",
@@ -577,7 +577,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpo",
@@ -743,7 +743,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
@@ -992,7 +992,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
@@ -1034,7 +1034,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
@@ -1087,7 +1087,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1266,7 +1266,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1309,7 +1309,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1378,7 +1378,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1417,7 +1417,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1498,7 +1498,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     }
   ],
   "owned_paths_policy": "dag_ordered",
