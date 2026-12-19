@@ -360,6 +360,25 @@ pub(crate) fn dispatch_remote_request(
             });
     }
 
+    if matches!(
+        op,
+        Some(
+            Operation::WorkspaceClose
+                | Operation::SubtabAdd
+                | Operation::SubtabClose
+                | Operation::SubtabSelect
+                | Operation::SubtabRename
+                | Operation::SubtabMove
+                | Operation::SetConcurrency
+        )
+    ) && request
+        .project_id
+        .as_ref()
+        .is_some_and(|id| admitted.contains(id))
+    {
+        return HostAdapter::failure(&request, ErrorCode::Busy);
+    }
+
     let before_ws = host.pool.workspace().clone();
     let subtab_proj = request.project_id.clone();
     let before_sub = subtab_proj

@@ -142,10 +142,10 @@ fn production_tui_keeps_failed_worktree_tab_and_selection_visible() {
         cwd: root.display().to_string(),
         ..Default::default()
     });
-    view.set_master_busy(true);
+    view.set_busy(true);
     assert!(view.subtab_add_worktree(Some("busy".into())).is_err());
     assert!(!root.join(".zenpi-worktrees/busy").exists());
-    view.set_master_busy(false);
+    view.set_busy(false);
     view.subtab_add_worktree(Some("feature".into())).unwrap();
     let before = view.subtabs();
     let selected = view.active_subtab();
@@ -159,10 +159,10 @@ fn production_tui_keeps_failed_worktree_tab_and_selection_visible() {
     assert!(view.status().contains("worktree close refused"));
     assert!(path.exists());
     git(&path, &["checkout", "--", "tracked.txt"]);
-    view.set_master_busy(true);
+    view.set_busy(true);
     assert!(!view.subtab_close(selected));
     assert!(path.exists());
-    view.set_master_busy(false);
+    view.set_busy(false);
     assert!(view.subtab_close(selected));
     assert_eq!(view.subtabs().len(), 1);
     assert!(!path.exists());

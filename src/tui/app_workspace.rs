@@ -149,6 +149,27 @@ pub fn complete_file_query(
     })
 }
 
+/// Sanitize raw terminal paste / draft text (`\r\n`/`\r` -> `\n`, `\t` -> 4 spaces, control -> `?`).
+pub fn sanitize_composer_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Encode an explicit user copy request as OSC-52 (base64 prevents control injection).
 pub fn terminal_clipboard_sequence(text: &str) -> Result<String, String> {
     use base64::Engine;
@@ -162,10 +183,33 @@ pub fn terminal_clipboard_sequence(text: &str) -> Result<String, String> {
 }
 
 impl TuiState {
+    /// Forward a single key event through the contextual router.
+    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> crate::tui::app::TuiAction {
+        self.handle_event(crossterm::event::Event::Key(key))
+    }
+
+    /// Forward a single mouse event through strict Z-order dispatch.
+    pub fn handle_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> crate::tui::app::TuiAction {
+        self.handle_event(crossterm::event::Event::Mouse(mouse))
+    }
+
+    pub fn approval_reject_message(&self, request_id: &str) -> Option<String> {
+        self.last_approval_feedback
+            .as_ref()
+            .filter(|(id, _)| id == request_id)
+            .map(|(_, msg)| msg.clone())
+    }
+
     // --- Workspace / Project / Subtab delegation ---
 
     pub fn project_tabs(&self) -> &[String] {
         &self.workspace.project_tabs
+    }
+    pub fn project_tab_count(&self) -> usize {
+        self.workspace.project_tabs.len()
     }
     pub fn project_index(&self, name: &str) -> Option<usize> {
         self.workspace.project_index(name)
@@ -221,6 +265,7 @@ impl TuiState {
         let ok = self.workspace.close_project_tab(name);
         if ok {
             self.project_approvals.remove(name);
+            self.composer.remove_project(name);
             if was_active {
                 let next = self.active_project().to_owned();
                 self.load_active_project_draft(&next);
@@ -339,6 +384,9 @@ impl TuiState {
         ok
     }
     pub fn subtab_add_worktree(&mut self, name: Option<String>) -> Result<String, String> {
+        if self.is_busy() {
+            return Err("worktree operation refused while busy".into());
+        }
         let p = self.active_project().to_owned();
         let label = self.workspace.subtab_add_worktree(&p, name)?;
         self.sync_synergy_chrome();
@@ -346,6 +394,10 @@ impl TuiState {
         Ok(label)
     }
     pub fn subtab_close(&mut self, index: usize) -> bool {
+        if self.is_busy() {
+            self.set_status("worktree close refused while busy");
+            return false;
+        }
         let p = self.active_project().to_owned();
         match self.workspace.subtab_close(&p, index) {
             Ok(()) => {
@@ -354,10 +406,75 @@ impl TuiState {
                 true
             }
             Err(err) => {
-                self.set_status(err);
+                self.set_status(format!("worktree close refused: {err}"));
                 false
             }
         }
+    }
+    pub fn set_subtab_concurrency(&mut self, index: usize, value: u16) -> bool {
+        let p = self.active_project().to_owned();
+        let ok = self.workspace.set_subtab_concurrency(&p, index, value);
+        if ok {
+            self.dirty = true;
+        }
+        ok
+    }
+    pub fn worker_concurrency(&self) -> u16 {
+        let tabs = self.subtabs();
+        tabs.get(self.active_subtab())
+            .map_or(1, |t| t.concurrency.max(1))
+    }
+    pub fn active_subtab_root(&self) -> String {
+        self.workspace
+            .active_subtab_root_path(self.active_project())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    }
+    pub fn slash_choices(&self) -> Vec<String> {
+        if !self.palette.is_open() {
+            return Vec::new();
+        }
+        self.palette
+            .items()
+            .iter()
+            .map(|it| it.insert_text.clone())
+            .collect()
+    }
+    pub fn command_available(&self, command: &str) -> bool {
+        let trimmed = command.trim();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return false;
+        };
+        let head = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if head.is_empty()
+            || crate::slash::RETIRED_COMMANDS
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&head))
+        {
+            return false;
+        }
+        if !self.is_busy() {
+            return true;
+        }
+        matches!(
+            head.as_str(),
+            "diff"
+                | "cancel"
+                | "reload"
+                | "help"
+                | "status"
+                | "history"
+                | "clear"
+                | "dashboard"
+                | "dag"
+                | "exit"
+                | "quit"
+                | "resources"
+        )
     }
     pub fn subtab_move(&mut self, index: usize, target: usize) -> bool {
         let p = self.active_project().to_owned();
@@ -411,8 +528,8 @@ impl TuiState {
                 self.open_project_tab(active_id);
             }
             self.workspace.project_workspace = Some(ws);
+            self.set_active_project_metadata(ProjectTabMetadata::from_session(agent.session()));
         }
-        self.set_active_project_metadata(ProjectTabMetadata::from_session(agent.session()));
         self.sync_synergy_chrome();
         Ok(())
     }
@@ -423,9 +540,10 @@ impl TuiState {
 
     pub fn project_checkpoint(&self) -> serde_json::Value {
         let scheduled = serde_json::to_value(&self.scheduled_inputs).unwrap_or_default();
+        let (draft_input, draft_cursor) = self.composer.persisted_draft();
         self.workspace.checkpoint_json(
-            self.composer.text(),
-            self.composer.cursor_byte(),
+            draft_input,
+            draft_cursor,
             self.transcript.offset_from_bottom(),
             !self.transcript.show_reasoning(),
             &self.workspace_layout,
@@ -434,7 +552,7 @@ impl TuiState {
     }
 
     pub fn restore_project_checkpoint(&mut self, value: &serde_json::Value) -> bool {
-        let Some((input, _cursor, folded)) = self.workspace.restore_checkpoint(value) else {
+        let Some((input, cursor, folded)) = self.workspace.restore_checkpoint(value) else {
             return false;
         };
         self.scheduled_inputs = value
@@ -449,10 +567,22 @@ impl TuiState {
             .collect();
         let active = self.active_project().to_owned();
         self.composer.switch_project(&active);
-        self.set_input(input);
+        self.composer.set_text_and_cursor(input, cursor);
+        if let Some(layout) = self
+            .workspace
+            .drafts
+            .get(&active)
+            .and_then(|d| d.layout.clone())
+        {
+            self.workspace_layout = layout.clone();
+            self.workspace_layouts.insert(layout.tab, layout);
+        } else {
+            self.workspace_layout = LayoutModel::new(TabId::Project);
+        }
         if self.transcript.show_reasoning() == folded {
             let _ = self.transcript.toggle_reasoning();
         }
+        self.draft_epoch = self.draft_epoch.saturating_add(1);
         self.sync_synergy_chrome();
         self.dirty = true;
         true
@@ -521,6 +651,9 @@ impl TuiState {
     }
 
     pub fn set_workspace_tab(&mut self, tab: TabId) {
+        let prev = self.workspace_layout.tab;
+        self.workspace_layouts
+            .insert(prev, self.workspace_layout.clone());
         self.workspace_layout = self
             .workspace_layouts
             .entry(tab)
@@ -556,6 +689,26 @@ impl TuiState {
         self.dirty = true;
     }
 
+    pub fn focus_next_workspace_pane(&mut self) -> Option<PaneId> {
+        let (w, h) = self.last_viewport;
+        let next = self.workspace_layout.focus_next(w, h);
+        if next.is_some() {
+            self.layout_dirty = true;
+            self.dirty = true;
+        }
+        next
+    }
+
+    pub fn adjust_workspace_split(&mut self, dir: crate::synergy::bento::FocusDirection) -> bool {
+        let (w, h) = self.last_viewport;
+        let ok = self.workspace_layout.adjust_focused_split(dir, w, h);
+        if ok {
+            self.layout_dirty = true;
+            self.dirty = true;
+        }
+        ok
+    }
+
     pub fn focus_workspace_pane(&mut self, pane: PaneId) -> bool {
         let (w, h) = self.last_viewport;
         if !self.workspace_layout.focusable_panes(w, h).contains(&pane) {
@@ -584,6 +737,14 @@ impl TuiState {
     }
 
     pub fn toggle_workspace_pane(&mut self, pane: PaneId) -> Option<bool> {
+        let (w, h) = self.last_viewport;
+        let snap = self.workspace_layout.compute(w, h);
+        let available = snap
+            .pane(pane)
+            .is_some_and(|p| p.visibility != crate::synergy::bento::Visibility::Unavailable);
+        if !available {
+            return None;
+        }
         let next = self.workspace_layout.toggle_collapsed(pane);
         self.layout_dirty = true;
         self.dirty = true;
@@ -649,9 +810,13 @@ impl TuiState {
     // --- Draft swap helpers ---
 
     fn save_active_project_draft(&mut self, project: &str) {
+        let w = self.transcript.last_wrap_width();
+        self.transcript.ensure_layout(w, self.shell.theme());
         self.workspace.drafts.insert(
             project.to_owned(),
             ProjectSavedDraft {
+                input: self.composer.text().to_owned(),
+                cursor: self.composer.cursor_byte(),
                 messages: self.messages.clone(),
                 scroll: self.transcript.offset_from_bottom(),
                 busy: self.busy,
@@ -672,6 +837,10 @@ impl TuiState {
             .get(project)
             .cloned()
             .unwrap_or_default();
+        if self.composer.text().is_empty() && !draft.input.is_empty() {
+            self.composer
+                .set_text_and_cursor(draft.input.clone(), draft.cursor);
+        }
         self.messages = draft.messages;
         self.transcript.clear();
         for msg in &self.messages {
@@ -679,6 +848,7 @@ impl TuiState {
                 .transcript
                 .push_message(msg.role.to_transcript_role(), msg.text.clone());
         }
+        self.transcript.set_offset_from_bottom(draft.scroll);
         if self.transcript.show_reasoning() == draft.reasoning_folded {
             let _ = self.transcript.toggle_reasoning();
         }

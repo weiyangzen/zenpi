@@ -14,7 +14,10 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::render::{MarkdownBlock, parse_markdown, render_markdown_prefixed, render_plain_window};
+use crate::render::{
+    MarkdownBlock, parse_markdown, render_markdown_tail_prefixed_with_metadata,
+    render_plain_tail_prefixed_with_metadata, render_plain_window,
+};
 use crate::tui::cells::{
     ScrollbarMetrics, render_slim_scrollbar, scrollbar_gutter_width, truncate_end,
 };
@@ -22,6 +25,7 @@ use crate::tui::theme::{BadgeKind, TuiTheme};
 
 pub const MAX_TRANSCRIPT_MESSAGES: usize = 2_048;
 pub const MAX_TOOL_OUTPUT_PREVIEW_LINES: usize = 48;
+const MAX_TRANSCRIPT_WINDOW_ROWS: usize = 8_192;
 
 /// Role of one entry inside [`TranscriptState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +77,7 @@ struct CachedRows {
     show_reasoning: bool,
     expand_tools: bool,
     unicode: bool,
+    omitted_rows: usize,
     lines: Vec<Line<'static>>,
 }
 
@@ -139,6 +144,8 @@ pub enum TranscriptAction {
 #[derive(Clone, Debug)]
 pub struct TranscriptState {
     messages: Vec<TranscriptMessage>,
+    max_messages: usize,
+    evicted_rows: usize,
     next_id: u64,
     offset_from_bottom: usize,
     last_total_rows: usize,
@@ -157,6 +164,8 @@ impl Default for TranscriptState {
     fn default() -> Self {
         Self {
             messages: Vec::new(),
+            max_messages: MAX_TRANSCRIPT_MESSAGES,
+            evicted_rows: 0,
             next_id: 1,
             offset_from_bottom: 0,
             last_total_rows: 0,
@@ -214,8 +223,22 @@ impl TranscriptState {
         self.show_scrollbar = show;
     }
 
+    pub fn set_max_messages(&mut self, max: usize) {
+        self.max_messages = max.clamp(1, MAX_TRANSCRIPT_MESSAGES);
+        self.enforce_bound();
+    }
+
+    pub fn set_offset_from_bottom(&mut self, offset: usize) {
+        self.offset_from_bottom = offset;
+    }
+
+    pub const fn last_wrap_width(&self) -> usize {
+        self.last_wrap_width
+    }
+
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.evicted_rows = 0;
         self.offset_from_bottom = 0;
         self.last_total_rows = 0;
         self.scrollbar_grab = None;
@@ -255,6 +278,21 @@ impl TranscriptState {
             return last.id;
         }
         self.push_message(role, delta)
+    }
+
+    /// Replace the last streamed message body of `role` in place (or push if none).
+    pub fn finalize_last(&mut self, role: TranscriptRole, body: String) {
+        if let Some(last) = self.messages.last_mut()
+            && last.role == role
+            && last.tool.is_none()
+        {
+            if last.body != body {
+                last.body = body;
+                last.revision = last.revision.saturating_add(1);
+            }
+            return;
+        }
+        let _ = self.push_message(role, body);
     }
 
     /// Update an existing tool card by `call_id` (invalidating only that card's cache).
@@ -303,7 +341,12 @@ impl TranscriptState {
     }
 
     pub const fn max_offset(&self) -> usize {
-        self.last_total_rows.saturating_sub(self.last_viewport_rows)
+        let cap = if self.last_total_rows > MAX_TRANSCRIPT_WINDOW_ROWS {
+            MAX_TRANSCRIPT_WINDOW_ROWS + 1
+        } else {
+            self.last_total_rows
+        };
+        cap.saturating_sub(self.last_viewport_rows)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> TranscriptAction {
@@ -401,15 +444,30 @@ impl TranscriptState {
 
         let msg_len = self.messages.len();
         let mut total_rows = 0usize;
+        let mut rolled_rows = 0usize;
+        let mut top_notice_added = 0usize;
         for (idx, msg) in self.messages.iter_mut().enumerate() {
             if !msg.is_cache_valid(width, show_r, exp_t, uni) {
-                let lines = build_message_lines(msg, width, show_r, exp_t, uni, theme);
+                let prev_omitted = msg
+                    .cache
+                    .as_ref()
+                    .filter(|c| c.width == width)
+                    .map_or(0, |c| c.omitted_rows);
+                let (lines, omitted_rows) =
+                    build_message_lines(msg, width, show_r, exp_t, uni, theme);
+                if omitted_rows > prev_omitted {
+                    rolled_rows = rolled_rows.saturating_add(omitted_rows - prev_omitted);
+                    if prev_omitted == 0 {
+                        top_notice_added = top_notice_added.saturating_add(1);
+                    }
+                }
                 msg.cache = Some(CachedRows {
                     width,
                     revision: msg.revision,
                     show_reasoning: show_r,
                     expand_tools: exp_t,
                     unicode: uni,
+                    omitted_rows,
                     lines,
                 });
                 self.rewrap_count = self.rewrap_count.saturating_add(1);
@@ -422,11 +480,17 @@ impl TranscriptState {
         }
 
         // Scroll-anchor stability: when scrolled up and new rows arrive at the same
-        // wrap width, bump `offset_from_bottom` by added rows so visible content does not jump.
-        if !width_changed && self.offset_from_bottom > 0 && total_rows > prev_total {
+        // wrap width, bump `offset_from_bottom` by added rows (accounting for evictions & tail roll).
+        let evicted = std::mem::take(&mut self.evicted_rows);
+        let effective = total_rows
+            .saturating_add(evicted)
+            .saturating_add(rolled_rows)
+            .saturating_sub(top_notice_added);
+        if !width_changed && prev_total > 0 && self.offset_from_bottom > 0 && effective > prev_total
+        {
             self.offset_from_bottom = self
                 .offset_from_bottom
-                .saturating_add(total_rows - prev_total);
+                .saturating_add(effective - prev_total);
         }
         self.last_wrap_width = width;
         self.last_total_rows = total_rows;
@@ -448,7 +512,10 @@ impl TranscriptState {
         self.last_viewport_rows = usize::from(clipped.height);
 
         let total_rows = self.ensure_layout(usize::from(text_w), theme);
-        let max_off = total_rows.saturating_sub(usize::from(clipped.height));
+        let window_start = total_rows.saturating_sub(MAX_TRANSCRIPT_WINDOW_ROWS);
+        let clipped_head = window_start > 0;
+        let visible_total = total_rows - window_start + usize::from(clipped_head);
+        let max_off = visible_total.saturating_sub(usize::from(clipped.height));
         self.offset_from_bottom = self.offset_from_bottom.min(max_off);
 
         let canvas = theme.canvas_style();
@@ -471,8 +538,19 @@ impl TranscriptState {
             return;
         }
 
-        let start_row = max_off.saturating_sub(self.offset_from_bottom);
-        let end_row = start_row.saturating_add(usize::from(clipped.height));
+        let win_start = max_off.saturating_sub(self.offset_from_bottom);
+        let win_end = win_start.saturating_add(usize::from(clipped.height));
+        let notice_offset = usize::from(clipped_head);
+        if clipped_head && win_start == 0 {
+            let notice = Line::from(Span::styled(
+                truncate_end("  … Earlier rows omitted", usize::from(text_w)),
+                theme.dim_style(),
+            ));
+            draw_line(buf, content_area.x, content_area.y, text_w, &notice, canvas);
+        }
+        let start_row = window_start.saturating_add(win_start.saturating_sub(notice_offset));
+        let end_row = window_start.saturating_add(win_end.saturating_sub(notice_offset));
+        let top_pad = usize::from(clipped_head && win_start == 0);
         let mut cur_row = 0usize;
         let msg_count = self.messages.len();
 
@@ -488,7 +566,8 @@ impl TranscriptState {
                 let slice_start = start_row.saturating_sub(cur_row);
                 let slice_end = n.min(end_row.saturating_sub(cur_row));
                 for (i, line) in cache.lines[slice_start..slice_end].iter().enumerate() {
-                    let screen_y = content_area.y + (cur_row + slice_start + i - start_row) as u16;
+                    let screen_y =
+                        content_area.y + (top_pad + cur_row + slice_start + i - start_row) as u16;
                     if screen_y < content_area.bottom() {
                         draw_line(
                             buf,
@@ -553,9 +632,15 @@ impl TranscriptState {
     }
 
     fn enforce_bound(&mut self) {
-        if self.messages.len() > MAX_TRANSCRIPT_MESSAGES {
-            let excess = self.messages.len() - MAX_TRANSCRIPT_MESSAGES;
-            self.messages.drain(..excess);
+        if self.messages.len() > self.max_messages {
+            let excess = self.messages.len() - self.max_messages;
+            for msg in self.messages.drain(..excess) {
+                if let Some(cache) = msg.cache
+                    && !cache.lines.is_empty()
+                {
+                    self.evicted_rows = self.evicted_rows.saturating_add(cache.lines.len() + 1);
+                }
+            }
         }
     }
 }
@@ -567,14 +652,18 @@ fn build_message_lines(
     expand_tools: bool,
     unicode: bool,
     theme: &TuiTheme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, usize) {
     if let Some(card) = msg.tool.as_ref() {
-        return build_tool_card_lines(card, width, expand_tools, unicode, theme);
+        return (
+            build_tool_card_lines(card, width, expand_tools, unicode, theme),
+            0,
+        );
     }
     match msg.role {
-        TranscriptRole::Reasoning => {
-            build_reasoning_lines(&msg.body, width, show_reasoning, unicode, theme)
-        }
+        TranscriptRole::Reasoning => (
+            build_reasoning_lines(&msg.body, width, show_reasoning, unicode, theme),
+            0,
+        ),
         TranscriptRole::User => {
             let mut out = vec![Line::from(Span::styled(
                 "You",
@@ -582,13 +671,22 @@ fn build_message_lines(
                     .fg(theme.focus_accent_color())
                     .add_modifier(Modifier::BOLD),
             ))];
-            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 512);
-            for line in win.lines {
-                let mut spans = vec![Span::raw("  ")];
-                spans.extend(retint_spans(line.spans, theme.canvas_style(), theme));
-                out.push(Line::from(spans));
+            let tail =
+                render_plain_tail_prefixed_with_metadata("  ", &msg.body, width, theme.dim_style());
+            if tail.omitted_visual_lines > 0 {
+                out.push(Line::from(Span::styled(
+                    truncate_end("  … Earlier rows omitted", width),
+                    theme.dim_style(),
+                )));
             }
-            out
+            for line in tail.lines {
+                out.push(Line::from(retint_spans(
+                    line.spans,
+                    theme.canvas_style(),
+                    theme,
+                )));
+            }
+            (out, tail.omitted_visual_lines)
         }
         TranscriptRole::Assistant => {
             let mut out = vec![Line::from(Span::styled(
@@ -599,46 +697,72 @@ fn build_message_lines(
             ))];
             let blocks = parse_markdown(&msg.body);
             if blocks.is_empty() {
-                return out;
+                return (out, 0);
             }
-            let rendered = render_markdown_prefixed("  ", &msg.body, width, theme.dim_style());
-            for line in rendered {
+            let tail = render_markdown_tail_prefixed_with_metadata(
+                "  ",
+                &msg.body,
+                width,
+                theme.dim_style(),
+            );
+            if tail.omitted_visual_lines > 0 {
+                out.push(Line::from(Span::styled(
+                    truncate_end("  … Earlier rows omitted", width),
+                    theme.dim_style(),
+                )));
+            }
+            for line in tail.lines {
                 out.push(Line::from(retint_spans(
                     line.spans,
                     theme.canvas_style(),
                     theme,
                 )));
             }
-            // Subtle hint when unclosed or fenced code blocks are present is already styled.
             let _ = blocks
                 .iter()
                 .any(|b| matches!(b, MarkdownBlock::Code { .. }));
-            out
+            (out, tail.omitted_visual_lines)
         }
         TranscriptRole::System => {
             let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 64);
-            win.lines
+            let lines = win
+                .lines
                 .into_iter()
                 .map(|l| {
                     let mut spans = vec![Span::styled("· ", theme.dim_style())];
                     spans.extend(retint_spans(l.spans, theme.dim_style(), theme));
                     Line::from(spans)
                 })
-                .collect()
+                .collect();
+            (lines, 0)
         }
         TranscriptRole::Error => {
-            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 64);
+            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 256);
             let mark = if unicode { "× " } else { "x " };
-            win.lines
+            let lines = win
+                .lines
                 .into_iter()
                 .map(|l| {
                     let mut spans = vec![Span::styled(mark, theme.error_style())];
                     spans.extend(retint_spans(l.spans, theme.error_style(), theme));
                     Line::from(spans)
                 })
-                .collect()
+                .collect();
+            (lines, 0)
         }
-        TranscriptRole::Tool => Vec::new(),
+        TranscriptRole::Tool => {
+            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 128);
+            let lines = win
+                .lines
+                .into_iter()
+                .map(|l| {
+                    let mut spans = vec![Span::raw("  ")];
+                    spans.extend(retint_spans(l.spans, theme.dim_style(), theme));
+                    Line::from(spans)
+                })
+                .collect();
+            (lines, 0)
+        }
     }
 }
 

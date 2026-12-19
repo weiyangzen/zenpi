@@ -23,17 +23,14 @@ fn screen(state: &mut TuiState, width: u16, height: u16) -> String {
 }
 
 #[test]
-fn transcript_inspector_keeps_character_after_wide_emoji_visible_and_copy_exact() {
+fn transcript_keeps_character_after_wide_emoji_visible_and_copy_exact() {
     let mut state = TuiState::default();
     let text = "ab❤️X";
     state.push_message(MessageRole::Assistant, text);
     state.set_input("draft survives");
-    state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
-    // The inspector body is four cells wide. The heart occupies two cells,
-    // so X must wrap to the following row instead of being clipped by Paragraph.
     let rendered = screen(&mut state, 10, 12);
-    eprintln!("inspector narrow frame:\n{rendered}");
-    let copy = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    eprintln!("transcript narrow frame:\n{rendered}");
+    let copy = state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
     assert_eq!(copy, TuiAction::Copy(text.into()));
     assert_eq!(state.input(), "draft survives");
     assert!(

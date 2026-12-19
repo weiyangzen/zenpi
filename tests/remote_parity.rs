@@ -331,9 +331,7 @@ fn local_model_commands_cannot_change_configuration_under_durable_phone_follow_u
     let selection = agent.model_status().unwrap();
     let before = std::fs::read(&path).unwrap();
     let mut ui = TuiState::default();
-    let old_ui_model = ui
-        .zone_model(zenpi::view_model::Zone::Discussion)
-        .map(str::to_owned);
+    let old_model = agent.model().map(str::to_owned);
     dispatch_slash_command(
         SlashCommand::Model {
             name: Some("gpt-5.2-2025-12-11".into()),
@@ -341,10 +339,7 @@ fn local_model_commands_cannot_change_configuration_under_durable_phone_follow_u
         &mut ui,
         Some(&mut agent),
     );
-    assert_eq!(
-        ui.zone_model(zenpi::view_model::Zone::Discussion),
-        old_ui_model.as_deref()
-    );
+    assert_eq!(agent.model(), old_model.as_deref());
     assert!(
         ui.messages()
             .any(|message| message.role == zenpi::tui::MessageRole::Error)

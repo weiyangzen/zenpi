@@ -192,8 +192,10 @@ pub(crate) struct ProjectSessionCursor {
     pub next_sequence: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct ProjectSavedDraft {
+    pub input: String,
+    pub cursor: usize,
     pub messages: VecDeque<TuiMessage>,
     pub scroll: usize,
     pub busy: bool,
@@ -202,6 +204,23 @@ pub(crate) struct ProjectSavedDraft {
     pub session_snapshot: Option<SessionPaneSnapshot>,
     pub layout: Option<LayoutModel>,
     pub presets: BTreeMap<TabId, LayoutModel>,
+}
+
+impl Default for ProjectSavedDraft {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            cursor: 0,
+            messages: VecDeque::new(),
+            scroll: 0,
+            busy: false,
+            status: String::new(),
+            reasoning_folded: true,
+            session_snapshot: None,
+            layout: None,
+            presets: BTreeMap::new(),
+        }
+    }
 }
 
 /// Authoritative workspace & subtab projection owned by [`crate::tui::TuiState`].
@@ -284,6 +303,27 @@ impl WorkspaceStore {
                 && let Some(name) = Path::new(&meta.cwd).file_name().and_then(|s| s.to_str())
                 && !name.is_empty()
             {
+                let dup = self
+                    .project_tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != index)
+                    .any(|(_, other)| {
+                        self.project_metadata
+                            .get(other)
+                            .and_then(|m| Path::new(&m.cwd).file_name())
+                            .and_then(|s| s.to_str())
+                            == Some(name)
+                    });
+                if dup
+                    && let Some(parent) = Path::new(&meta.cwd)
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    return format!("{name} ({parent})");
+                }
                 return name.to_owned();
             }
         }
@@ -304,10 +344,11 @@ impl WorkspaceStore {
             return false;
         }
         let id = trimmed.to_owned();
-        self.project_tabs.push(id.clone());
+        let insert_at = (self.active_project + 1).min(self.project_tabs.len());
+        self.project_tabs.insert(insert_at, id.clone());
         self.project_metadata.entry(id.clone()).or_default();
         self.drafts.entry(id).or_default();
-        self.active_project = self.project_tabs.len() - 1;
+        self.active_project = insert_at;
         self.checkpoint_dirty = true;
         true
     }
@@ -325,7 +366,9 @@ impl WorkspaceStore {
         self.host_subtabs.remove(&removed);
         self.fallback_subtabs.remove(&removed);
         self.drafts.remove(&removed);
-        if self.active_project >= self.project_tabs.len() {
+        if index < self.active_project {
+            self.active_project -= 1;
+        } else if self.active_project >= self.project_tabs.len() {
             self.active_project = self.project_tabs.len() - 1;
         }
         self.checkpoint_dirty = true;
@@ -393,13 +436,14 @@ impl WorkspaceStore {
     }
 
     pub fn style_project_tab(&mut self, name: &str, style: &str) -> bool {
-        if self.project_index(name).is_none() || !PROJECT_STYLES.contains(&style) {
+        let lower = style.to_ascii_lowercase();
+        if self.project_index(name).is_none() || !PROJECT_STYLES.contains(&lower.as_str()) {
             return false;
         }
         self.project_metadata
             .entry(name.to_owned())
             .or_default()
-            .style = Some(style.to_owned());
+            .style = Some(lower);
         self.checkpoint_dirty = true;
         true
     }
@@ -909,7 +953,12 @@ impl WorkspaceStore {
                 } else {
                     self.drafts
                         .get(name)
-                        .map(|d| serde_json::json!({ "scroll": d.scroll, "reasoning_folded": d.reasoning_folded }))
+                        .map(|d| {
+                            serde_json::json!({
+                                "input": d.input, "cursor": d.cursor,
+                                "scroll": d.scroll, "reasoning_folded": d.reasoning_folded,
+                            })
+                        })
                         .unwrap_or_default()
                 };
                 let layout = if name == active_id {
@@ -1018,17 +1067,26 @@ impl WorkspaceStore {
                     d["reasoning_folded"].as_bool().unwrap_or(true),
                     d["scroll"].as_u64().unwrap_or(0) as usize,
                 );
+                let cursor = (d["cursor"].as_u64().unwrap_or(0) as usize).min(input.len());
                 if let Some(saved) = self.drafts.get_mut(name) {
                     (saved.scroll, saved.reasoning_folded) = (scroll, folded);
+                    if input.len() <= MAX_MESSAGE_BYTES {
+                        saved.input = input.to_owned();
+                        saved.cursor = cursor;
+                    }
                 }
                 if name == active_name && input.len() <= MAX_MESSAGE_BYTES {
-                    let cursor = (d["cursor"].as_u64().unwrap_or(0) as usize).min(input.len());
                     active_draft = (input.to_owned(), cursor, folded);
                 }
             }
-            if let Some(layout) = entry
-                .get("layout")
-                .and_then(|l| serde_json::from_value::<LayoutModel>(l.clone()).ok())
+            let schema_ver = value
+                .get("schema_version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3);
+            if schema_ver >= 3
+                && let Some(layout) = entry
+                    .get("layout")
+                    .and_then(|l| serde_json::from_value::<LayoutModel>(l.clone()).ok())
                 && let Some(saved) = self.drafts.get_mut(name)
             {
                 saved.layout = Some(layout);

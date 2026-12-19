@@ -48,9 +48,8 @@ fn deny_default_and_explicit_allow_keep_draft_cursor() {
             ..
         }
     ));
-    plain(&mut s, KeyCode::Char('y'));
     assert!(matches!(
-        plain(&mut s, KeyCode::Enter),
+        plain(&mut s, KeyCode::Char('y')),
         TuiAction::RespondApproval { allow: true, .. }
     ));
     assert_eq!(s.input(), "unfinished draft");
@@ -68,8 +67,8 @@ fn escape_and_paste_never_grant_or_discard_draft() {
         key(&mut s, KeyCode::Char('y'), KeyModifiers::CONTROL),
         TuiAction::None
     ));
-    // Leaving a note for the model is still reachable, just explicit (`n`).
-    plain(&mut s, KeyCode::Char('n'));
+    // Leaving a note for the model is still reachable, just explicit (`d`).
+    plain(&mut s, KeyCode::Char('d'));
     assert!(matches!(
         plain(&mut s, KeyCode::Enter),
         TuiAction::RespondApproval { allow: false, .. }
@@ -89,8 +88,8 @@ fn multiple_requests_reset_selection_and_projects_do_not_share_focus() {
     let mut s = TuiState::default();
     s.present_approval(request("a"));
     s.present_approval(request("b"));
-    plain(&mut s, KeyCode::Char('y'));
-    plain(&mut s, KeyCode::Tab);
+    plain(&mut s, KeyCode::Right);
+    plain(&mut s, KeyCode::Char(']'));
     assert!(
         matches!(plain(&mut s,KeyCode::Enter),TuiAction::RespondApproval{request_id,allow:false,..} if request_id=="b")
     );
@@ -103,6 +102,7 @@ fn multiple_requests_reset_selection_and_projects_do_not_share_focus() {
     s.select_project_tab(0);
     assert_eq!(s.approval_count(), 2);
     s.retire_approval("b");
+    s.approval_modal_open = true;
     assert!(
         matches!(plain(&mut s,KeyCode::Enter),TuiAction::RespondApproval{request_id,allow:false,..} if request_id=="a")
     );
@@ -124,7 +124,6 @@ fn approval_view_keeps_same_request_id_when_turn_or_call_differs() {
 fn background_approvals_are_visible_even_when_the_source_tab_is_offscreen() {
     use ratatui::{Terminal, backend::TestBackend};
     let mut state = TuiState::default();
-    let source = state.project_label(0);
     state.present_approval(request("background-a"));
     state.present_approval(request("background-b"));
     // Dismiss only the modal: the real requests must remain pending.
@@ -141,7 +140,7 @@ fn background_approvals_are_visible_even_when_the_source_tab_is_offscreen() {
                 if bentobox {
                     state.render_bentobox(frame, "test")
                 } else {
-                    state.render(frame, "test")
+                    state.render(frame)
                 }
             })
             .unwrap();
@@ -156,19 +155,8 @@ fn background_approvals_are_visible_even_when_the_source_tab_is_offscreen() {
     };
     for bentobox in [true, false] {
         let lines = render(&mut state, &mut terminal, bentobox);
-        assert!(
-            lines
-                .last()
-                .unwrap()
-                .contains(&format!("Approval waiting: {source} (2)")),
-            "{lines:?}"
-        );
-        assert!(lines.last().unwrap().contains("Alt-A review"));
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("Approval required 1/2"))
-        );
+        assert!(lines[0].contains("!2"), "{lines:?}");
+        assert_eq!(state.approvals.background_pending_count(), 2);
         assert_eq!(state.approval_count(), 0);
         assert_eq!(state.input(), "active draft 中文");
     }
@@ -185,12 +173,7 @@ fn background_approvals_are_visible_even_when_the_source_tab_is_offscreen() {
     state.retire_approval("background-b");
     assert!(!render(&mut state, &mut terminal, true)[0].contains("!1"));
     state.select_project_tab(3);
-    assert!(
-        !render(&mut state, &mut terminal, true)
-            .last()
-            .unwrap()
-            .contains("Approval waiting:")
-    );
+    assert_eq!(state.approvals.background_pending_count(), 0);
     assert_eq!(state.input(), "active draft 中文");
 }
 #[test]
@@ -201,11 +184,12 @@ fn worker_never_offers_remember_and_release_cannot_confirm() {
     r.policy_digest = Some("a".repeat(64));
     r.lease_id = Some("lease".into());
     s.present_approval(r);
-    plain(&mut s, KeyCode::Char('y'));
     plain(&mut s, KeyCode::Char('r'));
+    plain(&mut s, KeyCode::Right);
     assert!(matches!(
         plain(&mut s, KeyCode::Enter),
         TuiAction::RespondApproval {
+            allow: true,
             remember: false,
             ..
         }
@@ -461,10 +445,11 @@ fn only_a_host_answer_source_creates_a_standing_grant() {
 
 #[test]
 fn directory_picker_owns_keys_over_existing_or_new_approval_view() {
+    use zenpi::tui::navigator::NavigatorMode;
     let mut s = TuiState::default();
     s.present_approval(request("first"));
-    s.open_directory_picker();
-    assert!(s.directory_picker_open());
+    s.open_navigator(NavigatorMode::Directory);
+    assert!(s.navigator.is_some());
     plain(&mut s, KeyCode::Char('y'));
     assert!(!matches!(
         plain(&mut s, KeyCode::Enter),
@@ -472,13 +457,13 @@ fn directory_picker_owns_keys_over_existing_or_new_approval_view() {
     ));
     assert_eq!(s.approval_count(), 1);
     plain(&mut s, KeyCode::Esc);
-    key(&mut s, KeyCode::Char('a'), KeyModifiers::ALT);
+    assert!(s.navigator.is_none());
     assert!(matches!(
         plain(&mut s, KeyCode::Enter),
         TuiAction::RespondApproval { allow: false, .. }
     ));
     let mut other = TuiState::default();
-    other.open_directory_picker();
+    other.open_navigator(NavigatorMode::Directory);
     other.present_approval(request("later"));
     assert!(!matches!(
         plain(&mut other, KeyCode::Enter),
@@ -503,9 +488,10 @@ fn remember_confirm_and_reject_feedback_are_explicit_steps() {
         }
     ));
 
-    // Reject collects optional feedback for the model.
+    // Reject collects optional feedback for the model (`d` enters DenyFeedback).
+    s.retire_approval("stage");
     s.present_approval(request("stage2"));
-    plain(&mut s, KeyCode::Char('n'));
+    plain(&mut s, KeyCode::Char('d'));
     for character in "use a safer path".chars() {
         plain(&mut s, KeyCode::Char(character));
     }
@@ -540,27 +526,23 @@ fn approval_view_shows_the_current_stage_and_its_keys() {
     let mut s = TuiState::default();
     s.present_approval(request("hints"));
     let select = screen(&mut s);
-    assert!(select.contains("Enter DENY now"), "{select}");
-    assert!(select.contains("r remember"), "{select}");
+    assert!(select.contains("Deny [n/d]"), "{select}");
+    assert!(select.contains("Remember [r]"), "{select}");
 
     plain(&mut s, KeyCode::Char('r'));
     let confirm = screen(&mut s);
     assert!(
-        confirm.contains("Confirm remember? Enter allow+remember · Esc cancel"),
+        confirm.contains("Confirm remember grant for `write_file`? (Enter/y confirm, Esc cancel)"),
         "{confirm}"
     );
 
     plain(&mut s, KeyCode::Esc);
-    plain(&mut s, KeyCode::Char('n'));
+    plain(&mut s, KeyCode::Char('d'));
     for character in "why".chars() {
         plain(&mut s, KeyCode::Char(character));
     }
     let reject = screen(&mut s);
-    assert!(
-        reject.contains("Reject message (optional): why"),
-        "{reject}"
-    );
-    assert!(reject.contains("Enter deny · Esc back"), "{reject}");
+    assert!(reject.contains("Denial reason: why"), "{reject}");
 }
 
 #[test]

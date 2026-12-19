@@ -604,7 +604,18 @@ pub fn render_live_shell_to_buffer(
     //    (d) Ephemeral 1-row ModeBar (0 rows in Normal mode!).
     let mut overlay_cursor = None;
     if let Some(nav) = state.navigator.as_mut() {
-        render_navigator(nav, &theme, area, buf, &mut state.hits.navigator_hits);
+        let nav_surface = if main_area.width >= 48 {
+            main_area
+        } else {
+            area
+        };
+        render_navigator(
+            nav,
+            &theme,
+            nav_surface,
+            buf,
+            &mut state.hits.navigator_hits,
+        );
         overlay_cursor = state.hits.navigator_hits.cursor_pos;
     }
 
@@ -707,9 +718,11 @@ mod tests {
 
     #[test]
     fn mode_bar_appears_only_outside_normal_mode() {
-        let mut state = TuiState::default();
-        state.interaction_mode = InteractionMode::Navigate {
-            update_ready: false,
+        let mut state = TuiState {
+            interaction_mode: InteractionMode::Navigate {
+                update_ready: false,
+            },
+            ..TuiState::default()
         };
         let area = Rect::new(0, 0, 100, 30);
         let mut buf = Buffer::empty(area);

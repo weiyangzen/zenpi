@@ -73,6 +73,7 @@ pub struct ApprovalItem {
     pub summary: String,
     pub diff_path: Option<String>,
     pub diff_patch: Option<String>,
+    pub diff_truncated: bool,
     pub project_label: Option<String>,
 }
 
@@ -80,11 +81,14 @@ impl ApprovalItem {
     /// Construct from a local [`ApprovalRequest`] with computed SHA-256 digest.
     pub fn from_request(req: &ApprovalRequest, project_label: Option<String>) -> Self {
         let digest = req.digest().unwrap_or_default();
-        let (diff_path, diff_patch) = match req.preview.as_ref() {
-            Some(ToolPreview::Diff { path, patch, .. }) => {
-                (Some(path.clone()), Some(patch.clone()))
-            }
-            None => (None, None),
+        let (diff_path, diff_patch, diff_truncated) = match req.preview.as_ref() {
+            Some(ToolPreview::Diff {
+                path,
+                patch,
+                truncated,
+                ..
+            }) => (Some(path.clone()), Some(patch.clone()), *truncated),
+            None => (None, None, false),
         };
         let summary = serde_json::to_string(&req.arguments).unwrap_or_default();
         Self {
@@ -99,6 +103,7 @@ impl ApprovalItem {
             summary,
             diff_path,
             diff_patch,
+            diff_truncated,
             project_label,
         }
     }
@@ -122,6 +127,7 @@ impl ApprovalItem {
             summary: pending.summary.clone(),
             diff_path: None,
             diff_patch: None,
+            diff_truncated: false,
             project_label,
         }
     }
@@ -321,11 +327,11 @@ impl ApprovalInspectorState {
 
     /// Push a pending approval; always resets decision selection to default-deny.
     pub fn push_item(&mut self, item: ApprovalItem) {
-        if let Some(existing) = self
-            .queue
-            .iter_mut()
-            .find(|q| q.request_id == item.request_id)
-        {
+        if let Some(existing) = self.queue.iter_mut().find(|q| {
+            q.request_id == item.request_id
+                && q.turn_id == item.turn_id
+                && q.call_id == item.call_id
+        }) {
             *existing = item;
         } else {
             self.queue.push(item);
@@ -395,9 +401,13 @@ impl ApprovalInspectorState {
             self.selected_option = ApprovalOption::Deny;
         }
 
+        let has_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+
         match self.stage {
             ApprovalStage::ConfirmRemember => match key.code {
-                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Enter if !has_mod => {
                     self.stage = ApprovalStage::Select;
                     if !cur.can_remember() {
                         return ApprovalUiAction::RefreshStale {
@@ -411,7 +421,21 @@ impl ApprovalInspectorState {
                         preview_digest: cur.preview_digest,
                     }
                 }
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                KeyCode::Char('y' | 'Y') if !has_mod => {
+                    self.stage = ApprovalStage::Select;
+                    if !cur.can_remember() {
+                        return ApprovalUiAction::RefreshStale {
+                            request_id: cur.request_id,
+                        };
+                    }
+                    ApprovalUiAction::ApproveRemember {
+                        request_id: cur.request_id,
+                        turn_id: cur.turn_id,
+                        call_id: cur.call_id,
+                        preview_digest: cur.preview_digest,
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'N') if !has_mod => {
                     self.stage = ApprovalStage::Select;
                     self.selected_option = ApprovalOption::Deny;
                     ApprovalUiAction::None
@@ -443,11 +467,7 @@ impl ApprovalInspectorState {
                     }
                     ApprovalUiAction::None
                 }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT)
-                        && !ch.is_control() =>
-                {
+                KeyCode::Char(ch) if !has_mod && !ch.is_control() => {
                     if self.feedback_buffer.len() < 512 {
                         self.feedback_buffer.push(ch);
                     }
@@ -473,12 +493,28 @@ impl ApprovalInspectorState {
                     self.selected_option = allowed[(pos + 1) % allowed.len()];
                     ApprovalUiAction::None
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     self.diff_scroll = self.diff_scroll.saturating_sub(1);
                     ApprovalUiAction::None
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if !has_mod => {
+                    self.diff_scroll = self.diff_scroll.saturating_sub(1);
+                    ApprovalUiAction::None
+                }
+                KeyCode::Down => {
                     self.scroll_diff_down(1);
+                    ApprovalUiAction::None
+                }
+                KeyCode::Char('j') if !has_mod => {
+                    self.scroll_diff_down(1);
+                    ApprovalUiAction::None
+                }
+                KeyCode::Home => {
+                    self.diff_scroll = 0;
+                    ApprovalUiAction::None
+                }
+                KeyCode::End => {
+                    self.diff_scroll = usize::MAX;
                     ApprovalUiAction::None
                 }
                 KeyCode::PageUp => {
@@ -491,21 +527,21 @@ impl ApprovalInspectorState {
                     self.scroll_diff_down(self.last_diff_viewport.max(4));
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('[') if self.queue.len() > 1 => {
+                KeyCode::Char('[') if !has_mod && self.queue.len() > 1 => {
                     self.selected_index =
                         (self.selected_index + self.queue.len() - 1) % self.queue.len();
                     self.reset_item_controls();
                     ApprovalUiAction::None
                 }
-                KeyCode::Char(']') if self.queue.len() > 1 => {
+                KeyCode::Char(']') if !has_mod && self.queue.len() > 1 => {
                     self.selected_index = (self.selected_index + 1) % self.queue.len();
                     self.reset_item_controls();
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('R') => ApprovalUiAction::RefreshStale {
+                KeyCode::Char('R') if !has_mod => ApprovalUiAction::RefreshStale {
                     request_id: cur.request_id,
                 },
-                KeyCode::Char('y') | KeyCode::Char('a') => {
+                KeyCode::Char('y' | 'a') if !has_mod => {
                     if !cur.can_approve() {
                         // Hard-disabled when stale_preview == true!
                         self.selected_option = ApprovalOption::RefreshStale;
@@ -518,7 +554,7 @@ impl ApprovalInspectorState {
                         preview_digest: cur.preview_digest,
                     }
                 }
-                KeyCode::Char('r') => {
+                KeyCode::Char('r') if !has_mod => {
                     if !cur.can_remember() {
                         return ApprovalUiAction::None;
                     }
@@ -526,12 +562,12 @@ impl ApprovalInspectorState {
                     self.stage = ApprovalStage::ConfirmRemember;
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('d') | KeyCode::Char('f') => {
+                KeyCode::Char('d' | 'f') if !has_mod => {
                     self.selected_option = ApprovalOption::Deny;
                     self.stage = ApprovalStage::DenyFeedback;
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('n') => ApprovalUiAction::Deny {
+                KeyCode::Char('n') if !has_mod => ApprovalUiAction::Deny {
                     request_id: cur.request_id,
                     turn_id: cur.turn_id,
                     call_id: cur.call_id,
@@ -659,7 +695,11 @@ impl ApprovalInspectorState {
         let stack = modal_stack_areas(
             inner,
             ModalStackSpec {
-                header_height: if cur.stale_preview { 2 } else { 1 },
+                header_height: if cur.stale_preview || cur.diff_truncated {
+                    2
+                } else {
+                    1
+                },
                 footer_height: 1,
                 actions_height: 1,
                 gap: 0,
@@ -711,6 +751,16 @@ impl ApprovalInspectorState {
                 usize::from(stack.header.width),
                 theme.badge_style(BadgeKind::Error),
             );
+        } else if cur.diff_truncated && stack.header.height >= 2 {
+            let warn = " Preview truncated — review carefully before approving ";
+            let wtext = truncate_end(warn, usize::from(stack.header.width));
+            buf.set_stringn(
+                stack.header.x,
+                stack.header.y + 1,
+                wtext,
+                usize::from(stack.header.width),
+                theme.badge_style(BadgeKind::Warn),
+            );
         }
 
         // Scrollable diff/preview content area with slim scrollbar.
@@ -755,31 +805,31 @@ impl ApprovalInspectorState {
             }
         }
 
-        // Action pills row (default-deny highlighted; Approve disabled when stale).
+        // Action pills row (default-deny highlighted; prioritize Refresh when stale).
         if let Some(actions) = stack.actions {
             let mut x = actions.x;
-            let pills: Vec<(ApprovalOption, &str, bool)> = vec![
-                (ApprovalOption::Deny, " Deny [n/d] ", true),
-                (
-                    ApprovalOption::ApproveOnce,
-                    " Approve Once [y] ",
-                    cur.can_approve(),
-                ),
-                (
-                    ApprovalOption::ApproveRemember,
-                    " Remember [r] ",
-                    cur.can_remember(),
-                ),
-                (
-                    ApprovalOption::RefreshStale,
-                    " Refresh [R] ",
-                    cur.stale_preview,
-                ),
-            ];
+            let pills: Vec<(ApprovalOption, &str, bool)> = if cur.stale_preview {
+                vec![
+                    (ApprovalOption::Deny, " Deny [n/d] ", true),
+                    (ApprovalOption::RefreshStale, " Refresh [R] ", true),
+                    (ApprovalOption::ApproveOnce, " Approve [y] ", false),
+                ]
+            } else {
+                vec![
+                    (ApprovalOption::Deny, " Deny [n/d] ", true),
+                    (
+                        ApprovalOption::ApproveOnce,
+                        " Approve [y] ",
+                        cur.can_approve(),
+                    ),
+                    (
+                        ApprovalOption::ApproveRemember,
+                        " Remember [r] ",
+                        cur.can_remember(),
+                    ),
+                ]
+            };
             for (opt, label, enabled) in pills {
-                if opt == ApprovalOption::RefreshStale && !cur.stale_preview {
-                    continue;
-                }
                 let style = if !enabled {
                     theme.dim_style().add_modifier(Modifier::CROSSED_OUT)
                 } else if self.selected_option == opt {
@@ -816,30 +866,31 @@ impl ApprovalInspectorState {
             return;
         }
         let body = cur.diff_patch.as_deref().unwrap_or(&cur.summary);
-        let lines: Vec<&str> = if body.is_empty() {
-            vec!["(no diff preview)"]
+        let text = if body.is_empty() {
+            "(no diff preview)"
         } else {
-            body.lines().collect()
+            body
         };
-        let total = lines.len();
-        let vis = usize::from(area.height);
-        self.last_diff_rows = total;
-        self.last_diff_viewport = vis;
-        let max_off = total.saturating_sub(vis);
-        self.diff_scroll = self.diff_scroll.min(max_off);
-
         let gutter = scrollbar_gutter_width(true, false, area.width);
         let text_w = usize::from(area.width.saturating_sub(gutter).max(1));
+        let vis = usize::from(area.height);
+        let win = crate::render::render_plain_window(text, text_w, self.diff_scroll, vis);
+        self.last_diff_rows = win.total_lines;
+        self.last_diff_viewport = vis;
+        self.diff_scroll = win.offset;
 
-        for (i, raw) in lines.iter().skip(self.diff_scroll).take(vis).enumerate() {
+        for (i, line) in win.lines.iter().enumerate() {
             let y = area.y + i as u16;
-            let style = diff_line_style(raw, theme);
-            buf.set_stringn(area.x, y, truncate_end(raw, text_w), text_w, style);
+            let raw: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let style = diff_line_style(&raw, theme);
+            buf.set_stringn(area.x, y, &raw, text_w, style);
         }
 
         if gutter > 0 {
+            let max_off = win.total_lines.saturating_sub(vis);
             let offset_from_bottom = max_off.saturating_sub(self.diff_scroll);
-            let metrics = ScrollbarMetrics::compute(vis, total, offset_from_bottom, area.height);
+            let metrics =
+                ScrollbarMetrics::compute(vis, win.total_lines, offset_from_bottom, area.height);
             let track = Rect::new(area.right() - 1, area.y, 1, area.height);
             render_slim_scrollbar(track, metrics.as_ref(), focused, theme, buf);
         }
@@ -886,6 +937,7 @@ mod tests {
             summary: "edit src/slash.rs".into(),
             diff_path: Some("src/slash.rs".into()),
             diff_patch: Some("@@ -1,2 +1,2 @@\n-old line\n+new line\n".into()),
+            diff_truncated: false,
             project_label: Some("zenpi".into()),
         }
     }

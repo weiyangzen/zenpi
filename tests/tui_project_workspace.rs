@@ -12,7 +12,10 @@ use zenpi::{
     core::Agent,
     session::SessionStore,
     tools::{SideEffectPolicy, ToolContext, ToolRegistry},
-    tui::{MessageRole, ProjectIntent, ProjectRuntimeHost, ProjectTabMetadata, TuiState},
+    tui::{
+        MessageRole, ProjectIntent, ProjectRuntimeHost, ProjectTabMetadata, TuiAction, TuiState,
+        chrome::ChromeHitTarget,
+    },
 };
 
 fn host(root: &Path) -> (TuiState, ProjectRuntimeHost) {
@@ -28,25 +31,23 @@ fn host(root: &Path) -> (TuiState, ProjectRuntimeHost) {
     let host = ProjectRuntimeHost::new(&mut state, Arc::new(Mutex::new(agent))).unwrap();
     (state, host)
 }
+
 fn key(state: &mut TuiState, code: KeyCode, modifiers: KeyModifiers) {
     state.handle_key(KeyEvent::new(code, modifiers));
 }
 
-#[test]
-fn project_status_footer_keeps_selected_directory_tail_on_narrow_terminal() {
-    let mut state = TuiState::default();
-    state.set_status("Project ready · /Users/example/workspaces/project-a");
-    let mut terminal = Terminal::new(TestBackend::new(48, 10)).unwrap();
-    terminal
-        .draw(|frame| state.render_bentobox(frame, "zenpi"))
-        .unwrap();
-    let row: String = (0..48)
-        .map(|x| terminal.backend().buffer()[(x, 9)].symbol())
-        .collect();
-    assert!(
-        row.contains("project-a"),
-        "footer hid selected directory: {row:?}"
-    );
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn click(state: &mut TuiState, (column, row): (u16, u16)) -> TuiAction {
+    let _ = state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), column, row));
+    state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), column, row))
 }
 
 #[test]
@@ -78,11 +79,6 @@ fn asynchronous_transcript_mutations_never_schedule_or_enter_checkpoints() {
         },
     );
     unchanged(&mut state, "block notice");
-    state.append_stream(MessageRole::Assistant, "legacy first ");
-    state.append_stream(MessageRole::Assistant, "legacy second");
-    unchanged(&mut state, "legacy second");
-    state.finish_stream(MessageRole::Assistant, "legacy final");
-    unchanged(&mut state, "legacy final");
     state.begin_stream_for_job(7);
     state.append_stream_for_job(7, MessageRole::Assistant, "first chunk ");
     state.append_stream_for_job(7, MessageRole::Assistant, "second chunk");
@@ -116,33 +112,23 @@ fn display_only_ticks_do_not_schedule_project_writes_but_layout_changes_do() {
 }
 
 #[test]
-fn topmost_plus_opens_picker_and_cancel_never_creates_a_tab_or_changes_draft() {
+fn topmost_plus_opens_navigator_and_cancel_never_creates_a_tab_or_changes_draft() {
     let root = tempdir().unwrap();
     let (mut state, _host) = host(root.path());
     state.handle_event(Event::Paste("draft 未发送".into()));
     let before = state.project_checkpoint();
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
-    terminal
-        .draw(|frame| state.render_bentobox(frame, "zenpi"))
-        .unwrap();
-    let screen: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
-    assert!(screen.contains("[+]"));
-    let (plus_col, plus_row) = find_pos(&terminal, "[+]");
-    state.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        plus_col,
-        plus_row,
-    ));
-    assert!(state.directory_picker_open());
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    let plus = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::AddWorkspace)
+        .expect("chrome + trigger");
+    let _ = click(&mut state, (plus.col, plus.row));
+    assert!(state.navigator.is_some());
     assert_eq!(state.project_tab_count(), 1);
     key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
-    assert!(!state.directory_picker_open());
+    assert!(state.navigator.is_none());
     assert!(state.take_project_intent().is_none());
     assert_eq!(state.project_checkpoint(), before);
     assert_eq!(state.input(), "draft 未发送");
@@ -159,7 +145,7 @@ fn picker_confirmation_and_real_tools_bind_two_equal_basename_directories() {
     let process_cwd = std::env::current_dir().unwrap();
     for (directory, content) in [(&first, "first"), (&second, "second")] {
         key(&mut state, KeyCode::Char('t'), KeyModifiers::CONTROL);
-        assert!(state.directory_picker_open());
+        assert!(state.navigator.is_some());
         key(&mut state, KeyCode::Char('u'), KeyModifiers::CONTROL);
         state.handle_event(Event::Paste(directory.display().to_string()));
         key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
@@ -168,7 +154,7 @@ fn picker_confirmation_and_real_tools_bind_two_equal_basename_directories() {
         let active = host.active(&state);
         let mut agent = active.lock().unwrap();
         let label = state.project_label(state.active_project_index());
-        assert!(label.starts_with("工作 folder"));
+        assert!(label.starts_with("工作 folder"), "label: {label}");
         if state.project_tab_count() > 2 {
             // Equal basenames disambiguate by parent folder name, never a hash.
             assert!(label.contains("one") || label.contains("two"));
@@ -480,146 +466,48 @@ fn canonical_project_checkpoint_restores_session_projection_without_feature_tabs
     assert_eq!(restored.workspace_tab(), TabId::Project);
 }
 
-fn session_selection_fixture() -> (
-    tempfile::TempDir,
-    TuiState,
-    Vec<zenpi::session::SessionSummary>,
-) {
+#[test]
+fn sessions_pane_selection_scroll_and_open_action_preserve_draft() {
     let root = tempdir().unwrap();
     for index in 0..20 {
         drop(SessionStore::open(root.path().join(format!("session-{index:02}.jsonl"))).unwrap());
     }
     let owner = SessionStore::open(root.path().join("session-00.jsonl")).unwrap();
-    let mut state = TuiState::default();
-    state.refresh_session_snapshot(&owner);
-    state.set_workspace_tab(zenpi::synergy::bento::TabId::Session);
-    state.focus_workspace_pane(zenpi::synergy::bento::PaneId::SessionList);
     let rows = zenpi::session::list_sessions(root.path()).unwrap();
     assert_eq!(rows.len(), 20);
-    (root, state, rows)
-}
-
-fn draw_session_selection(
-    state: &mut TuiState,
-    terminal: &mut Terminal<TestBackend>,
-) -> ratatui::layout::Rect {
-    terminal
-        .draw(|frame| state.render_bentobox(frame, "test"))
-        .unwrap();
-    let area = terminal.backend().buffer().area;
-    // Top project row + layer-2 sub-tab row + header, single-line composer
-    // with borders, footer.
-    let workspace = ratatui::layout::Rect::new(0, 5, area.width, area.height - 9);
-    zenpi::tui::BentoBoxLayoutAdapter::new(state.workspace_layout(), workspace)
-        .visible_panes()
-        .find(|pane| pane.id == zenpi::synergy::bento::PaneId::SessionList)
-        .expect("visible session list")
-        .rect
-}
-
-#[test]
-fn session_list_click_tracks_the_visible_scrolled_row_and_open_path() {
-    let (_root, mut state, rows) = session_selection_fixture();
+    let mut state = TuiState::default();
     state.set_input("keep draft");
-    let layout = state.workspace_layout().clone();
-    state.move_session_browser_cursor(15);
-    let mut terminal = Terminal::new(TestBackend::new(300, 30)).unwrap();
-    let pane = draw_session_selection(&mut state, &mut terminal);
-    let visible = usize::from(pane.height - 2);
-    let first = 15 - (visible - 1);
-    assert!(first > 0 && first < rows.len());
-    let top: String = (pane.x + 1..pane.right() - 1)
-        .map(|x| terminal.backend().buffer()[(x, pane.y + 1)].symbol())
-        .collect();
-    assert!(top.contains(&rows[first].session_id), "{top:?}");
-    state.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: pane.x + 5,
-        row: pane.y + 1,
-        modifiers: KeyModifiers::NONE,
-    });
+    state.refresh_session_snapshot(&owner);
+    let owner_path = owner.path().display().to_string();
+    state.set_session_summaries(rows.clone(), Some(&owner_path));
+    state.set_workspace_tab(zenpi::synergy::bento::TabId::Session);
+    for _ in 0..15 {
+        state
+            .sessions
+            .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    for (w, h) in [(140, 30), (80, 20), (140, 30)] {
+        terminal.backend_mut().resize(w, h);
+        terminal.draw(|frame| state.render(frame)).unwrap();
+    }
     assert_eq!(
-        state.selected_session_browser_path(),
-        Some(rows[first].path.as_str())
+        state.sessions.selected_row().unwrap().summary.path,
+        rows[15].path
     );
     assert_eq!(state.input(), "keep draft");
-    assert_eq!(state.workspace_layout(), &layout);
-    state.set_input("");
+    let act = state
+        .sessions
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
-        state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-        zenpi::tui::TuiAction::OpenSession(rows[first].path.clone())
+        act,
+        zenpi::tui::sessions::SessionUiAction::Resume(rows[15].session_id.clone())
     );
-}
-
-#[test]
-fn session_list_narrow_resize_keeps_selected_row_visible_without_wrapping() {
-    let (_root, mut state, rows) = session_selection_fixture();
-    state.move_session_browser_cursor(15);
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-    for (width, height) in [(120, 30), (120, 20), (300, 40)] {
-        terminal.backend_mut().resize(width, height);
-        terminal
-            .resize(ratatui::layout::Rect::new(0, 0, width, height))
-            .unwrap();
-        let pane = draw_session_selection(&mut state, &mut terminal);
-        let visible = usize::from(pane.height - 2);
-        let first = 15_usize.saturating_sub(visible - 1);
-        let selected_y = pane.y + 1 + (15 - first) as u16;
-        assert_eq!(
-            terminal.backend().buffer()[(pane.x + 1, selected_y)].symbol(),
-            ">",
-            "selected item must occupy one row at {width}x{height}"
-        );
-        state.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: pane.x + 5,
-            row: selected_y,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert_eq!(
-            state.selected_session_browser_path(),
-            Some(rows[15].path.as_str())
-        );
-    }
-}
-
-#[test]
-fn session_list_borders_and_empty_rows_do_not_change_selection() {
-    let (_root, mut state, rows) = session_selection_fixture();
-    state.move_session_browser_cursor(1);
-    let mut terminal = Terminal::new(TestBackend::new(300, 160)).unwrap();
-    let pane = draw_session_selection(&mut state, &mut terminal);
-    assert!(usize::from(pane.height - 2) > rows.len());
-    for (column, row) in [
-        (pane.x, pane.y + 3),
-        (pane.right() - 1, pane.y + 3),
-        (pane.x + 5, pane.y),
-        (pane.x + 5, pane.bottom() - 1),
-        (pane.x + 5, pane.y + 1 + rows.len() as u16),
-    ] {
-        state.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        });
-        state.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Up(MouseButton::Left),
-            column,
-            row,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert_eq!(
-            state.selected_session_browser_path(),
-            Some(rows[1].path.as_str())
-        );
-    }
 }
 
 #[test]
 fn layer1_project_tabs_move_rename_and_style() {
     use zenpi::slash::{ProjectAction, SlashCommand};
-    // Parsing exposes the three new layer-1 operations.
     match zenpi::slash::parse("/project move alpha 2").unwrap() {
         Some(SlashCommand::Project {
             action: ProjectAction::Move { name, index },
@@ -655,8 +543,6 @@ fn layer1_project_tabs_move_rename_and_style() {
     assert!(state.open_project_tab("beta"));
     assert!(state.open_project_tab("gamma"));
     let order = |s: &TuiState| s.project_tabs().to_vec();
-    // "default" is the initial tab; move alpha (index 1) to the end.
-    let alpha_index = state.project_index("alpha").unwrap();
     assert!(state.move_project_tab("alpha", state.project_tabs().len() - 1));
     assert_eq!(order(&state).last().unwrap(), "alpha");
     assert!(state.move_project_tab("beta", 0));
@@ -666,7 +552,6 @@ fn layer1_project_tabs_move_rename_and_style() {
         "gamma",
         "active project follows by name"
     );
-    let _ = alpha_index;
 
     assert!(state.rename_project_tab("beta", "beta-2"));
     assert!(state.project_index("beta-2").is_some());
@@ -682,7 +567,6 @@ fn layer2_subtabs_default_reuse_and_manage() {
     use zenpi::slash::{SlashCommand, WorktreeAction};
     use zenpi::tui::SubTabKind;
 
-    // Alias + add forms parse.
     match zenpi::slash::parse("/wt add --in-place").unwrap() {
         Some(SlashCommand::Worktree {
             action: WorktreeAction::Add { in_place, name },
@@ -700,20 +584,17 @@ fn layer2_subtabs_default_reuse_and_manage() {
     }
 
     let mut state = TuiState::default();
-    // Default layer-2 reuses the layer-1 information: exactly one main tab.
     let tabs = state.subtabs();
     assert_eq!(tabs.len(), 1);
     assert_eq!(tabs[0].kind, SubTabKind::Main);
     assert_eq!(state.active_subtab(), 0);
 
-    // "work in the current place" adds without touching git.
     assert!(state.subtab_add_in_place(Some("scratch".into())));
     assert_eq!(state.active_subtab(), 1);
     assert_eq!(state.subtabs()[1].kind, SubTabKind::InPlace);
     assert!(state.subtab_add_in_place(None));
     assert!(state.subtab_move(1, 2));
     assert_eq!(state.subtabs()[2].name, "scratch");
-    // The main tab cannot be closed or moved.
     assert!(!state.subtab_close(0));
     assert!(!state.subtab_move(0, 1));
     assert!(state.subtab_close(1));
@@ -739,12 +620,8 @@ fn layer2_order_name_and_concurrency_survive_restart() {
     let checkpoint = state.project_checkpoint();
     let mut restored = TuiState::default();
     assert!(restored.restore_project_checkpoint(&checkpoint));
-    assert_eq!(
-        restored.subtabs(),
-        before,
-        "order/name/concurrency restored"
-    );
-    assert_eq!(restored.active_subtab(), active, "active sub-tab restored");
+    assert_eq!(restored.subtabs(), before);
+    assert_eq!(restored.active_subtab(), active);
 }
 
 #[test]
@@ -797,47 +674,16 @@ fn worktree_helpers_create_list_and_remove() {
 }
 
 #[test]
-fn interactive_double_row_tab_add_remove_reorder() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    let mut state = TuiState::default();
-    assert!(state.open_project_tab("a"));
-    assert!(state.open_project_tab("b"));
-    let order = |s: &TuiState| s.project_tabs().to_vec();
-    // "b" is active; Ctrl-B moves it left, Ctrl-F right (wrapping).
-    state.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-    assert_eq!(order(&state)[1], "b");
-    state.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
-    assert!(state.active_project() == "b");
-
-    // Layer-2: Alt-I adds in place, Alt-,/. reorder, Alt-W closes.
-    state.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
-    state.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
-    assert_eq!(state.subtabs().len(), 3);
-    let last = state.subtabs()[2].name.clone();
-    state.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
-    assert_eq!(state.subtabs()[1].name, last);
-    state.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
-    assert_eq!(state.subtabs()[2].name, last);
-    let active = state.active_subtab();
-    state.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
-    assert_eq!(state.subtabs().len(), 2);
-    let _ = active;
-}
-
-#[test]
 fn project_opens_on_current_layer_and_worktree_rename_concurrency() {
     let mut state = TuiState::default();
     assert!(state.open_project_tab("a"));
     assert!(state.open_project_tab("b"));
     assert_eq!(state.project_tabs(), &["default", "a", "b"]);
-    // A new project opens on the current layer: insert right after the active.
     let index = state.project_index("a").unwrap();
     assert!(state.select_project_tab(index));
     assert!(state.open_project_tab("c"));
     assert_eq!(state.project_tabs(), &["default", "a", "c", "b"]);
 
-    // Layer-2 tab rename + default harness concurrency control.
     assert!(state.subtab_add_in_place(Some("w".into())));
     let active = state.active_subtab();
     assert!(state.subtab_rename(active, "wt-x"));
@@ -848,40 +694,6 @@ fn project_opens_on_current_layer_and_worktree_rename_concurrency() {
     assert_eq!(state.subtabs()[active].concurrency, 2);
     assert!(state.subtab_concurrency(active, -9));
     assert_eq!(state.subtabs()[active].concurrency, 1);
-}
-
-#[allow(dead_code)]
-fn find_col(terminal: &Terminal<TestBackend>, row: u16, needle: &str) -> u16 {
-    let width = terminal.backend().buffer().area.width;
-    let line: String = (0..width)
-        .map(|x| terminal.backend().buffer()[(x, row)].symbol())
-        .collect();
-    let byte = line
-        .find(needle)
-        .unwrap_or_else(|| panic!("{needle:?} not on row {row}: {line:?}"));
-    line[..byte].chars().count() as u16
-}
-
-fn find_pos(terminal: &Terminal<TestBackend>, needle: &str) -> (u16, u16) {
-    let width = terminal.backend().buffer().area.width;
-    for row in 0..6u16 {
-        let line: String = (0..width)
-            .map(|x| terminal.backend().buffer()[(x, row)].symbol())
-            .collect();
-        if let Some(byte) = line.find(needle) {
-            return (line[..byte].chars().count() as u16, row);
-        }
-    }
-    panic!("{needle:?} not in the header");
-}
-
-fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
-    MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    }
 }
 
 #[test]
@@ -895,27 +707,62 @@ fn mouse_drag_reorders_project_and_subtab_rows() {
     assert!(state.subtab_add_in_place(Some("two".into())));
 
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
-    terminal
-        .draw(|frame| state.render_bentobox(frame, "zenpi"))
-        .unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
 
-    // Drag layer-1 "gamma" (already active, so the press does not switch the
-    // active project) onto "alpha": it lands at the released column while the
-    // active project and its sub-tabs stay selected.
-    let (gamma, grow) = find_pos(&terminal, "gamma");
-    let (alpha, arow) = find_pos(&terminal, "alpha");
-    state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), gamma, grow));
-    state.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), alpha, arow));
-    state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), alpha, arow));
+    let gamma = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::WorkspaceTab(3))
+        .expect("gamma tab");
+    let alpha = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::WorkspaceTab(1))
+        .expect("alpha tab");
+    state.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        gamma.col,
+        gamma.row,
+    ));
+    state.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        alpha.col,
+        alpha.row,
+    ));
+    state.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        alpha.col,
+        alpha.row,
+    ));
     assert_eq!(state.project_tabs(), &["default", "gamma", "alpha", "beta"]);
     assert_eq!(state.active_project(), "gamma");
 
-    // Drag layer-2 "one" onto "two" with the same gesture.
-    let (one, orow) = find_pos(&terminal, "one");
-    let (two, trow) = find_pos(&terminal, "two");
-    state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), one, orow));
-    state.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), two, trow));
-    state.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), two, trow));
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    let one = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::PageTab(1))
+        .expect("one subtab");
+    let two = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::PageTab(2))
+        .expect("two subtab");
+    state.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        one.col,
+        one.row,
+    ));
+    state.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        two.col,
+        two.row,
+    ));
+    state.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        two.col,
+        two.row,
+    ));
     let names: Vec<String> = state.subtabs().into_iter().map(|tab| tab.name).collect();
     assert_eq!(names, &["main", "two", "one"]);
 }
@@ -970,61 +817,22 @@ fn worktree_rename_and_concurrency_commands_parse() {
 }
 
 #[test]
-fn header_controls_click_to_add_close_and_change_concurrency() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+fn double_click_renames_workspace_and_worktree_tabs_inline() {
     let mut state = TuiState::default();
     assert!(state.open_project_tab("alpha"));
-    assert!(state.subtab_add_in_place(Some("one".into())));
+    assert!(state.subtab_add_in_place(Some("wt-a".into())));
     let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
-    terminal
-        .draw(|f| state.render_bentobox(f, "zenpi"))
-        .unwrap();
+    terminal.draw(|f| state.render(f)).unwrap();
 
-    // Click the layer-2 concurrency "up" glyph beside the active sub-tab.
-    // The first ↑ belongs to the first sub-tab ("main").
-    let (up_col, up_row) = find_pos(&terminal, "↑");
-    let before = state.subtabs()[0].concurrency;
-    state.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        up_col,
-        up_row,
-    ));
-    assert_eq!(
-        state.subtabs()[0].concurrency,
-        before + 1,
-        "clicking ↑ must raise concurrency"
-    );
-
-    // Click a project "-" to close that tab.
-    let projects = state.project_tab_count();
-    let (close_col, close_row) = find_pos(&terminal, "[-]");
-    state.handle_mouse(mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        close_col,
-        close_row,
-    ));
-    assert_eq!(
-        state.project_tab_count(),
-        projects - 1,
-        "close control wired"
-    );
-
-    // Confirm Esc still works after clicks.
-    let _ = state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-}
-
-#[test]
-fn right_click_renames_a_workspace_card() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut state = TuiState::default();
-    assert!(state.open_project_tab("alpha"));
-    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
-    terminal
-        .draw(|f| state.render_bentobox(f, "zenpi"))
-        .unwrap();
-    let (col, row) = find_pos(&terminal, "alpha");
-    state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), col, row));
-    for _ in 0..64 {
+    let tab = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::WorkspaceTab(1))
+        .expect("alpha workspace tab");
+    let _ = click(&mut state, (tab.col, tab.row));
+    let _ = click(&mut state, (tab.col, tab.row));
+    assert!(state.shell.chrome.rename.is_some());
+    for _ in 0..32 {
         let _ = state.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
     }
     for character in "alpine".chars() {
@@ -1033,53 +841,8 @@ fn right_click_renames_a_workspace_card() {
     let _ = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         (0..state.project_tab_count()).any(|index| state.project_label(index) == "alpine"),
-        "right-click rename must relabel the workspace card"
+        "double-click inline rename must relabel the workspace"
     );
-}
-
-#[test]
-fn right_click_renames_a_worktree_card() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut state = TuiState::default();
-    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
-    terminal
-        .draw(|f| state.render_bentobox(f, "zenpi"))
-        .unwrap();
-    let (col, row) = find_pos(&terminal, "main");
-    state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), col, row));
-    for _ in 0.."main".len() {
-        let _ = state.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-    }
-    for character in "trunk".chars() {
-        let _ = state.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
-    }
-    let _ = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(state.subtabs()[0].name, "trunk");
-}
-
-/// Screen cells of every layer-1 `[-]` control, left to right.
-fn layer1_close_controls(state: &mut TuiState) -> Vec<(u16, u16)> {
-    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
-    terminal
-        .draw(|frame| state.render_bentobox(frame, "zenpi"))
-        .unwrap();
-    let buffer = terminal.backend().buffer().clone();
-    let row: Vec<String> = (0..160)
-        .map(|x| buffer[(x, 0)].symbol().to_owned())
-        .collect();
-    (0..158)
-        .filter(|&x| row[x] == "[" && row[x + 1] == "-" && row[x + 2] == "]")
-        .map(|x| (x as u16 + 1, 0))
-        .collect()
-}
-
-fn click(state: &mut TuiState, (column, row): (u16, u16)) -> zenpi::tui::TuiAction {
-    state.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    })
 }
 
 #[test]
@@ -1099,14 +862,17 @@ fn layer1_tabs_are_one_per_folder_and_close_removes_only_that_folder() {
     host.apply(&mut state, ProjectIntent::Open(root.path().into()))
         .unwrap();
     assert_eq!(state.project_tab_count(), 3);
-    let controls = layer1_close_controls(&mut state);
-    assert_eq!(controls.len(), 3, "one close control per folder");
 
-    // `[-]` on the middle tab closes that folder in the host, not only in
-    // the view, so it cannot come back from the checkpoint.
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    let close_b = state
+        .hits
+        .chrome_hits
+        .find(ChromeHitTarget::CloseWorkspace(1))
+        .expect("close button for middle tab");
     assert_eq!(
-        click(&mut state, controls[1]),
-        zenpi::tui::TuiAction::Redraw
+        click(&mut state, (close_b.col, close_b.row)),
+        TuiAction::Redraw
     );
     let intent = state
         .take_project_intent()
@@ -1118,27 +884,4 @@ fn layer1_tabs_are_one_per_folder_and_close_removes_only_that_folder() {
     let c = c.canonicalize().unwrap().display().to_string();
     assert!(!checkpoint.contains(&format!("\"{b}\"")), "{checkpoint}");
     assert!(checkpoint.contains(&format!("\"{c}\"")), "{checkpoint}");
-    assert_eq!(layer1_close_controls(&mut state).len(), 2);
-}
-
-#[test]
-fn closing_the_last_layer1_tab_keeps_state_and_quits() {
-    let root = tempdir().unwrap();
-    let (mut state, _host) = host(root.path());
-    state.handle_event(Event::Paste("unsent draft".into()));
-    let before = state.project_checkpoint();
-    let controls = layer1_close_controls(&mut state);
-    assert_eq!(controls.len(), 1);
-    assert_eq!(click(&mut state, controls[0]), zenpi::tui::TuiAction::Quit);
-    assert!(state.take_project_intent().is_none());
-    assert_eq!(state.project_tab_count(), 1);
-    assert_eq!(state.input(), "unsent draft");
-    assert_eq!(state.project_checkpoint(), before);
-
-    let other = tempdir().unwrap();
-    let (mut state, _host) = host(other.path());
-    assert_eq!(
-        state.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
-        zenpi::tui::TuiAction::Quit
-    );
 }

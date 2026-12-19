@@ -19,7 +19,7 @@ fn tui_transcript_renders_basic_markdown_blocks() {
         MessageRole::Assistant,
         "# Plan\n\nUse **small** steps.\n\n```rust\nlet ready = true;\n```\n\n- ship it",
     );
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
     let text = rendered(&terminal);
     assert!(text.contains("Plan"));
     assert!(text.contains("small"));
@@ -33,7 +33,7 @@ fn tui_markdown_rendering_stays_inside_a_one_cell_viewport() {
     let mut terminal = Terminal::new(TestBackend::new(1, 1)).unwrap();
     let mut state = TuiState::default();
     state.push_message(MessageRole::Assistant, "# 世界 **wide**");
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn user_and_tool_text_remain_literal() {
     let mut state = TuiState::default();
     state.push_message(MessageRole::User, "# not a heading\n---");
     state.push_message(MessageRole::Tool, "```not a fence```\n- raw");
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
     let text = rendered(&terminal);
     assert!(text.contains("# not a heading"));
     assert!(text.contains("---"));

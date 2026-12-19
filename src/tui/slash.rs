@@ -91,7 +91,8 @@ pub fn respond_tui_approval(
     let message = state
         .last_approval_feedback
         .take()
-        .map(|s| s.trim().to_owned())
+        .filter(|(id, _)| id == request_id)
+        .map(|(_, s)| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     coordinator.respond(ApprovalResponse {
         request_id: request_id.into(),
@@ -444,12 +445,30 @@ pub fn dispatch_slash_command(
             ),
         },
         SlashCommand::Mailbox { action } => match agent.as_deref_mut() {
-            Some(ag) => push_view_json(
-                state,
-                "mailbox",
-                "mailbox failed",
-                crate::headless::mailbox_slash_view(ag, &action),
-            ),
+            Some(ag) => match crate::headless::mailbox_slash_view(ag, &action) {
+                Ok(data) => {
+                    let correlated = data["messages"].as_array().is_some_and(|msgs| {
+                        msgs.iter().any(|entry| {
+                            entry["message"]["payload"]
+                                .get("in_reply_to")
+                                .and_then(|v| v.as_str())
+                                .is_some()
+                        })
+                    });
+                    let header = if correlated {
+                        "mailbox (correlated result received)"
+                    } else {
+                        "mailbox"
+                    };
+                    state.push_message(
+                        MessageRole::System,
+                        format!("{header}:\n{}", bounded_display(&data.to_string())),
+                    );
+                }
+                Err(err) => {
+                    state.push_message(MessageRole::Error, format!("mailbox failed: {err}"))
+                }
+            },
             None => state.push_message(
                 MessageRole::Error,
                 "mailbox command requires the session owner",
