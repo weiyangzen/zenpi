@@ -79,9 +79,13 @@ pub enum SlashCommand {
     Layout { action: LayoutAction },
     /// Focus or change visibility of one BentoBox pane.
     Pane { action: PaneAction },
-    /// Switch the live TUI into or out of the Synergy shell (`freeform`,
-    /// `preset [project|goal|learn|review|session]`, `dashboard`, or `off`).
-    Synergy { action: SynergyAction },
+    /// Switch the TUI into the Headless Agent Dashboard + Sugiyama Relation DAG.
+    Dashboard,
+    /// Inspect SSH fleet connection status and host recovery snapshots.
+    Ssh {
+        #[serde(default)]
+        action: Option<String>,
+    },
     /// Navigate the durable session owner. Parsing never touches the file
     /// system; hosts must execute supported actions explicitly.
     Session { action: SessionAction },
@@ -115,18 +119,6 @@ pub enum SlashCommand {
     Exit,
     /// Operate on the active project's layer-2 worktree sub-tabs.
     Worktree { action: WorktreeAction },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum SynergyAction {
-    Freeform,
-    Preset {
-        #[serde(default)]
-        kind: Option<String>,
-    },
-    Dashboard,
-    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,7 +356,8 @@ impl SlashCommand {
             Self::Resources { .. } => "resources",
             Self::Layout { .. } => "layout",
             Self::Pane { .. } => "pane",
-            Self::Synergy { .. } => "synergy",
+            Self::Dashboard => "dashboard",
+            Self::Ssh { .. } => "ssh",
             Self::Session {
                 action: SessionAction::New,
             } => "new",
@@ -398,7 +391,8 @@ impl SlashCommand {
                 | Self::Doctor
                 | Self::Layout { .. }
                 | Self::Pane { .. }
-                | Self::Synergy { .. }
+                | Self::Dashboard
+                | Self::Ssh { .. }
                 | Self::Session { .. }
                 | Self::Mailbox { .. }
                 | Self::Recovery { .. }
@@ -446,6 +440,7 @@ pub const RETIRED_COMMANDS: &[&str] = &[
     "sync",
     "execute",
     "explore",
+    "synergy",
 ];
 
 /// Return the canonical retired command spelling if `name` (with optional
@@ -581,11 +576,18 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         summary: "focus or change visibility of a BentoBox pane",
     },
     SlashCommandSpec {
-        name: "synergy",
+        name: "dashboard",
+        aliases: &["dag"],
+        route: SlashRoute::Local,
+        usage: "/dashboard",
+        summary: "switch to the Headless Agent Dashboard and Sugiyama Relation DAG",
+    },
+    SlashCommandSpec {
+        name: "ssh",
         aliases: NO_ALIASES,
         route: SlashRoute::Local,
-        usage: "/synergy <freeform|preset [project|goal|learn|review|session]|dashboard|off>",
-        summary: "switch the Synergy shell mode or return to the legacy view",
+        usage: "/ssh [status|hosts]",
+        summary: "inspect remote SSH fleet status and recovery banners",
     },
     SlashCommandSpec {
         name: "session",
@@ -1033,9 +1035,15 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
         "pane" => SlashCommand::Pane {
             action: parse_pane(args)?,
         },
-        "synergy" => SlashCommand::Synergy {
-            action: parse_synergy(args)?,
-        },
+        "dashboard" => unit_command(args, "dashboard", SlashCommand::Dashboard)?,
+        "ssh" => {
+            if args.len() > 1 {
+                return Err(SlashError::UnexpectedArgument { command: "ssh" });
+            }
+            SlashCommand::Ssh {
+                action: args.first().cloned(),
+            }
+        }
         "session" if command_lower != "agents" => SlashCommand::Session {
             action: parse_session(args)?,
         },
@@ -1352,28 +1360,6 @@ fn parse_layout(args: &[String]) -> Result<LayoutAction, SlashError> {
         value => Ok(LayoutAction::Preset {
             tab: Some(parse_tab(value)?),
         }),
-    }
-}
-
-fn parse_synergy(args: &[String]) -> Result<SynergyAction, SlashError> {
-    let Some(mode) = args.first() else {
-        return Err(SlashError::MissingArgument { command: "synergy" });
-    };
-    match mode.to_ascii_lowercase().as_str() {
-        "freeform" if args.len() == 1 => Ok(SynergyAction::Freeform),
-        "dashboard" if args.len() == 1 => Ok(SynergyAction::Dashboard),
-        "off" if args.len() == 1 => Ok(SynergyAction::Off),
-        "preset" if args.len() == 1 => Ok(SynergyAction::Preset { kind: None }),
-        "preset" if args.len() == 2 => {
-            let kind = args[1].to_ascii_lowercase();
-            match kind.as_str() {
-                "project" | "goal" | "learn" | "review" | "session" => {
-                    Ok(SynergyAction::Preset { kind: Some(kind) })
-                }
-                _ => Err(SlashError::UnexpectedArgument { command: "synergy" }),
-            }
-        }
-        _ => Err(SlashError::UnexpectedArgument { command: "synergy" }),
     }
 }
 
