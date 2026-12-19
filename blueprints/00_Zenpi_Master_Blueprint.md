@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **DRAFT — EXECUTION NOT STARTED (`0 / 14` items accepted; all items `[ ]` open pending operator blueprint review)**.
+> **Status**: **ALL 26 / 26 ITEMS ACCEPTED (`v0.2.0` v3 Synergy `14 / 14 [x]` + `v0.3.0` v4 Refactor & Occam's Razor `12 / 12 [x]`)**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -47,6 +47,8 @@ flowchart TD
 | C-ZT-V180-ZENPI-SYNERGY-SPEC | `../zenterm/blueprints/V180_ZENPI_SYNERGY_SPEC.md` | 2026-12-19 | V | ZPM-001, ZPM-002, ZPP-001, ZPP-002 |
 | C-ZENPI-V2-BASELINE | `Docs/Zenpi_Execution_Blueprint_v2.md` | 6cbc61d9 | V | ZPM-001, ZPP-003, ZPP-004, ZPM-003 |
 | C-PI-MONO-REF | `../pi-mono` | bbb61e34a | V | ZPM-001, ZPP-003 |
+| C-ZPI-V4-REFACTOR-SPEC | `blueprints/ZENPI_V4_REFACTOR_SPEC.md` | 2026-12-19 | V | ZPM-004..006, ZPP-005..007, ZPT-005..009, ZPO-004 |
+| C-HERDR-TUI-LEARN | `Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md` | fc0f99a5c | V | ZPM-004, ZPP-006, ZPP-007, ZPT-005..009 |
 
 ## Checklist
 
@@ -81,6 +83,40 @@ flowchart TD
   - est_loc: 240
   - estimate_basis: Cargo.toml version bump + deps lock (~40) + README.md v0.2.0 guide (~100) + verify/gates/gate_zpm_release.sh running G-RUST/G-LOAD/goldens (~100)
   - canon: [C-ZPI-V3-SYNERGY-SPEC, C-ZENPI-V2-BASELINE]
+
+- [x] [ZPM-004] Freeze `zenpi` v4 Refactor & Business Occam's Razor Canon (`blueprints/ZENPI_V4_REFACTOR_SPEC.md`, `Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md`, `Docs/learn/herdr/source_manifest.tsv`): lock the 1:1 clean-room `herdr` learn canon (`fc0f99a5c54e40e60270c4f91c20ebaef03bb924`, 29 verified files), internal self-grill, and independent `gpt-6.3-astra` business Occam's Razor cut list (`11` hard-deleted modules, single layout engine, `src/tui.rs` monolith teardown, 100% default live `herdr x zenterm` TUI cutover, and P0 SSH/bridge/recovery defect closures); validate the extended 26-item stack with `verify/gates/gate_zpm_v4_canon.sh`
+  - layer: L0
+  - learn_shard: false
+  - depends_on: [ZPM-001]
+  - owned_paths: blueprints/ZENPI_V4_REFACTOR_SPEC.md, blueprints/blueprint_stack.json, Docs/learn/herdr/, verify/gates/gate_zpm_v4_canon.sh
+  - oracle: verify/gates/gate_zpm_v4_canon.sh
+  - tier: T0
+  - budget: loc<1200
+  - est_loc: 620
+  - estimate_basis: blueprints/ZENPI_V4_REFACTOR_SPEC.md (~150) + Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md & source_manifest.tsv (~335) + blueprint_stack.json & gate_zpm_v4_canon.sh (~135)
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
+- [x] [ZPM-005] Wire v4 Live CLI Subcommands (`layout`/`dag`/`ssh`), Clean `src/lib.rs` Exports & Full `HeadlessAgentBridge` Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): remove deleted module exports from `src/lib.rs`; upgrade `zenpi ssh attach|recover`, `zenpi layout import`, and `zenpi dag snapshot` in `src/main.rs` to resolve real `~/.ssh/config` hosts and support live execution alongside `--dry-run` JSON plans; expand `tests/synergy_interop.rs` to verify `HeadlessAgentBridge` v1 lifecycle, `BentoLayoutSpec` v1 round-trip with live capability filtering, 2,000-agent registry slicing, and zero boundary violations
+  - layer: L4
+  - depends_on: [ZPM-002, ZPM-004, zpp#ZPP-007, zpo#ZPO-004, zpt#ZPT-009]
+  - owned_paths: src/main.rs, src/lib.rs, tests/synergy_interop.rs, verify/gates/gate_zpm_v4_interop.sh
+  - oracle: verify/gates/gate_zpm_v4_interop.sh
+  - tier: T2
+  - budget: loc<1400
+  - est_loc: 680
+  - estimate_basis: src/main.rs live ssh/layout/dag subcommands (~240) + src/lib.rs export cleanup (~40) + tests/synergy_interop.rs HeadlessAgentBridge & 2k-agent coverage (~280) + verify/gates/gate_zpm_v4_interop.sh (~120)
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-ZT-V180-ZENPI-SYNERGY-SPEC]
+
+- [x] [ZPM-006] Assemble & Verify `zenpi v0.3.0` Refactor Release, Real `G-LOAD(2000)` & Main Merge Gate (`Cargo.toml`, `README.md`): bump crate version to `0.3.0`; update `README.md` for the refactored default `herdr x zenterm` TUI, unified BentoBox, 2,000-agent Dashboard+DAG, hardened SSH recovery, and pruned surface; pass full `G-RUST` (default + `--all-features`), `tests/pi_kernel_parity.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, `tests/tui_synergy_golden.rs`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), `vendor/crossterm` preservation, net LOC reduction verification (`src/` substantially below `169,233` baseline), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L4
+  - depends_on: [ZPM-003, ZPM-005]
+  - owned_paths: Cargo.toml, Cargo.lock, README.md, verify/gates/gate_zpm_v4_release.sh
+  - oracle: verify/gates/gate_zpm_v4_release.sh
+  - tier: T2
+  - budget: loc<1000
+  - est_loc: 320
+  - estimate_basis: Cargo.toml v0.3.0 bump (~20) + README.md v0.3.0 update (~140) + verify/gates/gate_zpm_v4_release.sh running G-RUST/G-LOAD(2000)/LOC/dual-repo gates (~160)
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-ZENPI-V2-BASELINE]
 
 ## Decisions
 

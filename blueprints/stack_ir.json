@@ -4,25 +4,25 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "5f5814ef5e281723bf8ec42b98085df7d947cc773ebadb3d5d374e90fc4e0a3c"
+      "sha256": "2e0484c112c5f9ceebfbf573be5ec5988855c3f93d74d124a7bfbb56ea670a92"
     },
     {
       "blueprint_id": "zpo",
       "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
       "role": "leaf",
-      "sha256": "32b7a6b01fa7c39b87bc1cf1bbef7e045c50d77a4c644df31381a4f6c64d0e11"
+      "sha256": "bc8df2098222bccb05aa4874eef9e240f52ef7b23b033c22f96bd45f54d96a75"
     },
     {
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "b8477875fa9d0b59047f1b2c3e4dd399f9f2316b1c873a77fcdfb2eccac1c3c9"
+      "sha256": "f6577b45e0d08c8a3db52df779b54067113af5c67c544757876165d3ec06691a"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "723b75ea98f7e944276211fc941d69868af7ac2b500abd47b57310c607fd942e"
+      "sha256": "0a1aa863c3be0dc5ecc60ac905548a425544a8a8be47ddc9b80f496937e44772"
     }
   ],
   "budget_enforcement": "empirical",
@@ -32,6 +32,11 @@
       "from": "zpm#ZPM-001",
       "kind": "local",
       "to": "zpm#ZPM-002"
+    },
+    {
+      "from": "zpm#ZPM-001",
+      "kind": "local",
+      "to": "zpm#ZPM-004"
     },
     {
       "from": "zpm#ZPM-001",
@@ -59,6 +64,51 @@
       "to": "zpm#ZPM-003"
     },
     {
+      "from": "zpm#ZPM-002",
+      "kind": "local",
+      "to": "zpm#ZPM-005"
+    },
+    {
+      "from": "zpm#ZPM-002",
+      "kind": "cross",
+      "to": "zpp#ZPP-005"
+    },
+    {
+      "from": "zpm#ZPM-003",
+      "kind": "local",
+      "to": "zpm#ZPM-006"
+    },
+    {
+      "from": "zpm#ZPM-004",
+      "kind": "local",
+      "to": "zpm#ZPM-005"
+    },
+    {
+      "from": "zpm#ZPM-004",
+      "kind": "cross",
+      "to": "zpo#ZPO-004"
+    },
+    {
+      "from": "zpm#ZPM-004",
+      "kind": "cross",
+      "to": "zpp#ZPP-005"
+    },
+    {
+      "from": "zpm#ZPM-004",
+      "kind": "cross",
+      "to": "zpp#ZPP-006"
+    },
+    {
+      "from": "zpm#ZPM-004",
+      "kind": "cross",
+      "to": "zpt#ZPT-005"
+    },
+    {
+      "from": "zpm#ZPM-005",
+      "kind": "local",
+      "to": "zpm#ZPM-006"
+    },
+    {
       "from": "zpo#ZPO-001",
       "kind": "local",
       "to": "zpo#ZPO-002"
@@ -74,6 +124,16 @@
       "to": "zpm#ZPM-002"
     },
     {
+      "from": "zpo#ZPO-003",
+      "kind": "local",
+      "to": "zpo#ZPO-004"
+    },
+    {
+      "from": "zpo#ZPO-004",
+      "kind": "cross",
+      "to": "zpm#ZPM-005"
+    },
+    {
       "from": "zpp#ZPP-001",
       "kind": "cross",
       "to": "zpm#ZPM-002"
@@ -87,6 +147,11 @@
       "from": "zpp#ZPP-001",
       "kind": "local",
       "to": "zpp#ZPP-002"
+    },
+    {
+      "from": "zpp#ZPP-001",
+      "kind": "local",
+      "to": "zpp#ZPP-006"
     },
     {
       "from": "zpp#ZPP-001",
@@ -115,6 +180,11 @@
     },
     {
       "from": "zpp#ZPP-002",
+      "kind": "local",
+      "to": "zpp#ZPP-007"
+    },
+    {
+      "from": "zpp#ZPP-002",
       "kind": "cross",
       "to": "zpt#ZPT-003"
     },
@@ -127,6 +197,11 @@
       "from": "zpp#ZPP-003",
       "kind": "local",
       "to": "zpp#ZPP-004"
+    },
+    {
+      "from": "zpp#ZPP-003",
+      "kind": "local",
+      "to": "zpp#ZPP-005"
     },
     {
       "from": "zpp#ZPP-004",
@@ -145,6 +220,16 @@
     },
     {
       "from": "zpp#ZPP-004",
+      "kind": "local",
+      "to": "zpp#ZPP-005"
+    },
+    {
+      "from": "zpp#ZPP-004",
+      "kind": "local",
+      "to": "zpp#ZPP-007"
+    },
+    {
+      "from": "zpp#ZPP-004",
       "kind": "cross",
       "to": "zpt#ZPT-003"
     },
@@ -152,6 +237,66 @@
       "from": "zpp#ZPP-004",
       "kind": "cross",
       "to": "zpt#ZPT-004"
+    },
+    {
+      "from": "zpp#ZPP-005",
+      "kind": "cross",
+      "to": "zpo#ZPO-004"
+    },
+    {
+      "from": "zpp#ZPP-005",
+      "kind": "local",
+      "to": "zpp#ZPP-006"
+    },
+    {
+      "from": "zpp#ZPP-005",
+      "kind": "local",
+      "to": "zpp#ZPP-007"
+    },
+    {
+      "from": "zpp#ZPP-006",
+      "kind": "local",
+      "to": "zpp#ZPP-007"
+    },
+    {
+      "from": "zpp#ZPP-006",
+      "kind": "cross",
+      "to": "zpt#ZPT-005"
+    },
+    {
+      "from": "zpp#ZPP-006",
+      "kind": "cross",
+      "to": "zpt#ZPT-006"
+    },
+    {
+      "from": "zpp#ZPP-006",
+      "kind": "cross",
+      "to": "zpt#ZPT-007"
+    },
+    {
+      "from": "zpp#ZPP-007",
+      "kind": "cross",
+      "to": "zpm#ZPM-005"
+    },
+    {
+      "from": "zpp#ZPP-007",
+      "kind": "cross",
+      "to": "zpo#ZPO-004"
+    },
+    {
+      "from": "zpp#ZPP-007",
+      "kind": "cross",
+      "to": "zpt#ZPT-007"
+    },
+    {
+      "from": "zpp#ZPP-007",
+      "kind": "cross",
+      "to": "zpt#ZPT-008"
+    },
+    {
+      "from": "zpp#ZPP-007",
+      "kind": "cross",
+      "to": "zpt#ZPT-009"
     },
     {
       "from": "zpt#ZPT-001",
@@ -177,6 +322,51 @@
       "from": "zpt#ZPT-004",
       "kind": "cross",
       "to": "zpm#ZPM-002"
+    },
+    {
+      "from": "zpt#ZPT-004",
+      "kind": "local",
+      "to": "zpt#ZPT-005"
+    },
+    {
+      "from": "zpt#ZPT-005",
+      "kind": "local",
+      "to": "zpt#ZPT-006"
+    },
+    {
+      "from": "zpt#ZPT-005",
+      "kind": "local",
+      "to": "zpt#ZPT-007"
+    },
+    {
+      "from": "zpt#ZPT-005",
+      "kind": "local",
+      "to": "zpt#ZPT-008"
+    },
+    {
+      "from": "zpt#ZPT-006",
+      "kind": "local",
+      "to": "zpt#ZPT-007"
+    },
+    {
+      "from": "zpt#ZPT-007",
+      "kind": "local",
+      "to": "zpt#ZPT-008"
+    },
+    {
+      "from": "zpt#ZPT-007",
+      "kind": "local",
+      "to": "zpt#ZPT-009"
+    },
+    {
+      "from": "zpt#ZPT-008",
+      "kind": "local",
+      "to": "zpt#ZPT-009"
+    },
+    {
+      "from": "zpt#ZPT-009",
+      "kind": "cross",
+      "to": "zpm#ZPM-005"
     }
   ],
   "layers": [
@@ -293,6 +483,103 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpm",
+      "budget_loc": 1200,
+      "capabilities": [],
+      "est_loc": 620,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-004",
+      "layer": "L0",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V4_REFACTOR_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "Docs",
+          "learn",
+          "herdr"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v4_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 1400,
+      "capabilities": [],
+      "est_loc": 680,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-005",
+      "layer": "L4",
+      "owned_paths": [
+        [
+          "src",
+          "main.rs"
+        ],
+        [
+          "src",
+          "lib.rs"
+        ],
+        [
+          "tests",
+          "synergy_interop.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v4_interop.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 1000,
+      "capabilities": [],
+      "est_loc": 320,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-006",
+      "layer": "L4",
+      "owned_paths": [
+        [
+          "Cargo.toml"
+        ],
+        [
+          "Cargo.lock"
+        ],
+        [
+          "README.md"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v4_release.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpo",
       "budget_loc": 2600,
       "capabilities": [
@@ -400,6 +687,58 @@
           "verify",
           "gates",
           "gate_zpo_fleet.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpo",
+      "budget_loc": 1800,
+      "capabilities": [
+        "ssh-disconnect-recovery",
+        "remote-fleet-ops"
+      ],
+      "est_loc": 940,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPO-004",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "cluster.rs"
+        ],
+        [
+          "src",
+          "net_probe.rs"
+        ],
+        [
+          "src",
+          "folder_source.rs"
+        ],
+        [
+          "src",
+          "ssh"
+        ],
+        [
+          "tests",
+          "ssh_disconnect_recovery.rs"
+        ],
+        [
+          "tests",
+          "cluster.rs"
+        ],
+        [
+          "tests",
+          "net_probe.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpo_v4_ssh_recovery.sh"
         ]
       ],
       "role": "leaf",
@@ -556,6 +895,201 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 4200,
+      "capabilities": [
+        "occam-pruned-platform"
+      ],
+      "est_loc": 2400,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-005",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "diagnostics.rs"
+        ],
+        [
+          "src",
+          "persona.rs"
+        ],
+        [
+          "src",
+          "exploration.rs"
+        ],
+        [
+          "src",
+          "goal_daemon.rs"
+        ],
+        [
+          "src",
+          "domain_execution.rs"
+        ],
+        [
+          "src",
+          "domain_store.rs"
+        ],
+        [
+          "src",
+          "domains.rs"
+        ],
+        [
+          "src",
+          "runtime_intent.rs"
+        ],
+        [
+          "src",
+          "sync.rs"
+        ],
+        [
+          "src",
+          "b3.rs"
+        ],
+        [
+          "src",
+          "resources.rs"
+        ],
+        [
+          "src",
+          "governance.rs"
+        ],
+        [
+          "src",
+          "core.rs"
+        ],
+        [
+          "src",
+          "headless.rs"
+        ],
+        [
+          "src",
+          "session.rs"
+        ],
+        [
+          "src",
+          "slash.rs"
+        ],
+        [
+          "src",
+          "project_workspace.rs"
+        ],
+        [
+          "src",
+          "worktree"
+        ],
+        [
+          "src",
+          "remote",
+          "sessions.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v4_occam_prune.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 3800,
+      "capabilities": [
+        "synergy-bento-tokens",
+        "unified-bento-engine"
+      ],
+      "est_loc": 2800,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-006",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "layout.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bento.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bento"
+        ],
+        [
+          "src",
+          "config.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v4_layout_unify.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2600,
+      "capabilities": [
+        "agent-relation-dag",
+        "durable-session-recovery",
+        "headless-agent-bridge-v1"
+      ],
+      "est_loc": 1620,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-007",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "synergy",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bridge.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "agent_graph.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "durable.rs"
+        ],
+        [
+          "src",
+          "dag.rs"
+        ],
+        [
+          "src",
+          "pty_shell.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v4_bridge_durable.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -686,20 +1220,304 @@
       "role": "leaf",
       "source_files": null,
       "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 2800,
+      "capabilities": [
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 1860,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-005",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui",
+          "theme.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "probe.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "cells.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "overlay.rs"
+        ],
+        [
+          "src",
+          "view_model.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_theme_cells.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 2600,
+      "capabilities": [
+        "herdr-adaptive-tui",
+        "tui-craft-chrome"
+      ],
+      "est_loc": 1620,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-006",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui",
+          "chrome.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "rail.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "navigator.rs"
+        ],
+        [
+          "src",
+          "directory_picker.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_chrome_rail.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 5000,
+      "capabilities": [
+        "tui-dual-bento",
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 4650,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-007",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui",
+          "bento.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "panes.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "transcript.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "composer.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "palette.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "approvals.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "files.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "sessions.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "pty.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_live_panes.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 2400,
+      "capabilities": [
+        "tui-agent-dashboard",
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 1740,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-008",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui",
+          "dashboard.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "dag.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "drawer.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_dashboard.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 4800,
+      "capabilities": [
+        "tui-synergy-closure",
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 4300,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-009",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "app.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "host.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "terminal.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "keys.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "mouse.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "shell.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "workspace.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "remote.rs"
+        ],
+        [
+          "tests",
+          "tui_synergy_golden.rs"
+        ],
+        [
+          "tests",
+          "tui_task.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_default_cutover.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
     }
   ],
   "owned_paths_policy": "dag_ordered",
   "promoted_capabilities": [
     "agent-relation-dag",
     "durable-session-recovery",
+    "headless-agent-bridge-v1",
+    "herdr-adaptive-tui",
+    "occam-pruned-platform",
     "pi-core-parity",
-    "synergy-bento-tokens"
+    "synergy-bento-tokens",
+    "unified-bento-engine"
   ],
   "require_empirical_budget": true,
   "schema_version": "b3ehive-stack-ir/v1",
   "stack_id": "zenkit-labs-zenpi-synergy-v3",
   "topo_witness": [
     "zpm#ZPM-001",
+    "zpm#ZPM-004",
     "zpp#ZPP-001",
     "zpp#ZPP-003",
     "zpp#ZPP-002",
@@ -712,6 +1530,17 @@
     "zpt#ZPT-004",
     "zpo#ZPO-003",
     "zpm#ZPM-002",
-    "zpm#ZPM-003"
+    "zpm#ZPM-003",
+    "zpp#ZPP-005",
+    "zpp#ZPP-006",
+    "zpp#ZPP-007",
+    "zpt#ZPT-005",
+    "zpo#ZPO-004",
+    "zpt#ZPT-006",
+    "zpt#ZPT-007",
+    "zpt#ZPT-008",
+    "zpt#ZPT-009",
+    "zpm#ZPM-005",
+    "zpm#ZPM-006"
   ]
 }

@@ -810,34 +810,6 @@ fn unreadable_saved_journal_never_adopts_checkpoint_or_overwrites_request_identi
     assert_eq!(fs::read(checkpoint).unwrap(), durable);
 }
 #[test]
-fn arch_new_resets_the_master_session_and_archives_the_journal() {
-    let root = tempdir().unwrap();
-    let mut pool = ProjectOwnerPool::new(Arc::new(Mutex::new(agent(root.path())))).unwrap();
-    let id = pool.active_context().project_id.clone();
-    let before = pool.arch_agent(&id).unwrap();
-    let arch_path = root.path().join("arch.jsonl");
-    assert_eq!(before.lock().unwrap().session().path(), arch_path.as_path());
-    pool.reset_arch(&id).unwrap();
-    let fresh = pool.arch_agent(&id).unwrap();
-    assert!(!Arc::ptr_eq(&before, &fresh));
-    let fresh = fresh.lock().unwrap();
-    assert_eq!(fresh.session().path(), arch_path.as_path());
-    assert!(fresh.session().turns().is_empty());
-    // The old journal is archived next to the canonical path so a restart
-    // opens the fresh arch.jsonl instead of resurrecting the reset session.
-    let archives = fs::read_dir(root.path())
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("arch-"))
-        .count();
-    assert_eq!(archives, 1);
-    // The refreshed owner is registered for control like any other lane.
-    assert!(pool.control(&format!("arch:{id}")).is_some());
-    // A second reset on the fresh owner works.
-    drop(fresh);
-    pool.reset_arch(&id).unwrap();
-}
-#[test]
 fn tui_and_jsonl_share_the_checkpoint_and_actual_session_owner() {
     use zenpi::tui::{ProjectIntent, ProjectRuntimeHost, TuiState};
     let root = tempdir().unwrap();
@@ -1140,11 +1112,12 @@ fn rejected_resume_checkpoint_keeps_actual_owner_and_host_usable() {
         let alternate = root.path().join("alternate.jsonl");
         let mut target =
             Agent::with_echo(SessionStore::open_in_workspace(&alternate, root.path()).unwrap());
-        target.set_persona("ISTJ").unwrap();
+        target.session_mut().rename("target-session").unwrap();
         let target_id = target.session().session_id().to_owned();
         drop(target);
         let mut initial = agent(root.path());
-        initial.set_persona("ESFP").unwrap();
+        initial.session_mut().rename("initial-session").unwrap();
+        let old_id = initial.session().session_id().to_owned();
         let mut wire = Wire::new(initial);
         let old = wire.project("old", json!({"action":"list"}))["project"].clone();
         assert_eq!(
@@ -1168,9 +1141,12 @@ fn rejected_resume_checkpoint_keeps_actual_owner_and_host_usable() {
             old
         );
         wire.send(
-            json!({"schema_version":2,"type":"command","id":"persona-after","text":"/persona"}),
+            json!({"schema_version":2,"type":"command","id":"status-after","text":"/status"}),
         );
-        assert!(wire.response("persona-after").to_string().contains("ESFP"));
+        assert_eq!(
+            wire.response("status-after")["data"]["session"]["session_id"],
+            old_id
+        );
         assert_eq!(fs::read(&checkpoint).unwrap(), before);
         let mut retry = request;
         retry["id"] = json!("resume-retry");
@@ -1179,12 +1155,11 @@ fn rejected_resume_checkpoint_keeps_actual_owner_and_host_usable() {
         assert_eq!(response["success"], true, "{response}");
         assert_eq!(response["project"]["session_id"], target_id);
         wire.send(
-            json!({"schema_version":2,"type":"command","id":"persona-resumed","text":"/persona"}),
+            json!({"schema_version":2,"type":"command","id":"status-resumed","text":"/status"}),
         );
-        assert!(
-            wire.response("persona-resumed")
-                .to_string()
-                .contains("ISTJ")
+        assert_eq!(
+            wire.response("status-resumed")["data"]["session"]["session_id"],
+            target_id
         );
         wire.finish();
         let mut restart = Wire::new(agent(root.path()));
@@ -1222,11 +1197,12 @@ fn auto_approval_propagates_only_from_an_explicit_auto_owner() {
         pool.auto_approve(),
         "an explicitly prepared auto root marks the whole pool"
     );
-    let id = pool.workspace().active().unwrap().id().as_str().to_owned();
-    let arch = pool.arch_agent(&id).unwrap();
-    assert!(arch.lock().unwrap().auto_approve());
+    let second = tempdir().unwrap();
+    pool.open(Some(second.path())).unwrap();
+    let owner = pool.active();
+    assert!(owner.lock().unwrap().auto_approve());
     assert_eq!(
-        arch.lock().unwrap().approval_policy().unwrap().mode,
+        owner.lock().unwrap().approval_policy().unwrap().mode,
         ApprovalMode::Never
     );
 }
@@ -1253,41 +1229,6 @@ fn owner_control_handles_stay_reachable_while_the_owner_is_busy() {
         "a prepared owner always has a coordinator"
     );
     assert_eq!(pool.control_handles().len(), 1);
-    drop(busy);
-}
-
-#[test]
-fn arch_lane_publishes_its_own_control_handles_for_the_same_project() {
-    let root = tempdir().unwrap();
-    let mut pool = ProjectOwnerPool::new(Arc::new(Mutex::new(agent(root.path())))).unwrap();
-    let id = pool.workspace().active().unwrap().id().as_str().to_owned();
-    let arch = pool.arch_agent(&id).unwrap();
-    let controls = pool.control_handles();
-    assert_eq!(
-        controls.len(),
-        2,
-        "the arch lane publishes a handle of its own"
-    );
-    assert!(
-        controls.iter().all(|(_, control)| control.project == id),
-        "an arch request still belongs to the project it was raised for"
-    );
-    let coordinators = controls
-        .iter()
-        .filter_map(|(_, control)| control.approval.as_ref())
-        .collect::<Vec<_>>();
-    assert_eq!(coordinators.len(), 2);
-    assert!(
-        coordinators
-            .iter()
-            .all(|coordinator| !coordinator.has_pending()),
-        "a freshly prepared pair has nothing waiting"
-    );
-    // The arch owner holds its execution lock for the whole of its turn, which
-    // is exactly when a host has to be able to answer it.
-    let busy = arch.lock().unwrap();
-    assert!(arch.try_lock().is_err());
-    assert_eq!(pool.control_handles().len(), 2);
     drop(busy);
 }
 

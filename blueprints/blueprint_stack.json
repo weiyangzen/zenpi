@@ -51,7 +51,11 @@
     "synergy-bento-tokens",
     "agent-relation-dag",
     "pi-core-parity",
-    "durable-session-recovery"
+    "durable-session-recovery",
+    "occam-pruned-platform",
+    "unified-bento-engine",
+    "headless-agent-bridge-v1",
+    "herdr-adaptive-tui"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

@@ -56,6 +56,19 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
   - capability: [agent-relation-dag, remote-fleet-ops]
   - canon: [C-ZPI-V3-SYNERGY-SPEC]
 
+- [x] [ZPO-004] Retire LAN ARP/Cluster Bloat & Close P0 SSH Live Recovery Defects (`teardown`, `src/cluster.rs`, `src/net_probe.rs`, `src/folder_source.rs`, `src/ssh/`, `tests/ssh_disconnect_recovery.rs`): hard-delete `src/net_probe.rs` (`1,047` LOC), `src/cluster.rs` (`1,516` LOC), `tests/net_probe.rs`, and `tests/cluster.rs` so `src/ssh/fleet.rs` is the sole explicit remote fleet owner; fix `src/ssh/transport.rs` to drop non-existent `--from-sequence` CLI arg and send JSONL `{"type":"resume","from_sequence":N}` over the established headless stream plus unify `ProxyJump` host-key verification; fix `src/ssh/recovery.rs` `SeenSequenceTracker` to enforce strict contiguous advancement (`seq == last + 1` apply; `seq > last + 1` explicit gap recovery without skipping events or re-running tools); isolate per-host reconnect work in `src/ssh/reconnect.rs` so one stalled target never blocks other hosts; keep infrastructural host membership edges separate from visual agent DAG clusters in `src/ssh/fleet.rs` and route `src/folder_source.rs` cleanly through `src/ssh/transport.rs`
+  - layer: L3
+  - teardown: true
+  - depends_on: [zpm#ZPM-004, ZPO-003, zpp#ZPP-005, zpp#ZPP-007]
+  - owned_paths: src/cluster.rs, src/net_probe.rs, src/folder_source.rs, src/ssh/, tests/ssh_disconnect_recovery.rs, tests/cluster.rs, tests/net_probe.rs, verify/gates/gate_zpo_v4_ssh_recovery.sh
+  - oracle: verify/gates/gate_zpo_v4_ssh_recovery.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 940
+  - estimate_basis: delete cluster.rs (1516) + net_probe.rs (1047) + tests (1011); surgical fixes in ssh/transport.rs, ssh/recovery.rs, ssh/reconnect.rs, ssh/fleet.rs, folder_source.rs (~560) + fault-injection contiguous-gap/ProxyJump tests (~240) + gate (~140)
+  - capability: [ssh-disconnect-recovery, remote-fleet-ops]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC]
+
 ## Decisions
 
 - DECIDE fail_closed_ssh_on_reconnect=true because silent host-key changes during an auto-reconnect loop can indicate an active MITM attack; `ZPO-002` MUST re-verify `known_hosts` on every reconnect attempt and immediately halt auto-reconnect into an explicit MITM alert state if the remote fingerprint changes.

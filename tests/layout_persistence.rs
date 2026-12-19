@@ -5,7 +5,7 @@ use zenpi::config::{
     ConfigPaths, LAYOUT_FILE, load_layout, load_layout_preferences, migrate_layout_preferences,
     reset_layout, reset_layout_profile, save_layout,
 };
-use zenpi::layout::{
+use zenpi::synergy::bento::{
     ColumnRatios, LayoutModel, LayoutPreferences, MAX_LAYOUT_PREFERENCES_BYTES, PaneId, TabId,
 };
 
@@ -124,7 +124,7 @@ fn legacy_layout_model_is_migrated_to_default_profile() {
     let preferences = load_layout_preferences(&paths).unwrap();
     assert_eq!(
         preferences.schema_version,
-        zenpi::layout::LAYOUT_SCHEMA_VERSION
+        zenpi::synergy::bento::LAYOUT_SCHEMA_VERSION
     );
     assert!(preferences.profiles.contains_key("default"));
 }

@@ -57,7 +57,7 @@ fn catalog(
         }
         let entry = entry.map_err(|_| ErrorCode::InvalidRequest)?;
         if entry.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
-            && entry.file_name() != crate::domain_store::DOMAIN_STORE_FILE_NAME
+            && entry.file_name() != crate::session::DOMAIN_STORE_FILE_NAME
         {
             let metadata =
                 std::fs::symlink_metadata(entry.path()).map_err(|_| ErrorCode::InvalidRequest)?;

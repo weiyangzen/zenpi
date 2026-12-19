@@ -6,13 +6,20 @@
 //! never stall local panes or healthy remote hosts.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use crate::synergy::{ConnectionPhase, HostKeyChallenge};
 
 use super::known_hosts::{HostKeyVerification, verify_host_key};
 use super::transport::PresentedHostKey;
-use super::{DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL, ResolvedHost};
+use super::{
+    DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL, ResolvedHost, SshConfig,
+};
+
+/// Upper bound on concurrent isolated per-host reconnect workers.
+pub const MAX_IN_FLIGHT_RECONNECTS: usize = 64;
 
 /// Default exponential-backoff schedule in milliseconds:
 /// `1s -> 2s -> 4s -> 8s -> 15s` (capped at `15s`).
@@ -558,6 +565,15 @@ impl HostReconnectMachine {
     }
 }
 
+/// One intermediate `ProxyJump` hop verified fail-closed before probing or
+/// establishing the final destination host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectJumpHop {
+    pub hostname: String,
+    pub port: u16,
+    pub known_hosts_path: Option<PathBuf>,
+}
+
 /// Target metadata used for fail-closed `known_hosts` verification on reconnect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconnectTarget {
@@ -565,17 +581,110 @@ pub struct ReconnectTarget {
     pub hostname: String,
     pub port: u16,
     pub known_hosts_path: PathBuf,
+    /// Ordered `ProxyJump` hops resolved consistently with `build_ssh_argv`.
+    pub proxy_jump_hops: Vec<ReconnectJumpHop>,
 }
 
-/// Pluggable dialer invoked only for non-halted hosts during reconnect steps.
+impl ReconnectTarget {
+    pub fn new(
+        host_id: impl Into<String>,
+        hostname: impl Into<String>,
+        port: u16,
+        known_hosts_path: PathBuf,
+    ) -> Self {
+        Self {
+            host_id: host_id.into(),
+            hostname: hostname.into(),
+            port,
+            known_hosts_path,
+            proxy_jump_hops: Vec::new(),
+        }
+    }
+
+    pub fn with_proxy_jump_hops(mut self, hops: Vec<ReconnectJumpHop>) -> Self {
+        self.proxy_jump_hops = hops;
+        self
+    }
+
+    /// Derive a reconnect target from a resolved `~/.ssh/config` host,
+    /// unifying `ProxyJump` hop verification with `build_ssh_argv`.
+    pub fn from_resolved_host(
+        host_id: impl Into<String>,
+        config: &SshConfig,
+        resolved: &ResolvedHost,
+        default_known_hosts: &Path,
+    ) -> Result<Self, String> {
+        let chain = config.resolve_jump_chain(resolved)?;
+        let (final_host, jump_hops) = chain
+            .split_last()
+            .ok_or_else(|| "empty resolved SSH jump chain".to_owned())?;
+        let hops = jump_hops
+            .iter()
+            .map(|hop| ReconnectJumpHop {
+                hostname: hop.hostname.clone(),
+                port: hop.port,
+                known_hosts_path: hop.user_known_hosts_file.clone(),
+            })
+            .collect();
+        Ok(Self {
+            host_id: host_id.into(),
+            hostname: final_host.hostname.clone(),
+            port: final_host.port,
+            known_hosts_path: final_host
+                .user_known_hosts_file
+                .clone()
+                .unwrap_or_else(|| default_known_hosts.to_path_buf()),
+            proxy_jump_hops: hops,
+        })
+    }
+}
+
+/// Pluggable synchronous dialer invoked only for non-halted hosts during
+/// deterministic reconnect steps.
 pub trait ReconnectDialer: Send {
     fn fetch_host_key(&mut self, host_id: &str) -> Result<PresentedHostKey, String>;
     fn establish(&mut self, host_id: &str) -> Result<(), String>;
+    fn fetch_jump_host_key(
+        &mut self,
+        host_id: &str,
+        hop: &ReconnectJumpHop,
+    ) -> Result<PresentedHostKey, String> {
+        let _ = hop;
+        self.fetch_host_key(host_id)
+    }
+}
+
+/// Thread-safe per-host dialer executed inside an isolated worker per host so
+/// one slow or hanging VPN/SSH target never blocks healthy hosts or local panes.
+pub trait IsolatedReconnectDialer: Send + Sync + 'static {
+    fn fetch_host_key(&self, target: &ReconnectTarget) -> Result<PresentedHostKey, String>;
+    fn establish(&self, target: &ReconnectTarget) -> Result<(), String>;
+    fn fetch_jump_host_key(
+        &self,
+        target: &ReconnectTarget,
+        hop: &ReconnectJumpHop,
+    ) -> Result<PresentedHostKey, String> {
+        let jump_target = ReconnectTarget {
+            host_id: target.host_id.clone(),
+            hostname: hop.hostname.clone(),
+            port: hop.port,
+            known_hosts_path: hop
+                .known_hosts_path
+                .clone()
+                .unwrap_or_else(|| target.known_hosts_path.clone()),
+            proxy_jump_hops: Vec::new(),
+        };
+        self.fetch_host_key(&jump_target)
+    }
 }
 
 /// Structured outcome of a single non-blocking reconnect step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconnectAttemptOutcome {
+    /// Non-blocking isolated per-host dial worker is currently running.
+    InProgress {
+        attempt: u32,
+    },
     Connected {
         attempt: u32,
         fingerprint_sha256: String,
@@ -596,11 +705,28 @@ pub enum ReconnectAttemptOutcome {
     NotDue,
 }
 
-/// Multi-host non-blocking coordinator ensuring a failure or MITM halt on one
-/// host never stalls keepalive checks or reconnects for any other host.
+#[derive(Debug)]
+enum IsolatedDialResult {
+    Connected { fingerprint_sha256: String },
+    Mitm { challenge: HostKeyChallenge },
+    Unknown { challenge: HostKeyChallenge },
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct InFlightReconnect {
+    attempt: u32,
+    cancelled: bool,
+    rx: mpsc::Receiver<IsolatedDialResult>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// Multi-host non-blocking coordinator ensuring a slow, hanging, failed, or
+/// MITM-halted host never stalls keepalive checks or reconnects for any other host.
 #[derive(Debug, Default)]
 pub struct ReconnectCoordinator {
     hosts: BTreeMap<String, HostReconnectMachine>,
+    in_flight: BTreeMap<String, InFlightReconnect>,
 }
 
 impl ReconnectCoordinator {
@@ -629,6 +755,26 @@ impl ReconnectCoordinator {
         self.hosts.get_mut(host_id)
     }
 
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn is_in_flight(&self, host_id: &str) -> bool {
+        self.in_flight.contains_key(host_id)
+    }
+
+    /// Cancel auto-reconnect for `host_id` without clearing an active `MitmAlert`.
+    /// Any already-running worker for `host_id` is marked cancelled so late
+    /// non-MITM completions are ignored while MITM detections still fail closed.
+    pub fn cancel_host(&mut self, host_id: &str) -> Option<ReconnectState> {
+        if let Some(worker) = self.in_flight.get_mut(host_id) {
+            worker.cancelled = true;
+        }
+        self.hosts
+            .get_mut(host_id)
+            .map(|machine| machine.cancel().clone())
+    }
+
     /// Return immutable status snapshots for all tracked hosts in sorted order.
     pub fn summaries(&self) -> Vec<HostReconnectSnapshot> {
         self.hosts
@@ -637,8 +783,201 @@ impl ReconnectCoordinator {
             .collect()
     }
 
-    /// Execute one non-blocking reconnect step for `target`, mandatorily
-    /// re-verifying `known_hosts` before invoking `dialer.establish`.
+    /// Non-blocking dispatch: launch an isolated per-host worker for `target`
+    /// and return immediately (`InProgress`) without waiting on slow or hanging
+    /// network I/O. Poll completion via [`Self::poll_completed`].
+    pub fn dispatch_host_reconnect(
+        &mut self,
+        target: &ReconnectTarget,
+        now_ms: u64,
+        manual_retry: bool,
+        dialer: Arc<dyn IsolatedReconnectDialer>,
+    ) -> ReconnectAttemptOutcome {
+        let Some(machine) = self.hosts.get_mut(&target.host_id) else {
+            return ReconnectAttemptOutcome::NotDue;
+        };
+
+        // Fail-closed: never probe or dial past an active MITM alert.
+        if let ReconnectState::MitmAlert { challenge } = machine.state() {
+            return ReconnectAttemptOutcome::HaltedMitm {
+                challenge: challenge.clone(),
+            };
+        }
+
+        // Already dialing this host on its own isolated worker thread.
+        if let Some(worker) = self.in_flight.get(&target.host_id) {
+            return ReconnectAttemptOutcome::InProgress {
+                attempt: worker.attempt,
+            };
+        }
+
+        if self.in_flight.len() >= MAX_IN_FLIGHT_RECONNECTS {
+            return ReconnectAttemptOutcome::NotDue;
+        }
+
+        let attempt = if manual_retry {
+            match machine.trigger_retry() {
+                Ok(n) => n,
+                Err(challenge) => {
+                    return ReconnectAttemptOutcome::HaltedMitm { challenge };
+                }
+            }
+        } else {
+            match machine.begin_attempt(now_ms) {
+                Some(n) => n,
+                None => {
+                    return if matches!(machine.state(), ReconnectState::Cancelled) {
+                        ReconnectAttemptOutcome::HaltedCancelled
+                    } else {
+                        ReconnectAttemptOutcome::NotDue
+                    };
+                }
+            }
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let target_clone = target.clone();
+        let thread_name = format!(
+            "zenpi-ssh-reconn-{}",
+            target
+                .host_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(24)
+                .collect::<String>()
+        );
+        match thread::Builder::new().name(thread_name).spawn(move || {
+            let result = execute_isolated_reconnect(&target_clone, dialer.as_ref());
+            let _ = tx.send(result);
+        }) {
+            Ok(handle) => {
+                self.in_flight.insert(
+                    target.host_id.clone(),
+                    InFlightReconnect {
+                        attempt,
+                        cancelled: false,
+                        rx,
+                        handle: Some(handle),
+                    },
+                );
+                ReconnectAttemptOutcome::InProgress { attempt }
+            }
+            Err(err) => {
+                let mut jitter = ZeroJitter;
+                schedule_failure(
+                    machine,
+                    now_ms,
+                    format!("reconnect worker spawn failed: {err}"),
+                    &mut jitter,
+                )
+            }
+        }
+    }
+
+    /// Non-blocking dispatch across all due targets. One stalled or unreachable
+    /// host NEVER delays dispatching or completing any unrelated host.
+    pub fn dispatch_all_due(
+        &mut self,
+        targets: &[ReconnectTarget],
+        now_ms: u64,
+        dialer: Arc<dyn IsolatedReconnectDialer>,
+    ) -> Vec<(String, ReconnectAttemptOutcome)> {
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for target in targets {
+            let outcome = self.dispatch_host_reconnect(target, now_ms, false, Arc::clone(&dialer));
+            outcomes.push((target.host_id.clone(), outcome));
+        }
+        outcomes
+    }
+
+    /// Non-blocking poll reaping every finished per-host reconnect worker while
+    /// leaving still-hanging workers isolated in the background.
+    pub fn poll_completed(
+        &mut self,
+        now_ms: u64,
+        jitter: &mut dyn JitterSource,
+    ) -> Vec<(String, ReconnectAttemptOutcome)> {
+        let mut ready: Vec<(
+            String,
+            u32,
+            bool,
+            Result<IsolatedDialResult, mpsc::TryRecvError>,
+        )> = Vec::new();
+        for (host_id, worker) in &self.in_flight {
+            match worker.rx.try_recv() {
+                Ok(res) => ready.push((host_id.clone(), worker.attempt, worker.cancelled, Ok(res))),
+                Err(mpsc::TryRecvError::Disconnected) => ready.push((
+                    host_id.clone(),
+                    worker.attempt,
+                    worker.cancelled,
+                    Err(mpsc::TryRecvError::Disconnected),
+                )),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(ready.len());
+        for (host_id, attempt, cancelled, received) in ready {
+            if let Some(mut worker) = self.in_flight.remove(&host_id)
+                && let Some(handle) = worker.handle.take()
+            {
+                let _ = handle.join();
+            }
+            let Some(machine) = self.hosts.get_mut(&host_id) else {
+                continue;
+            };
+            let outcome = match received {
+                Ok(IsolatedDialResult::Mitm { challenge }) => {
+                    // Fail-closed: MITM detection overrides even a concurrent cancel.
+                    machine.on_attempt_mitm(challenge.clone());
+                    ReconnectAttemptOutcome::HaltedMitm { challenge }
+                }
+                _ if cancelled || matches!(machine.state(), ReconnectState::Cancelled) => {
+                    ReconnectAttemptOutcome::HaltedCancelled
+                }
+                Ok(IsolatedDialResult::Connected { fingerprint_sha256 }) => {
+                    if let Err(challenge) = machine.on_connected(now_ms) {
+                        ReconnectAttemptOutcome::HaltedMitm { challenge }
+                    } else {
+                        ReconnectAttemptOutcome::Connected {
+                            attempt,
+                            fingerprint_sha256,
+                        }
+                    }
+                }
+                Ok(IsolatedDialResult::Unknown { challenge }) => {
+                    machine.on_attempt_failed(
+                        now_ms,
+                        format!("unknown host key for `{}` during reconnect", challenge.host),
+                        jitter,
+                    );
+                    let next_retry_ms = match machine.state() {
+                        ReconnectState::BackingOff { next_retry_ms, .. } => *next_retry_ms,
+                        _ => now_ms,
+                    };
+                    ReconnectAttemptOutcome::HostKeyUnknown {
+                        challenge,
+                        next_retry_ms,
+                    }
+                }
+                Ok(IsolatedDialResult::Failed(reason)) => {
+                    schedule_failure(machine, now_ms, reason, jitter)
+                }
+                Err(_) => schedule_failure(
+                    machine,
+                    now_ms,
+                    "reconnect worker terminated unexpectedly".to_owned(),
+                    jitter,
+                ),
+            };
+            outcomes.push((host_id, outcome));
+        }
+        outcomes
+    }
+
+    /// Execute one synchronous reconnect step for `target`, mandatorily
+    /// re-verifying every `ProxyJump` hop and the final target against
+    /// `known_hosts` before invoking `dialer.establish`.
     pub fn step_host_reconnect(
         &mut self,
         target: &ReconnectTarget,
@@ -655,6 +994,12 @@ impl ReconnectCoordinator {
         if let ReconnectState::MitmAlert { challenge } = machine.state() {
             return ReconnectAttemptOutcome::HaltedMitm {
                 challenge: challenge.clone(),
+            };
+        }
+
+        if let Some(worker) = self.in_flight.get(&target.host_id) {
+            return ReconnectAttemptOutcome::InProgress {
+                attempt: worker.attempt,
             };
         }
 
@@ -677,6 +1022,62 @@ impl ReconnectCoordinator {
                 }
             }
         };
+
+        for hop in &target.proxy_jump_hops {
+            let hop_key = match dialer.fetch_jump_host_key(&target.host_id, hop) {
+                Ok(key) => key,
+                Err(reason) => {
+                    return schedule_failure(machine, now_ms, reason, jitter);
+                }
+            };
+            let kh_path = hop
+                .known_hosts_path
+                .as_deref()
+                .unwrap_or(&target.known_hosts_path);
+            let hop_verification = match verify_host_key(
+                kh_path,
+                &hop.hostname,
+                hop.port,
+                &hop_key.key_type,
+                &hop_key.key_blob,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    return schedule_failure(
+                        machine,
+                        now_ms,
+                        format!("jump hop known_hosts verification error: {err}"),
+                        jitter,
+                    );
+                }
+            };
+            match hop_verification {
+                HostKeyVerification::Verified { .. } => {}
+                HostKeyVerification::Mismatch(challenge)
+                | HostKeyVerification::Revoked(challenge) => {
+                    machine.on_attempt_mitm(challenge.clone());
+                    return ReconnectAttemptOutcome::HaltedMitm { challenge };
+                }
+                HostKeyVerification::Unknown(challenge) => {
+                    machine.on_attempt_failed(
+                        now_ms,
+                        format!(
+                            "unknown jump host key for `{}` during reconnect",
+                            challenge.host
+                        ),
+                        jitter,
+                    );
+                    let next_retry_ms = match machine.state() {
+                        ReconnectState::BackingOff { next_retry_ms, .. } => *next_retry_ms,
+                        _ => now_ms,
+                    };
+                    return ReconnectAttemptOutcome::HostKeyUnknown {
+                        challenge,
+                        next_retry_ms,
+                    };
+                }
+            }
+        }
 
         let presented = match dialer.fetch_host_key(&target.host_id) {
             Ok(key) => key,
@@ -741,7 +1142,9 @@ impl ReconnectCoordinator {
         }
     }
 
-    /// Independently step every due target without letting one host block others.
+    /// Independently step every due target synchronously (for deterministic tests).
+    /// Production callers with network I/O should use [`Self::dispatch_all_due`]
+    /// + [`Self::poll_completed`] so slow hosts run in isolated per-host workers.
     pub fn step_all_due(
         &mut self,
         targets: &[ReconnectTarget],
@@ -755,6 +1158,66 @@ impl ReconnectCoordinator {
             outcomes.push((target.host_id.clone(), outcome));
         }
         outcomes
+    }
+}
+
+fn execute_isolated_reconnect(
+    target: &ReconnectTarget,
+    dialer: &dyn IsolatedReconnectDialer,
+) -> IsolatedDialResult {
+    for hop in &target.proxy_jump_hops {
+        let hop_key = match dialer.fetch_jump_host_key(target, hop) {
+            Ok(key) => key,
+            Err(reason) => return IsolatedDialResult::Failed(reason),
+        };
+        let kh_path = hop
+            .known_hosts_path
+            .as_deref()
+            .unwrap_or(&target.known_hosts_path);
+        match verify_host_key(
+            kh_path,
+            &hop.hostname,
+            hop.port,
+            &hop_key.key_type,
+            &hop_key.key_blob,
+        ) {
+            Ok(HostKeyVerification::Verified { .. }) => {}
+            Ok(
+                HostKeyVerification::Mismatch(challenge) | HostKeyVerification::Revoked(challenge),
+            ) => return IsolatedDialResult::Mitm { challenge },
+            Ok(HostKeyVerification::Unknown(challenge)) => {
+                return IsolatedDialResult::Unknown { challenge };
+            }
+            Err(err) => {
+                return IsolatedDialResult::Failed(format!(
+                    "jump hop known_hosts verification error: {err}"
+                ));
+            }
+        }
+    }
+
+    let presented = match dialer.fetch_host_key(target) {
+        Ok(key) => key,
+        Err(reason) => return IsolatedDialResult::Failed(reason),
+    };
+    match verify_host_key(
+        &target.known_hosts_path,
+        &target.hostname,
+        target.port,
+        &presented.key_type,
+        &presented.key_blob,
+    ) {
+        Ok(HostKeyVerification::Mismatch(challenge) | HostKeyVerification::Revoked(challenge)) => {
+            IsolatedDialResult::Mitm { challenge }
+        }
+        Ok(HostKeyVerification::Unknown(challenge)) => IsolatedDialResult::Unknown { challenge },
+        Ok(HostKeyVerification::Verified { fingerprint_sha256 }) => {
+            match dialer.establish(target) {
+                Ok(()) => IsolatedDialResult::Connected { fingerprint_sha256 },
+                Err(reason) => IsolatedDialResult::Failed(reason),
+            }
+        }
+        Err(err) => IsolatedDialResult::Failed(format!("known_hosts verification error: {err}")),
     }
 }
 

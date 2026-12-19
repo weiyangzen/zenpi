@@ -1,9 +1,5 @@
-//! ZE-106: drive the production TUI loop with scripted crossterm events, a
-//! `TestBackend` screen and the in-process scripted provider.
-//!
-//! `run_async_with_harness` and the binary's `run_async_with_remote` both
-//! delegate to the same private `run_tui_loop`; only the IO handed to it
-//! differs. `harness_and_binary_share_the_production_loop` pins that wiring.
+//! ZE-106: drive the production v4 TUI loop (`run_tui_loop` + `shell::render_live_shell`)
+//! with scripted crossterm events, a `TestBackend` screen, and the in-process scripted provider.
 mod support;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -28,17 +24,18 @@ fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
 fn type_text(events: &mpsc::Sender<Event>, value: &str) {
     for ch in value.chars() {
         events.send(key(KeyCode::Char(ch))).unwrap();
     }
 }
 
-/// Enter that follows keystrokes too closely is folded into the ordinary
-/// paste burst as a newline, exactly as on a real terminal. Wait out that
-/// window so the scripted Enter is a deliberate submit.
 fn submit(events: &mpsc::Sender<Event>) {
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(60));
     events.send(key(KeyCode::Enter)).unwrap();
 }
 
@@ -57,25 +54,57 @@ fn screen_text(buffer: &Buffer) -> String {
         .join("\n")
 }
 
-/// Inner text of the bordered pane whose title starts with `title`.
-fn pane(buffer: &Buffer, title: &str) -> Option<Vec<String>> {
+/// Find the docked composer hairline (`────...`) near the bottom of the borderless v4 Chat pane.
+fn composer_hairline_row(buffer: &Buffer) -> Option<u16> {
     let area = buffer.area;
-    let width = title.chars().count() as u16 + 2;
-    let (left, top) = (area.top()..area.bottom())
-        .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
-        .find(|&(x, y)| {
-            x + width < area.right()
-                && buffer[(x, y)].symbol() == "┌"
-                && row(buffer, y, x + 1..x + width) == format!(" {title}")
-        })?;
-    let right = (left + 1..area.right()).find(|&x| buffer[(x, top)].symbol() == "┐")?;
-    let bottom = (top + 1..area.bottom()).find(|&y| buffer[(left, y)].symbol() == "└")?;
-    Some(
-        (top + 1..bottom)
-            .map(|y| row(buffer, y, left + 1..right))
-            .filter(|line| !line.is_empty())
-            .collect(),
-    )
+    (area.top()..area.bottom()).rev().find(|&y| {
+        let line = row(buffer, y, area.left()..area.right());
+        line.starts_with("────") || line.starts_with("----")
+    })
+}
+
+/// Extract drafted composer text lines below the docked hairline, ignoring empty placeholder text.
+fn composer_lines(buffer: &Buffer) -> Vec<String> {
+    let area = buffer.area;
+    let Some(hairline) = composer_hairline_row(buffer) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for y in (hairline + 1)..area.bottom() {
+        let raw = row(buffer, y, area.left()..area.right());
+        let cleaned = if y == hairline + 1 {
+            raw.strip_prefix("› ")
+                .or_else(|| raw.strip_prefix("> "))
+                .or_else(|| raw.strip_prefix('›'))
+                .unwrap_or(&raw)
+        } else {
+            raw.strip_prefix("  ").unwrap_or(&raw)
+        };
+        if cleaned.starts_with("Ask a question or type /") || cleaned.trim().is_empty() {
+            continue;
+        }
+        lines.push(cleaned.trim_end().to_owned());
+    }
+    lines
+}
+
+/// Extract visible transcript lines above the docked composer hairline (excluding Row 0 Chrome).
+fn transcript_lines(buffer: &Buffer) -> Vec<String> {
+    let area = buffer.area;
+    let Some(hairline) = composer_hairline_row(buffer) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for y in (area.top() + 1)..hairline {
+        let raw = row(buffer, y, area.left()..area.right())
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '▕' || c == '▐')
+            .to_owned();
+        if raw.trim().is_empty() || raw.contains("Start a conversation") {
+            continue;
+        }
+        lines.push(raw);
+    }
+    lines
 }
 
 fn wait_for(
@@ -89,7 +118,7 @@ fn wait_for(
             let screen = screen.lock().unwrap();
             let buffer = screen.buffer();
             if ready(buffer) {
-                return pane(buffer, "Conversation").unwrap_or_default();
+                return transcript_lines(buffer);
             }
             assert!(
                 Instant::now() < deadline,
@@ -101,122 +130,8 @@ fn wait_for(
     }
 }
 
-#[test]
-fn production_loop_streams_an_answer_and_exits() {
-    init_home();
-    let _one = ONE_TUI.lock().unwrap_or_else(|poison| poison.into_inner());
-    reset_home();
-    let workspace = tempfile::tempdir().unwrap();
-    let session_path = workspace.path().join("session.jsonl");
-    let provider = ScriptedBackend::new([text(ANSWER)]);
-    let mut agent = Agent::new(
-        SessionStore::open_in_workspace(&session_path, workspace.path()).unwrap(),
-        Box::new(provider.clone()),
-    );
-    agent.set_tools(
-        ToolRegistry::with_all_builtins().unwrap(),
-        ToolContext::new(workspace.path()).unwrap(),
-        SideEffectPolicy::all_builtins(),
-    );
-    let screen = Arc::new(Mutex::new(TestBackend::new(120, 40)));
-    let (events, receiver) = mpsc::channel();
-    let harness = TuiHarness {
-        events: receiver,
-        screen: Arc::clone(&screen),
-    };
-    let tui = thread::spawn(move || zenpi::tui::run_async_with_harness(agent, harness));
-
-    // Keys and a bracketed paste compose one prompt.
-    type_text(&events, "hello ");
-    events
-        .send(Event::Paste("from the harness".into()))
-        .unwrap();
-    let drafted = wait_for(&screen, "the drafted prompt", |buffer| {
-        pane(buffer, "Prompt").is_some_and(|lines| lines.iter().any(|line| line == PROMPT))
-    });
-    assert!(
-        drafted.is_empty(),
-        "nothing is sent before Enter: {drafted:?}"
-    );
-
-    submit(&events);
-    let transcript = wait_for(&screen, "the streamed answer", |buffer| {
-        pane(buffer, "Conversation").is_some_and(|lines| lines.iter().any(|l| l.contains(ANSWER)))
-    });
-    assert_eq!(transcript, [format!("● {PROMPT}"), format!("● {ANSWER}")]);
-
-    // A resize reflows the real frame: the next draw fills the new size.
-    screen.lock().unwrap().resize(150, 44);
-    events.send(Event::Resize(150, 44)).unwrap();
-    let resized = wait_for(&screen, "a 150-column frame", |buffer| {
-        let area = buffer.area;
-        area.width == 150
-            && (area.top()..area.bottom()).any(|y| {
-                row(buffer, y, 0..9) == "┌ Prompt" && buffer[(area.right() - 1, y)].symbol() == "┐"
-            })
-            && pane(buffer, "Conversation")
-                .is_some_and(|lines| lines.iter().any(|l| l.contains(ANSWER)))
-    });
-    assert_eq!(resized, transcript);
-
-    type_text(&events, "/quit");
-    wait_for(&screen, "the /quit draft", |buffer| {
-        pane(buffer, "Prompt").is_some_and(|lines| lines.iter().any(|line| line == "/quit"))
-    });
-    submit(&events);
-    tui.join().unwrap().unwrap();
-
-    // One provider request carried the prompt, and the durable session holds
-    // the same user/assistant pair the screen showed.
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].messages, [format!("user: {PROMPT}")]);
-    let session = SessionStore::open(&session_path).unwrap();
-    let turns: Vec<_> = session
-        .turns()
-        .iter()
-        .filter(|turn| matches!(turn.role, TurnRole::User | TurnRole::Assistant))
-        .map(|turn| (turn.role, turn.content.clone()))
-        .collect();
-    assert_eq!(
-        turns,
-        [
-            (TurnRole::User, PROMPT.to_owned()),
-            (TurnRole::Assistant, ANSWER.to_owned()),
-        ]
-    );
-}
-
-#[test]
-fn harness_and_binary_share_the_production_loop() {
-    let source = include_str!("../src/tui.rs");
-    let body = |name: &str| {
-        let start = source
-            .find(&format!("pub fn {name}("))
-            .unwrap_or_else(|| panic!("{name} missing"));
-        let end = start + source[start..].find("\n}\n").unwrap();
-        &source[start..end]
-    };
-    // Without the `remote` feature the pairing-options argument is compiled out.
-    let profile = body("run_async_with_profile");
-    assert!(profile.contains("run_tui_loop(") && profile.contains("TuiIo::Terminal"));
-    assert!(
-        body("run_async_with_remote")
-            .contains("run_tui_loop(agent, profile, remote, TuiIo::Terminal)")
-    );
-    let harness = body("run_async_with_harness");
-    assert!(harness.contains("run_tui_loop(") && harness.contains("TuiIo::Harness(harness)"));
-    assert_eq!(source.matches("fn run_tui_loop(").count(), 1);
-    // The binary's TUI mode enters through run_async_with_profile.
-    assert!(
-        include_str!("../src/core.rs")
-            .contains("RunMode::Tui => crate::tui::run_async_with_profile(agent, options.profile)")
-    );
-}
-
-// ZE-402: task snapshots over the production loop. Every TUI below reads the
-// same `ZENPI_HOME`, set once before the first loop starts.
 static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+static ONE_TUI: Mutex<()> = Mutex::new(());
 
 struct Running {
     events: mpsc::Sender<Event>,
@@ -227,8 +142,6 @@ struct Running {
     _one: std::sync::MutexGuard<'static, ()>,
 }
 
-/// Empty the shared home so no checkpoint from an earlier TUI (whose
-/// workspace is gone) reaches the next one. Call while holding `ONE_TUI`.
 fn reset_home() {
     let home = HOME.get().expect("init_home first").path();
     for entry in std::fs::read_dir(home).unwrap().flatten() {
@@ -252,10 +165,6 @@ fn init_home() {
         home
     });
 }
-
-/// One production TUI at a time per process: the loop owns process-wide
-/// state (layout and project checkpoints under `ZENPI_HOME`).
-static ONE_TUI: Mutex<()> = Mutex::new(());
 
 fn start(replies: Vec<Reply>) -> Running {
     init_home();
@@ -294,7 +203,6 @@ impl Running {
     fn wait_screen(&self, what: &str, ready: impl Fn(&str) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            // Release the screen before `ready`, which may read it again.
             let text = screen_text(self.screen.lock().unwrap().buffer());
             if ready(&text) {
                 return;
@@ -308,21 +216,18 @@ impl Running {
     }
 
     fn prompt(&self) -> Vec<String> {
-        pane(self.screen.lock().unwrap().buffer(), "Prompt").unwrap_or_default()
+        composer_lines(self.screen.lock().unwrap().buffer())
     }
 
-    fn status(&self) -> String {
-        let screen = self.screen.lock().unwrap();
-        let buffer = screen.buffer();
-        row(buffer, buffer.area.bottom() - 1, 0..buffer.area.width)
+    fn screen_contains(&self, needle: &str) -> bool {
+        screen_text(self.screen.lock().unwrap().buffer()).contains(needle)
     }
 
     fn quit(self) {
-        // Empty the draft (a multi-line paste survives Ctrl-U), then quit
-        // through the real command path; fail instead of hanging.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.prompt().iter().all(|line| line.is_empty()) {
-            for _ in 0..64 {
+        while !self.prompt().is_empty() {
+            self.events.send(ctrl('u')).unwrap();
+            for _ in 0..16 {
                 self.events.send(key(KeyCode::Backspace)).unwrap();
             }
             settle();
@@ -339,7 +244,7 @@ impl Running {
             assert!(
                 Instant::now() < deadline,
                 "TUI did not quit:\n{}",
-                self.status()
+                screen_text(self.screen.lock().unwrap().buffer())
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -347,13 +252,148 @@ impl Running {
     }
 }
 
-fn ctrl(c: char) -> Event {
-    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+fn settle() {
+    thread::sleep(Duration::from_millis(200));
 }
 
-/// Let the loop drain queued events and draw.
-fn settle() {
-    thread::sleep(Duration::from_millis(300));
+#[test]
+fn production_loop_streams_an_answer_and_exits() {
+    init_home();
+    let _one = ONE_TUI.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset_home();
+    let workspace = tempfile::tempdir().unwrap();
+    let session_path = workspace.path().join("session.jsonl");
+    let provider = ScriptedBackend::new([text(ANSWER)]);
+    let mut agent = Agent::new(
+        SessionStore::open_in_workspace(&session_path, workspace.path()).unwrap(),
+        Box::new(provider.clone()),
+    );
+    agent.set_tools(
+        ToolRegistry::with_all_builtins().unwrap(),
+        ToolContext::new(workspace.path()).unwrap(),
+        SideEffectPolicy::all_builtins(),
+    );
+    let screen = Arc::new(Mutex::new(TestBackend::new(120, 40)));
+    let (events, receiver) = mpsc::channel();
+    let harness = TuiHarness {
+        events: receiver,
+        screen: Arc::clone(&screen),
+    };
+    let tui = thread::spawn(move || zenpi::tui::run_async_with_harness(agent, harness));
+
+    // Keys and a bracketed paste compose one prompt inside the borderless docked composer.
+    type_text(&events, "hello ");
+    events
+        .send(Event::Paste("from the harness".into()))
+        .unwrap();
+    let drafted = wait_for(&screen, "the drafted prompt", |buffer| {
+        composer_lines(buffer).iter().any(|line| line == PROMPT)
+    });
+    assert!(
+        drafted.is_empty(),
+        "nothing is sent before Enter: {drafted:?}"
+    );
+
+    submit(&events);
+    let transcript = wait_for(&screen, "the streamed answer", |buffer| {
+        transcript_lines(buffer).iter().any(|l| l.contains(ANSWER))
+    });
+    assert!(
+        transcript.iter().any(|l| l.trim() == "You"),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.iter().any(|l| l.contains(PROMPT)),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.iter().any(|l| l.trim() == "Agent"),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.iter().any(|l| l.contains(ANSWER)),
+        "{transcript:?}"
+    );
+
+    // A resize reflows the real v4 frame cleanly to the new dimensions.
+    screen.lock().unwrap().resize(150, 44);
+    events.send(Event::Resize(150, 44)).unwrap();
+    let resized = wait_for(&screen, "a 150-column frame", |buffer| {
+        buffer.area.width == 150
+            && composer_hairline_row(buffer).is_some()
+            && transcript_lines(buffer).iter().any(|l| l.contains(ANSWER))
+    });
+    assert!(resized.iter().any(|l| l.contains(ANSWER)));
+
+    type_text(&events, "/quit");
+    wait_for(&screen, "the /quit draft", |buffer| {
+        composer_lines(buffer).iter().any(|line| line == "/quit")
+    });
+    submit(&events);
+    tui.join().unwrap().unwrap();
+
+    // One provider request carried the prompt, and the durable session holds
+    // the exact user/assistant pair the screen showed.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages, [format!("user: {PROMPT}")]);
+    let session = SessionStore::open(&session_path).unwrap();
+    let turns: Vec<_> = session
+        .turns()
+        .iter()
+        .filter(|turn| matches!(turn.role, TurnRole::User | TurnRole::Assistant))
+        .map(|turn| (turn.role, turn.content.clone()))
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            (TurnRole::User, PROMPT.to_owned()),
+            (TurnRole::Assistant, ANSWER.to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn harness_drives_default_live_v4_shell_without_legacy_toggles() {
+    // Real behavioral verification that `run_async_with_harness` enters the exact
+    // production `run_tui_loop` + `shell::render_live_shell` default live v4 TUI
+    // (1-row Chrome, borderless Chat + docked composer, 0-row footer in Normal mode,
+    // ephemeral Navigate bar on Ctrl-B, and clean `/quit` exit).
+    let run = start(vec![text("unused")]);
+    run.wait_screen("default live v4 shell", |txt| {
+        txt.contains("Start a conversation") && txt.contains("›")
+    });
+    {
+        let screen = run.screen.lock().unwrap();
+        let buf = screen.buffer();
+        let full = screen_text(buf);
+        // Zero legacy 5-row ASCII banner, zero legacy permanent footer, zero stub panes.
+        assert!(!full.contains("█████"), "legacy banner found:\n{full}");
+        assert!(
+            !full.contains("Enter send"),
+            "legacy permanent footer found:\n{full}"
+        );
+        assert!(!full.contains("Gantt"), "legacy Gantt pane found:\n{full}");
+        assert!(
+            !full.contains("Resources"),
+            "legacy Resources pane found:\n{full}"
+        );
+        // Bottom-most rows belong to the docked composer (0 permanent footer rows).
+        let hairline = composer_hairline_row(buf).expect("docked composer hairline");
+        assert!(
+            buf.area.bottom().saturating_sub(hairline) <= 5,
+            "composer must dock cleanly at the bottom without a permanent footer"
+        );
+    }
+
+    // Ephemeral Navigate mode bar appears on Ctrl-B and disappears back to 0 rows on Esc.
+    run.events.send(ctrl('b')).unwrap();
+    run.wait_screen("ephemeral navigate bar", |txt| txt.contains("NAVIGATE"));
+    run.events.send(key(KeyCode::Esc)).unwrap();
+    run.wait_screen("normal mode without footer", |txt| {
+        !txt.contains("NAVIGATE")
+    });
+    run.quit();
 }
 
 #[test]
@@ -412,17 +452,11 @@ fn esc_with_an_overlay_open_does_not_interrupt_the_turn() {
     settle();
     run.events.send(key(KeyCode::Esc)).unwrap();
     settle();
-    assert!(!run.screen_contains("Interrupted"), "{}", run.status());
+    assert!(!run.screen_contains("Interrupted"));
     assert!(run.provider.is_stalled());
     run.events.send(ctrl('c')).unwrap();
     run.wait_screen("the interrupt", |text| text.contains("Interrupted"));
     run.quit();
-}
-
-impl Running {
-    fn screen_contains(&self, needle: &str) -> bool {
-        screen_text(self.screen.lock().unwrap().buffer()).contains(needle)
-    }
 }
 
 #[test]
@@ -456,19 +490,16 @@ fn a_folded_paste_submits_its_full_text() {
     let big: String = (0..400).map(|index| format!("row{index:03} ")).collect();
     run.events.send(Event::Paste(big.clone())).unwrap();
     run.wait_screen("the folded paste", |_| {
-        run.prompt()
-            .iter()
-            .any(|line| line.contains("[Pasted Content"))
+        run.prompt().iter().any(|line| line.contains("[Pasted #1"))
     });
     submit(&run.events);
     run.wait_screen("the answer", |text| text.contains("got it"));
     let requests = run.provider.requests();
     assert_eq!(requests.len(), 1);
-    // The model receives every pasted row, not the fold placeholder.
     let sent = &requests[0].messages[0];
     assert!(sent.starts_with("user: row000 "), "{sent}");
     assert!(sent.contains("row399"), "{sent}");
-    assert!(!sent.contains("[Pasted Content"), "{sent}");
+    assert!(!sent.contains("[Pasted #1"), "{sent}");
     assert_eq!(sent.trim_end(), format!("user: {}", big.trim_end()));
     run.quit();
 }

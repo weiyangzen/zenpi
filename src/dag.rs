@@ -13,6 +13,7 @@
 //! crash mid-write leaves the previous store intact.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,63 @@ pub const DAG_WORKER_ENV: &str = "ZENPI_DAG_WORKER";
 /// Explicitly advertise the `dag_*` tools in a process that is not a
 /// DAG-spawned worker (`1`/`true`). Workers are detected by [`DAG_NODE_ENV`].
 pub const DAG_TOOLS_ENV: &str = "ZENPI_DAG_TOOLS";
+/// Explicit parent-to-child approval policy token (`inherit` | `require_approval`
+/// | `authorized_auto`). Unset or unrecognized values fail closed to `inherit`
+/// (never escalating child workers to `--auto`).
+pub const DAG_CHILD_APPROVAL_ENV: &str = "ZENPI_DAG_CHILD_APPROVAL";
+
+/// Approval policy applied when spawning a headless DAG child worker.
+///
+/// Defaults to [`ChildApprovalPolicy::Inherit`], which never escalates a child
+/// worker to `--auto`. `--auto` is emitted ONLY when explicitly authorized by
+/// the parent via [`ChildApprovalPolicy::AuthorizedAuto`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildApprovalPolicy {
+    /// Inherit safe non-escalating headless defaults (no `--auto`).
+    #[default]
+    Inherit,
+    /// Require explicit host approval on side-effecting tool calls (no `--auto`).
+    RequireApproval,
+    /// Parent policy explicitly authorizes passing `--auto` to child workers.
+    AuthorizedAuto,
+}
+
+impl ChildApprovalPolicy {
+    /// Returns `true` iff `--auto` is explicitly authorized for child workers.
+    pub const fn allows_auto(self) -> bool {
+        matches!(self, Self::AuthorizedAuto)
+    }
+
+    /// Canonical wire/env token for this policy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::RequireApproval => "require_approval",
+            Self::AuthorizedAuto => "authorized_auto",
+        }
+    }
+
+    /// Parse a policy token fail-closed: only `"authorized_auto"` opts into
+    /// `--auto`; unknown/empty values fall back to safe [`Self::Inherit`].
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "authorized_auto" => Self::AuthorizedAuto,
+            "require_approval" => Self::RequireApproval,
+            _ => Self::Inherit,
+        }
+    }
+
+    /// Read the explicit child approval policy from [`DAG_CHILD_APPROVAL_ENV`],
+    /// defaulting fail-closed to [`Self::Inherit`].
+    pub fn from_env() -> Self {
+        std::env::var(DAG_CHILD_APPROVAL_ENV)
+            .ok()
+            .as_deref()
+            .map(Self::parse)
+            .unwrap_or_default()
+    }
+}
 
 pub const MAX_DAG_NODES: usize = 8_192;
 pub const MAX_DAG_MESSAGES: usize = 16_384;
@@ -727,19 +785,77 @@ struct SpawnedWorker {
     sequence: u64,
 }
 
-/// Spawn a headless worker for one new DAG node and keep its stdin open, so
-/// `dag_send` can deliver follow-up work without restarting the process.
+/// Path to a spawned worker's LF-JSONL `stdout` log (`<session_dir>/<node>.log`).
+pub fn worker_stdout_log_path(session_dir: &Path, node: &str) -> PathBuf {
+    session_dir.join(format!("{node}.log"))
+}
+
+/// Path to a spawned worker's separate `stderr` diagnostic log
+/// (`<session_dir>/<node>.stderr.log`) so `stdout` stays pure LF-JSONL.
+pub fn worker_stderr_log_path(session_dir: &Path, node: &str) -> PathBuf {
+    session_dir.join(format!("{node}.stderr.log"))
+}
+
+/// Build the argv passed to a spawned headless DAG child worker under `policy`.
+/// `--auto` is ONLY emitted when `policy.allows_auto()` is explicitly true.
+pub fn build_worker_args(session: &Path, policy: ChildApprovalPolicy) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(8);
+    if policy.allows_auto() {
+        args.push(OsString::from("--auto"));
+    }
+    args.push(OsString::from("--max-tool-iterations"));
+    args.push(OsString::from("200"));
+    args.push(OsString::from("--mode"));
+    args.push(OsString::from("headless"));
+    args.push(OsString::from("--session"));
+    args.push(session.as_os_str().to_os_string());
+    args
+}
+
+/// Spawn a headless worker for one new DAG node using the explicit inherited
+/// approval policy (`ChildApprovalPolicy::from_env()`, defaulting non-escalating)
+/// and keep its stdin open so `dag_send` can deliver follow-up work.
 pub fn spawn_worker(
     store: &DagStore,
     node: &str,
     prompt: &str,
     session_dir: &Path,
 ) -> Result<u64, String> {
+    spawn_worker_with_policy(
+        store,
+        node,
+        prompt,
+        session_dir,
+        ChildApprovalPolicy::from_env(),
+    )
+}
+
+/// Spawn a headless worker for one new DAG node under an explicit
+/// [`ChildApprovalPolicy`], keeping child `stderr` strictly separated from
+/// LF-JSONL `stdout`.
+pub fn spawn_worker_with_policy(
+    store: &DagStore,
+    node: &str,
+    prompt: &str,
+    session_dir: &Path,
+    policy: ChildApprovalPolicy,
+) -> Result<u64, String> {
+    let override_binary = std::env::var(DAG_WORKER_ENV).ok();
+    let binary = resolve_worker_binary(override_binary.as_deref())?;
+    spawn_worker_with_binary(store, node, prompt, session_dir, &binary, policy)
+}
+
+fn spawn_worker_with_binary(
+    store: &DagStore,
+    node: &str,
+    prompt: &str,
+    session_dir: &Path,
+    binary: &Path,
+    policy: ChildApprovalPolicy,
+) -> Result<u64, String> {
     if !valid_id(node) {
         return Err("dag node id is invalid".into());
     }
-    let override_binary = std::env::var(DAG_WORKER_ENV).ok();
-    let binary = resolve_worker_binary(override_binary.as_deref())?;
     {
         // Reap finished children first; a node keeps at most one live worker.
         let mut guard = SPAWNED.lock().map_err(|_| "dag spawn registry poisoned")?;
@@ -750,25 +866,22 @@ pub fn spawn_worker(
         }
     }
     fs::create_dir_all(session_dir).map_err(|error| format!("dag session dir: {error}"))?;
-    let log_path = session_dir.join(format!("{node}.log"));
-    let log = File::create(&log_path).map_err(|error| format!("dag worker log: {error}"))?;
+    let stdout_path = worker_stdout_log_path(session_dir, node);
+    let stdout_log =
+        File::create(&stdout_path).map_err(|error| format!("dag worker stdout log: {error}"))?;
+    let stderr_path = worker_stderr_log_path(session_dir, node);
+    let stderr_log =
+        File::create(&stderr_path).map_err(|error| format!("dag worker stderr log: {error}"))?;
     let session = session_dir.join(format!("{node}.jsonl"));
-    let mut child = Command::new(&binary)
-        .arg("--auto")
-        .arg("--max-tool-iterations")
-        .arg("200")
-        .arg("--mode")
-        .arg("headless")
-        .arg("--session")
-        .arg(&session)
+    let args = build_worker_args(&session, policy);
+    let mut child = Command::new(binary)
+        .args(&args)
         .env(DAG_NODE_ENV, node)
         .env(DAG_STORE_ENV, store.path())
+        .env(DAG_CHILD_APPROVAL_ENV, policy.as_str())
         .stdin(Stdio::piped())
-        .stdout(Stdio::from(
-            log.try_clone()
-                .map_err(|error| format!("dag worker log clone: {error}"))?,
-        ))
-        .stderr(Stdio::from(log))
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log))
         .spawn()
         .map_err(|error| format!("dag worker spawn: {error}"))?;
     let pid = child.id();
@@ -1008,3 +1121,142 @@ fn lock_exclusive(_: &File) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn unlock(_: &File) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_approval_policy_never_escalates_implicitly() {
+        assert_eq!(ChildApprovalPolicy::default(), ChildApprovalPolicy::Inherit);
+        assert!(!ChildApprovalPolicy::Inherit.allows_auto());
+        assert!(!ChildApprovalPolicy::RequireApproval.allows_auto());
+        assert!(ChildApprovalPolicy::AuthorizedAuto.allows_auto());
+
+        // Unknown / loose tokens fail closed to safe Inherit.
+        for token in ["", "1", "true", "auto", "yes", "never", "INHERIT"] {
+            assert_eq!(
+                ChildApprovalPolicy::parse(token),
+                ChildApprovalPolicy::Inherit
+            );
+        }
+        assert_eq!(
+            ChildApprovalPolicy::parse("require_approval"),
+            ChildApprovalPolicy::RequireApproval
+        );
+        assert_eq!(
+            ChildApprovalPolicy::parse("authorized_auto"),
+            ChildApprovalPolicy::AuthorizedAuto
+        );
+
+        let session = Path::new("/tmp/child.jsonl");
+        let inherit_args = build_worker_args(session, ChildApprovalPolicy::Inherit);
+        assert!(
+            !inherit_args.iter().any(|arg| arg == "--auto"),
+            "default policy must not emit --auto: {inherit_args:?}"
+        );
+        let strict_args = build_worker_args(session, ChildApprovalPolicy::RequireApproval);
+        assert!(!strict_args.iter().any(|arg| arg == "--auto"));
+
+        let auto_args = build_worker_args(session, ChildApprovalPolicy::AuthorizedAuto);
+        assert_eq!(
+            auto_args.first().map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("--auto"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_worker_enforces_non_escalation_and_separates_stderr_from_jsonl_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("policy_stub.sh");
+        // Emits argv as a JSON array on stdout and a diagnostic warning on stderr,
+        // then echoes the initial LF-JSONL prompt line on stdout and exits.
+        let script = r#"#!/bin/sh
+echo "WARN_DIAGNOSTIC_STDERR:$*" >&2
+printf '{"type":"argv","args":"%s","policy":"%s"}\n' "$*" "$ZENPI_DAG_CHILD_APPROVAL"
+IFS= read -r line
+printf '%s\n' "$line"
+"#;
+        fs::write(&stub, script).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = DagStore::at(dir.path().join("dag.json"));
+        store.upsert("root", None).unwrap();
+        let workers = dir.path().join("workers");
+
+        // 1. Default non-escalating policy: no `--auto`, stderr strictly isolated.
+        let safe_node = format!("safe-{}", std::process::id());
+        spawn_worker_with_binary(
+            &store,
+            &safe_node,
+            "check safe policy",
+            &workers,
+            &stub,
+            ChildApprovalPolicy::Inherit,
+        )
+        .unwrap();
+
+        let stdout_path = worker_stdout_log_path(&workers, &safe_node);
+        let stderr_path = worker_stderr_log_path(&workers, &safe_node);
+        let mut stdout_text = String::new();
+        for _ in 0..200 {
+            stdout_text = fs::read_to_string(&stdout_path).unwrap_or_default();
+            if stdout_text.contains("check safe policy") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            stderr_text.contains("WARN_DIAGNOSTIC_STDERR:"),
+            "expected diagnostic in separate stderr log: {stderr_text:?}"
+        );
+        assert!(
+            !stdout_text.contains("WARN_DIAGNOSTIC_STDERR"),
+            "stderr leaked into stdout LF-JSONL log: {stdout_text:?}"
+        );
+        // Every stdout line must remain valid JSONL and carry zero `--auto`.
+        let lines: Vec<&str> = stdout_text.lines().collect();
+        assert_eq!(lines.len(), 2, "unexpected stdout lines: {lines:?}");
+        let argv_frame: Value = serde_json::from_str(lines[0]).unwrap();
+        assert!(!argv_frame["args"].as_str().unwrap().contains("--auto"));
+        assert_eq!(argv_frame["policy"].as_str(), Some("inherit"));
+        let prompt_frame: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(prompt_frame["type"].as_str(), Some("prompt"));
+
+        // 2. Explicitly authorized policy emits `--auto` while still separating stderr.
+        let auto_node = format!("auto-{}", std::process::id());
+        spawn_worker_with_binary(
+            &store,
+            &auto_node,
+            "check authorized auto",
+            &workers,
+            &stub,
+            ChildApprovalPolicy::AuthorizedAuto,
+        )
+        .unwrap();
+        let auto_stdout_path = worker_stdout_log_path(&workers, &auto_node);
+        let auto_stderr_path = worker_stderr_log_path(&workers, &auto_node);
+        let mut auto_stdout = String::new();
+        for _ in 0..200 {
+            auto_stdout = fs::read_to_string(&auto_stdout_path).unwrap_or_default();
+            if auto_stdout.contains("check authorized auto") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let auto_stderr = fs::read_to_string(&auto_stderr_path).unwrap_or_default();
+        assert!(auto_stderr.contains("WARN_DIAGNOSTIC_STDERR:"));
+        assert!(!auto_stdout.contains("WARN_DIAGNOSTIC_STDERR"));
+        let auto_lines: Vec<&str> = auto_stdout.lines().collect();
+        assert_eq!(auto_lines.len(), 2);
+        let auto_argv: Value = serde_json::from_str(auto_lines[0]).unwrap();
+        assert!(auto_argv["args"].as_str().unwrap().contains("--auto"));
+        assert_eq!(auto_argv["policy"].as_str(), Some("authorized_auto"));
+
+        let _ = reap_workers();
+    }
+}

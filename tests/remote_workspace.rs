@@ -6060,13 +6060,6 @@ fn subtab_remote_control_is_acl_revision_fenced_durable_and_reconciles_desktop()
         );
         assert_eq!(host.subtab_state(&project).unwrap(), state);
     }
-    let arch = host.arch_agent(&project).unwrap();
-    let arch_guard = arch.lock().unwrap();
-    assert_eq!(
-        zenpi::worktree::subtab::mutate(&mut host, &registry, &phone, &select),
-        Err(ErrorCode::Busy)
-    );
-    drop(arch_guard);
     let owner = host.active();
     let held = owner.lock().unwrap();
     assert_eq!(
@@ -8831,23 +8824,6 @@ fn canonical_open_select_close_commit_retry_receipts_with_workspace_and_survive_
         observed
     );
     drop(held);
-    let arch = host.arch_agent(&next).unwrap();
-    let held_arch = arch.lock().unwrap();
-    let before = std::fs::read(temp.path().join("project-workspace.json")).unwrap();
-    assert_eq!(
-        mutate(&mut host, &registry, &phone, &close),
-        Err(ErrorCode::InternalError)
-    );
-    assert_eq!(
-        std::fs::read(temp.path().join("project-workspace.json")).unwrap(),
-        before
-    );
-    assert!(host.owner(&next).is_some());
-    assert_eq!(
-        (initial_signal.revision(), next_signal.revision()),
-        observed
-    );
-    drop(held_arch);
     let closed = mutate(&mut host, &registry, &phone, &close).unwrap();
     assert_ne!(initial_signal.revision(), observed.0);
     assert_ne!(next_signal.revision(), observed.1);
@@ -8856,10 +8832,6 @@ fn canonical_open_select_close_commit_retry_receipts_with_workspace_and_survive_
         zenpi::core::AgentPhase::Closed
     );
     assert!(host.owner(&next).is_none());
-    assert_eq!(
-        arch.lock().unwrap().phase(),
-        zenpi::core::AgentPhase::Closed
-    );
     let old_owner = host.workspace_owner().to_owned();
     let revision = host.workspace_revision();
     drop(host);

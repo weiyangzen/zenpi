@@ -29,35 +29,49 @@ fn tool_lifecycle_updates_one_bounded_transcript_entry() {
 
 #[test]
 fn folded_tool_logs_render_a_summary_and_restore_on_toggle() {
-    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
     let mut state = TuiState::new(8);
     state.push_message(MessageRole::Assistant, "answer");
     state.tool_call_started("call-1", "read_file");
     state.tool_call_finished("call-1", ToolRunStatus::Failed);
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
+    let _ = state.transcript.update_tool_card(
+        "call-1",
+        zenpi::tui::transcript::ToolCardStatus::Failed,
+        Some("detail output line"),
+    );
+
+    // Default v4 calm state: tool output is folded to a compact 1-line tool card (`× read_file (+1L)`).
+    assert!(state.tool_logs_folded());
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    let folded = rendered(&terminal);
+    assert!(folded.contains("read_file"));
+    assert!(folded.contains("×"));
+    assert!(!folded.contains("detail output line"));
+
+    // Expanding tool logs reveals the tool output lines.
+    state.set_tool_logs_folded(false);
+    terminal.draw(|frame| state.render(frame)).unwrap();
     let expanded = rendered(&terminal);
     assert!(expanded.contains("read_file"));
-    assert!(expanded.contains("[failed]"));
+    assert!(expanded.contains("detail output line"));
 
+    // Folding again collapses output back to the compact card.
     state.set_tool_logs_folded(true);
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
-    let folded = rendered(&terminal);
-    assert!(!folded.contains("read_file"));
-    assert!(folded.contains("1 tool log folded"));
-
-    state.set_tool_logs_folded(false);
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
-    assert!(rendered(&terminal).contains("read_file"));
+    terminal.draw(|frame| state.render(frame)).unwrap();
+    let refolded = rendered(&terminal);
+    assert!(refolded.contains("read_file"));
+    assert!(!refolded.contains("detail output line"));
 }
 
 #[test]
 fn ctrl_o_toggles_tool_log_folding_without_submitting_prompt() {
     let mut state = TuiState::default();
+    let initial = state.tool_logs_folded();
     let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
     assert_eq!(state.handle_key(key), TuiAction::Redraw);
-    assert!(state.tool_logs_folded());
+    assert_eq!(state.tool_logs_folded(), !initial);
     assert_eq!(state.handle_key(key), TuiAction::Redraw);
-    assert!(!state.tool_logs_folded());
+    assert_eq!(state.tool_logs_folded(), initial);
 }
 
 #[test]
@@ -78,23 +92,26 @@ fn unresolved_tool_entries_can_be_marked_cancelled() {
 #[test]
 fn streamed_assistant_is_finalized_without_duplicate_transcript_entry() {
     let mut state = TuiState::default();
-    state.append_stream(MessageRole::Assistant, "hel");
-    state.append_stream(MessageRole::Assistant, "lo");
+    state.begin_stream_for_job(1);
+    state.append_stream_for_job(1, MessageRole::Assistant, "hel");
+    state.append_stream_for_job(1, MessageRole::Assistant, "lo");
 
     // The runtime receives the complete assistant turn after the deltas. It
     // must replace the provisional line rather than append a second answer.
-    state.finish_stream(MessageRole::Assistant, "hello");
+    state.finish_stream_for_job(1, MessageRole::Assistant, "hello");
 
     let messages = state.messages().collect::<Vec<_>>();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].role, MessageRole::Assistant);
     assert_eq!(messages[0].text, "hello");
+    assert_eq!(state.transcript.messages().len(), 1);
 }
 
 #[test]
 fn finishing_without_deltas_adds_one_assistant_message() {
     let mut state = TuiState::default();
-    state.finish_stream(MessageRole::Assistant, "complete");
+    state.begin_stream_for_job(1);
+    state.finish_stream_for_job(1, MessageRole::Assistant, "complete");
 
     let messages = state.messages().collect::<Vec<_>>();
     assert_eq!(messages.len(), 1);
@@ -145,7 +162,7 @@ fn tool_ids_with_brackets_do_not_update_a_prefix_collision() {
 
 #[test]
 fn folded_logs_do_not_hide_a_pending_approval_prompt() {
-    let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     let mut state = TuiState::default();
     state.push_message(
         MessageRole::System,
@@ -153,10 +170,10 @@ fn folded_logs_do_not_hide_a_pending_approval_prompt() {
     );
     state.tool_call_started("call-3", "run_command");
     state.set_tool_logs_folded(true);
-    terminal.draw(|frame| state.render(frame, "zenpi")).unwrap();
+    terminal.draw(|frame| state.render(frame)).unwrap();
     let output = rendered(&terminal);
     assert!(output.contains("Approval required"));
-    assert!(output.contains("1 tool log folded"));
+    assert!(output.contains("run_comm"));
 }
 
 #[test]
