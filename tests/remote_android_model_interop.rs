@@ -1521,7 +1521,7 @@ fn android_model_reasoning_cas_and_restart_receipts_use_real_desktop_owner() {
         assert_eq!(owner.lock().unwrap().model(), Some(expected_model));
         if step == "model" {
             assert_eq!(
-                view.zone_model(zenpi::view_model::Zone::Discussion),
+                after["model"]["active"]["id"].as_str(),
                 Some(expected_model)
             );
         }

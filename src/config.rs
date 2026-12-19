@@ -28,14 +28,14 @@ use crate::auth::store::{
     CredentialKind, CredentialState, CredentialStore, LockWait, Mutation, Replacement, STORE_KEY,
 };
 use crate::auth::{AllowedDestination, AuthBinding};
-use crate::layout::{
-    LayoutError, LayoutModel, LayoutPreferences, MAX_LAYOUT_PREFERENCES_BYTES, TabId,
-};
 use crate::providers::connection::{
     ModelRoute, ProviderConnection, api_key_destinations, validate_model_routes,
 };
 use crate::providers::{AuthHeaderPolicy, EndpointRule, Protocol, get_provider_definition};
 use crate::security::{SecretHandle, SecretRevocation};
+use crate::synergy::bento::{
+    LayoutError, LayoutModel, LayoutPreferences, MAX_LAYOUT_PREFERENCES_BYTES, TabId,
+};
 use crate::view_model::ZoneModels;
 
 /// The directory name created below the user's home directory.

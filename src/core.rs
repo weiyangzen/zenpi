@@ -2215,28 +2215,6 @@ impl Agent {
         }
     }
 
-    pub fn persona(&self) -> &str {
-        self.session
-            .events()
-            .iter()
-            .rev()
-            .find(|event| event["type"] == "persona_selected")
-            .and_then(|event| event["persona"].as_str())
-            .and_then(crate::persona::normalize)
-            .unwrap_or("INTJ")
-    }
-
-    pub fn set_persona(&mut self, name: &str) -> Result<(), AgentError> {
-        if self.phase != AgentPhase::Idle {
-            return Err(AgentError::NotIdle);
-        }
-        let name = crate::persona::normalize(name)
-            .ok_or_else(|| AgentError::InvalidTurn("unknown MBTI persona".into()))?;
-        self.session
-            .append_event(serde_json::json!({"type":"persona_selected", "persona":name}))?;
-        Ok(())
-    }
-
     /// Alias used by the TUI and lightweight embedders for a single
     /// synchronous prompt.  It intentionally goes through the same typed
     /// admission path as headless mode.
@@ -3713,6 +3691,15 @@ impl Agent {
             return Err(BackendError::Cancelled.into());
         }
         if !crate::slash::resource_input_candidate(input) {
+            let trimmed = input.trim_start();
+            if let Some(body) = trimmed.strip_prefix('/')
+                && let Some(token) = body.split_whitespace().next()
+                && let Some(retired) = crate::slash::retired_command(token)
+            {
+                return Err(AgentError::InvalidTurn(
+                    crate::slash::SlashError::RetiredCommand(retired).to_string(),
+                ));
+            }
             return Err(AgentError::InvalidTurn(
                 "slash controls must use the command owner".into(),
             ));
@@ -3884,65 +3871,6 @@ impl Agent {
         ledger
             .expire(&mut self.session, now_ms)
             .map_err(|error| AgentError::Governance(error.to_string()))
-    }
-
-    /// Host-only external evidence route. It borrows the existing session,
-    /// worker budget and output owner instead of constructing parallel ledgers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn external_evidence_control(
-        &mut self,
-        store: &mut crate::domain_execution::ExecutionStore,
-        handoff: &crate::domain_execution::BlueprintHandoff,
-        goal: &crate::domains::Goal,
-        blueprint: &crate::domains::Blueprint,
-        preparation: Option<&crate::domain_execution::ExternalPreparation>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<crate::domain_execution::ExternalEvidence, AgentError> {
-        if self.phase != AgentPhase::Idle {
-            return Err(AgentError::NotIdle);
-        }
-        if !self.operation_recovery().is_empty() {
-            return Err(AgentError::InvalidTurn(
-                "external validator requires operation reconciliation".into(),
-            ));
-        }
-        let workspace = self
-            .attachment_workspace_root()
-            .ok_or_else(|| {
-                AgentError::InvalidTurn("external evidence requires a configured workspace".into())
-            })?
-            .to_owned();
-        if self.worker_budget.is_none() {
-            self.worker_budget = Some(
-                crate::governance::WorkerBudgetLedger::restore_existing(&mut self.session)
-                    .map_err(|e| AgentError::Governance(e.to_string()))?,
-            );
-        }
-        let ledger = self.worker_budget.as_mut().expect("restored worker ledger");
-        let result = if let Some(preparation) = preparation {
-            store.prepare_external_evidence(
-                &self.session,
-                ledger,
-                handoff,
-                goal,
-                blueprint,
-                &workspace,
-                preparation,
-                cancelled,
-            )
-        } else {
-            store.accept_external_candidate(
-                &mut self.session,
-                ledger,
-                &mut self.output_store,
-                handoff,
-                goal,
-                blueprint,
-                &workspace,
-                cancelled,
-            )
-        };
-        result.map_err(|e| AgentError::InvalidTurn(e.to_string()))
     }
 
     /// Explicit host input, never a model tool or a provider turn. The runtime
@@ -5128,10 +5056,9 @@ impl Agent {
             // Selected skill bodies travel in their user turns (below), so the
             // instructions stay byte-identical across turns for prompt caching.
             let mut instructions = format!(
-                "{}{}\n{}\n{}\n",
+                "{}{}\n{}\n",
                 system_prompt.as_deref().unwrap_or_default(),
                 self.turn_skills().effective_instructions(),
-                crate::persona::instructions(self.persona()),
                 resource_text,
             );
             if let Some(runtime) = &self.extensions {
@@ -6671,20 +6598,6 @@ impl Agent {
         Ok(())
     }
 
-    /// Persist one inert `/compete` or `/loop` request for an external runtime
-    /// owner. This deliberately does not start a scheduler or nested worker.
-    pub fn append_runtime_intent(
-        &mut self,
-        intent: crate::b3::RuntimeIntent,
-    ) -> Result<(), AgentError> {
-        if self.phase == AgentPhase::Closed {
-            return Err(AgentError::Closed);
-        }
-        intent.validate()?;
-        self.session.append_runtime_intent(intent)?;
-        Ok(())
-    }
-
     /// A fresh conversation reuses this owner and its configured tool policy.
     /// All preparation is cancellable; the host checkpoint is the commit point.
     pub(crate) fn new_session_with_commit(
@@ -6758,10 +6671,6 @@ impl Agent {
                 )?;
                 file.append_event(&mut replacement, snapshot.event())?;
             }
-            file.append_event(
-                &mut replacement,
-                serde_json::json!({"type":"persona_selected", "persona":self.persona()}),
-            )?;
             self.replace_session_with_commit(replacement, cancelled, |replacement| {
                 file.verify()?;
                 commit(replacement, &file)?;
@@ -7165,21 +7074,6 @@ pub struct CliOptions {
     pub max_tool_iterations: usize,
     /// `--tools a,b`: advertise exactly these builtin tools (ZE-214).
     pub tools: Option<Vec<String>>,
-    /// `--goal-daemon TARGET`: run the detached goal supervisor.
-    pub goal_daemon: Option<String>,
-    /// Internal `--goal-worker TARGET`: execute one supervised goal attempt.
-    pub goal_worker: Option<String>,
-    /// `--goal-worker-id GOAL`: execute one supervised attempt for a goal id.
-    pub goal_worker_id: Option<String>,
-    /// `--goal-explore PLAN`: run ordered exploration batches until done or
-    /// the plan's hard budget ends.
-    pub goal_explore: Option<String>,
-    /// `--goal-detach`: spawn the supervisor and return.
-    pub goal_detach: bool,
-    /// Supervisor poll interval in milliseconds.
-    pub goal_poll_ms: Option<u64>,
-    /// Consecutive no-progress worker exits before the supervisor gives up.
-    pub goal_max_errors: Option<usize>,
     /// `--eof-drain-secs N`: headless drain bound after stdin EOF (ZE-242);
     /// overrides `ZENPI_HEADLESS_EOF_DRAIN_SECS`.
     pub eof_drain_secs: Option<u64>,
@@ -7249,13 +7143,6 @@ impl Default for CliOptions {
             auto: false,
             max_tool_iterations: 1000,
             tools: None,
-            goal_daemon: None,
-            goal_worker: None,
-            goal_worker_id: None,
-            goal_explore: None,
-            goal_detach: false,
-            goal_poll_ms: None,
-            goal_max_errors: None,
             eof_drain_secs: None,
             backend: "openai".into(),
             backend_explicit: false,
@@ -7931,7 +7818,6 @@ where
                 "session gc requires --retain-newest N --older-than-seconds N --yes",
             ));
         }
-        validate_goal_options(&options)?;
         return Ok(options);
     }
     while let Some(argument) = args.next() {
@@ -8014,84 +7900,6 @@ where
                     crate::tools::parse_builtin_allowlist(&value).map_err(ZenpiError::arguments)?;
                 options.tools = Some(names);
             }
-            "--goal-daemon" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-daemon requires a target"))?;
-                if value.trim().is_empty() {
-                    return Err(ZenpiError::arguments("--goal-daemon target is empty"));
-                }
-                options.goal_daemon = Some(value);
-            }
-            "--goal-worker" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-worker requires a target"))?;
-                if value.trim().is_empty() {
-                    return Err(ZenpiError::arguments("--goal-worker target is empty"));
-                }
-                options.goal_worker = Some(value);
-            }
-            "--goal-worker-id" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-worker-id requires a goal id"))?;
-                if value.trim().is_empty() {
-                    return Err(ZenpiError::arguments("--goal-worker-id is empty"));
-                }
-                options.goal_worker_id = Some(value);
-            }
-            "--goal-explore" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-explore requires a plan path"))?;
-                if value.trim().is_empty() {
-                    return Err(ZenpiError::arguments("--goal-explore path is empty"));
-                }
-                options.goal_explore = Some(value);
-            }
-            "--goal-detach" => {
-                if inline.is_some() {
-                    return Err(ZenpiError::arguments("--goal-detach does not take a value"));
-                }
-                options.goal_detach = true;
-            }
-            "--goal-poll-ms" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-poll-ms requires a number"))?;
-                let millis = value
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| ZenpiError::arguments("--goal-poll-ms must be an integer"))?;
-                if !(100..=600_000).contains(&millis) {
-                    return Err(ZenpiError::arguments(
-                        "--goal-poll-ms must be between 100 and 600000",
-                    ));
-                }
-                options.goal_poll_ms = Some(millis);
-            }
-            "--goal-max-errors" => {
-                let value = inline
-                    .map(str::to_owned)
-                    .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--goal-max-errors requires a number"))?;
-                let errors = value
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| ZenpiError::arguments("--goal-max-errors must be an integer"))?;
-                if !(1..=100).contains(&errors) {
-                    return Err(ZenpiError::arguments(
-                        "--goal-max-errors must be between 1 and 100",
-                    ));
-                }
-                options.goal_max_errors = Some(errors);
-            }
             "--eof-drain-secs" => {
                 let value = inline
                     .map(str::to_owned)
@@ -8173,82 +7981,7 @@ where
             }
         }
     }
-    validate_goal_options(&options)?;
     Ok(options)
-}
-
-fn validate_goal_options(options: &CliOptions) -> Result<(), ZenpiError> {
-    let modes = [
-        options.goal_daemon.is_some(),
-        options.goal_worker.is_some(),
-        options.goal_worker_id.is_some(),
-        options.goal_explore.is_some(),
-    ]
-    .into_iter()
-    .filter(|selected| *selected)
-    .count();
-    if modes > 1 {
-        return Err(ZenpiError::arguments(
-            "--goal-daemon, --goal-worker, --goal-worker-id, and --goal-explore are mutually exclusive",
-        ));
-    }
-    let daemon_or_explore = options.goal_daemon.is_some() || options.goal_explore.is_some();
-    if options.goal_detach && !daemon_or_explore {
-        return Err(ZenpiError::arguments(
-            "--goal-detach requires --goal-daemon or --goal-explore",
-        ));
-    }
-    if (options.goal_poll_ms.is_some() || options.goal_max_errors.is_some()) && !daemon_or_explore {
-        return Err(ZenpiError::arguments(
-            "--goal-poll-ms and --goal-max-errors require --goal-daemon or --goal-explore",
-        ));
-    }
-    if modes > 0 && options.no_session {
-        return Err(ZenpiError::arguments(
-            "goal daemon/worker/exploration requires a durable session; omit --no-session",
-        ));
-    }
-    if let Some(path) = options.goal_explore.as_deref()
-        && (path.len() > 4_096 || path.chars().any(char::is_control))
-    {
-        return Err(ZenpiError::arguments("--goal-explore path is not bounded"));
-    }
-    if let Some(target) = options
-        .goal_daemon
-        .as_deref()
-        .or(options.goal_worker.as_deref())
-    {
-        let (blueprint_id, version) = target
-            .split_once('@')
-            .map_or((target, None), |(id, version)| (id, Some(version)));
-        let bounded = !blueprint_id.is_empty()
-            && blueprint_id.len() <= crate::domains::MAX_ID_BYTES
-            && version.is_none_or(|version| {
-                !version.is_empty()
-                    && version.len() <= crate::domains::MAX_VERSION_BYTES
-                    && !version.chars().any(char::is_control)
-            })
-            && !blueprint_id.chars().any(char::is_control)
-            && !blueprint_id.chars().any(char::is_whitespace);
-        if !bounded {
-            return Err(ZenpiError::arguments(
-                "goal target must be a bounded blueprint id or id@version",
-            ));
-        }
-    }
-    if let Some(goal_id) = options.goal_worker_id.as_deref()
-        && (goal_id.is_empty()
-            || goal_id.len() > crate::domains::MAX_ID_BYTES
-            || goal_id.chars().any(char::is_control)
-            || !goal_id
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "._:/-".contains(character)))
-    {
-        return Err(ZenpiError::arguments(
-            "--goal-worker-id is not a bounded goal id",
-        ));
-    }
-    Ok(())
 }
 
 fn make_backend(options: &CliOptions) -> Result<Box<dyn Backend>, ZenpiError> {
@@ -8427,12 +8160,6 @@ fn print_help() {
     );
     println!(
         "zenpi [--mode tui|headless] [--session PATH | -s NAME|ID | -c | --no-session] [--auto] [--eof-drain-secs N] [--max-tool-iterations N] [--tools a,b|none] [--backend openai|anthropic|google] [--profile NAME] [--model NAME]"
-    );
-    println!(
-        "zenpi --goal-daemon TARGET [--session PATH] [--goal-detach] [--goal-poll-ms N] [--goal-max-errors N] [--tools a,b|none]"
-    );
-    println!(
-        "zenpi --goal-explore PLAN [--session PATH] [--goal-detach] [--goal-poll-ms N] [--goal-max-errors N] [--tools a,b|none]"
     );
     println!("zenpi config import-codex [--profile NAME]");
     println!("zenpi config doctor [--profile NAME] [--json]");
@@ -8812,13 +8539,7 @@ pub fn run() -> Result<(), ZenpiError> {
     // is merely broken still propagates as itself rather than as "not logged
     // in".
     // The dev-fixture echo backend needs no connection, so it skips the gate.
-    if options.mode == RunMode::Tui
-        && options.goal_daemon.is_none()
-        && options.goal_worker.is_none()
-        && options.goal_worker_id.is_none()
-        && options.goal_explore.is_none()
-        && !(options.backend_explicit && options.backend == "echo")
-    {
+    if options.mode == RunMode::Tui && !(options.backend_explicit && options.backend == "echo") {
         let paths = crate::config::ConfigPaths::discover()?;
         if let crate::tui::bootstrap::AuthGate::NeedsAuth(reason) =
             crate::tui::bootstrap::auth_gate(&paths, options.profile.as_deref())?
@@ -8939,80 +8660,6 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
             }
         }
     };
-    if let Some(plan_path) = options.goal_explore.as_deref() {
-        let workspace = std::env::current_dir()?;
-        let config = crate::goal_daemon::WorkerConfig {
-            tools: options.tools.clone(),
-            backend: options.backend_explicit.then(|| options.backend.clone()),
-            profile: options.profile.clone(),
-            model: options.model.clone(),
-        };
-        let poll = Duration::from_millis(options.goal_poll_ms.unwrap_or(1_000));
-        let max_errors = options.goal_max_errors.unwrap_or(3);
-        if options.goal_detach {
-            let value = crate::exploration::spawn_detached(
-                &session_path,
-                &workspace,
-                Path::new(plan_path),
-                &config,
-                poll,
-                max_errors,
-            )
-            .map_err(ZenpiError::Message)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value)
-                    .map_err(|error| ZenpiError::Message(error.to_string()))?
-            );
-            return Ok(());
-        }
-        return crate::exploration::run_exploration(
-            &session_path,
-            &workspace,
-            Path::new(plan_path),
-            &config,
-            poll,
-            max_errors,
-        )
-        .map_err(ZenpiError::Message);
-    }
-    if let Some(target) = options.goal_daemon.as_deref() {
-        let workspace = std::env::current_dir()?;
-        let config = crate::goal_daemon::WorkerConfig {
-            tools: options.tools.clone(),
-            backend: options.backend_explicit.then(|| options.backend.clone()),
-            profile: options.profile.clone(),
-            model: options.model.clone(),
-        };
-        let poll = Duration::from_millis(options.goal_poll_ms.unwrap_or(1_000));
-        let max_errors = options.goal_max_errors.unwrap_or(3);
-        if options.goal_detach {
-            let value = crate::goal_daemon::spawn_detached(
-                &session_path,
-                &workspace,
-                target,
-                &config,
-                poll,
-                max_errors,
-            )
-            .map_err(ZenpiError::Message)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value)
-                    .map_err(|error| ZenpiError::Message(error.to_string()))?
-            );
-            return Ok(());
-        }
-        return crate::goal_daemon::run_supervisor(
-            &session_path,
-            &workspace,
-            target,
-            &config,
-            poll,
-            max_errors,
-        )
-        .map_err(ZenpiError::Message);
-    }
     let backend = make_backend(&options)?;
     let session = SessionStore::open(&session_path)?;
     let mut agent = Agent::new(session, backend);
@@ -9061,8 +8708,8 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
         ..crate::approval::ApprovalPolicy::default()
     });
     if options.auto {
-        // Record the explicit choice so `ProjectOwnerPool` arms every arch
-        // and project owner it prepares; the mode alone never propagates.
+        // Record the explicit choice so `ProjectOwnerPool` arms every project
+        // owner it prepares; the mode alone never propagates.
         agent.enable_auto_approve();
     }
     agent.set_max_tool_iterations(options.max_tool_iterations);
@@ -9074,26 +8721,6 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
         agent.set_model(Some(model))?;
     } else {
         agent.restore_model_selection()?;
-    }
-    if let Some(goal_id) = options.goal_worker_id.as_deref() {
-        let value = crate::headless::run_goal_worker_by_id(&mut agent, goal_id)
-            .map_err(ZenpiError::Message)?;
-        println!(
-            "{}",
-            serde_json::to_string(&value)
-                .map_err(|error| ZenpiError::Message(error.to_string()))?
-        );
-        return Ok(());
-    }
-    if let Some(target) = options.goal_worker.as_deref() {
-        let value = crate::headless::run_goal_worker_once(&mut agent, target)
-            .map_err(ZenpiError::Message)?;
-        println!(
-            "{}",
-            serde_json::to_string(&value)
-                .map_err(|error| ZenpiError::Message(error.to_string()))?
-        );
-        return Ok(());
     }
     match options.mode {
         RunMode::Headless => {

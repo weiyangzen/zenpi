@@ -69,6 +69,68 @@ Completely transform `zenpi`'s TUI visual craft and layout expressiveness to mat
   - capability: [tui-synergy-closure]
   - canon: [C-ZPI-V3-SYNERGY-SPEC]
 
+- [x] [ZPT-005] Build `herdr`-Grade Host-Adaptive Theme, `LineCell` Shared Border Lattice, Slim Scrollbar, Ephemeral Overlays & Slim `src/view_model.rs` (`src/tui/{theme.rs,probe.rs,cells.rs,overlay.rs}`, `src/view_model.rs`): add `OSC 10/11/4` + `CSI ?996n/?2031h` probing with `750ms` polarity hold, WCAG 2.1 contrast repair (`active_row >= 1.3 bg / >= 4.5 fg`, `accent_fg` vs `fill_fg` split, muted `>= 3.0`, native `Color::Reset` canvas, 28%-blend selection), and unified 5-state calm `Attention` (`Blocked > DoneUnseen > Working > IdleSeen > Unknown`, `Dots` & `Symbols`); implement global `LineCell` single-line border lattice (`┼├┤┬┴`) with `PaneBordersConfig::Auto` (borderless lone pane) and slim `▕`/`▐` alt-screen-aware scrollbar in `src/tui/cells.rs`; implement dual-unit `PopupSize`, `modal_stack_areas`, collision-aware toasts, and Ephemeral 1-Row Mode Bar (`0` rows in normal Chat/Terminal) in `src/tui/overlay.rs`; slim `src/view_model.rs` (drop `Zone`/`ZoneModels`, `GoalEdit`, dead `ViewEventBuffer`, resource-bus projections)
+  - layer: L3
+  - depends_on: [zpm#ZPM-004, ZPT-004, zpp#ZPP-006]
+  - owned_paths: src/tui/theme.rs, src/tui/probe.rs, src/tui/cells.rs, src/tui/overlay.rs, src/view_model.rs, verify/gates/gate_zpt_v4_theme_cells.sh
+  - oracle: verify/gates/gate_zpt_v4_theme_cells.sh
+  - tier: T2
+  - budget: loc<2800
+  - est_loc: 1860
+  - estimate_basis: theme.rs WCAG repair + 5-state Attention (~520) + probe.rs OSC/CSI parser & 750ms hold (~260) + cells.rs LineCell lattice + slim scrollbar (~440) + overlay.rs PopupSize/mode-bar/toasts (~360) + view_model.rs slimming (~140) + gate (~140)
+  - capability: [herdr-adaptive-tui]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
+- [x] [ZPT-006] Slim 2-Row Chrome & Build Collapsible Left Rail + Unified `"Go to"` Navigator (`src/tui/{chrome.rs,rail.rs,navigator.rs}`, `src/directory_picker.rs`): refactor `src/tui/chrome.rs` (`1,428` -> `~600` LOC) into a pure projection renderer over authoritative workspace state (max 2 rows, auto-hide single L2 tab, centered overflow scroll, quiet-online remote hosts, `mouse_capture`-aware affordance hiding, inline rename emitting typed effects with zero 3rd-row error expansion); build optional responsive left sidebar `src/tui/rail.rs` (`0` hidden / `4` compact / `26` expanded, `[18..=36]` drag + `350ms` reset, fair round-robin width-budgeted tokenized rows, worktree `├─`/`└─` tree with collapsed attention bubbling + active-child pinning); build non-dimmed fuzzy `"Go to"` navigator `src/tui/navigator.rs` subsuming `src/directory_picker.rs` modal UI
+  - layer: L3
+  - depends_on: [ZPT-005, zpp#ZPP-006]
+  - owned_paths: src/tui/chrome.rs, src/tui/rail.rs, src/tui/navigator.rs, src/directory_picker.rs, verify/gates/gate_zpt_v4_chrome_rail.sh
+  - oracle: verify/gates/gate_zpt_v4_chrome_rail.sh
+  - tier: T2
+  - budget: loc<2600
+  - est_loc: 1620
+  - estimate_basis: slim chrome.rs (~600) + rail.rs fair-budget sidebar & worktree tree (~420) + navigator.rs fuzzy Go-to overlay (~360) + slim directory_picker.rs path core (~100) + gate (~140)
+  - capability: [herdr-adaptive-tui, tui-craft-chrome]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
+- [x] [ZPT-007] Slim Dual BentoBox Interaction & Build Modular Live Coding Panes (`teardown`, `src/tui/{bento,panes,transcript,composer,palette,approvals,files,sessions,pty}.rs`): slim `src/tui/bento.rs` (`2,691` -> `~800` LOC) to consume `src/synergy/bento/` pure geometry + `src/tui/cells.rs` shared borders/scrollbars with `33ms` throttled topology-guarded drags, `grab_offset`, and zero render-time layout mutation; extract and modernize all live coding panes into focused modules (`< 1,500` LOC each): typed pane registry (`panes.rs`), incremental `src/render.rs`-backed streaming conversation (`transcript.rs`), multiline IME/paste/history-search composer docked inside active Chat (`composer.rs`), unified slash + `@` file palette (`palette.rs`), single authoritative approval review component enforcing `stale_preview` (`approvals.rs`), live files/diff viewer (`files.rs`), session picker/replay (`sessions.rs`), and per-pane `?1049h`-aware live PTY presentation (`pty.rs`)
+  - layer: L3
+  - teardown: true
+  - depends_on: [ZPT-005, ZPT-006, zpp#ZPP-006, zpp#ZPP-007]
+  - owned_paths: src/tui/bento.rs, src/tui/panes.rs, src/tui/transcript.rs, src/tui/composer.rs, src/tui/palette.rs, src/tui/approvals.rs, src/tui/files.rs, src/tui/sessions.rs, src/tui/pty.rs, verify/gates/gate_zpt_v4_live_panes.sh
+  - oracle: verify/gates/gate_zpt_v4_live_panes.sh
+  - tier: T2
+  - budget: loc<5000
+  - est_loc: 4650
+  - estimate_basis: slim bento.rs (~800) + panes.rs (~300) + transcript.rs (~900) + composer.rs (~950) + palette.rs (~420) + approvals.rs (~520) + files.rs (~320) + sessions.rs (~260) + pty.rs (~180)
+  - capability: [tui-dual-bento, herdr-adaptive-tui]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
+- [x] [ZPT-008] Refactor Headless Agent Dashboard + Viewport-Bounded 2k-Agent Sugiyama DAG + Real Action Drawer (`src/tui/{dashboard.rs,dag.rs,drawer.rs}`): split and slim `src/tui/dashboard.rs` (`3,182` -> `~1,650` LOC across 3 files); replace full-cluster DAG canvas allocation with `O(nodes + edges + vw * vh)` viewport-clipped `dag.rs` + structural topology cache (heartbeats never re-run Sugiyama); add virtualized scrollable Independent Bento Cards reaching all `2,000+` agents from `AgentRegistry` using unified 5-state `Attention` (`Dots`/`Symbols`) and bounded filter AST; wire `drawer.rs` (`Peek / Attach / Approve / Deny / Steer / Cancel`) to emit typed `Effect`s routed to `HeadlessAgentBridge` and the single approval inspector (zero boolean swallowing!)
+  - layer: L3
+  - depends_on: [ZPT-005, ZPT-007, zpp#ZPP-007]
+  - owned_paths: src/tui/dashboard.rs, src/tui/dag.rs, src/tui/drawer.rs, verify/gates/gate_zpt_v4_dashboard.sh
+  - oracle: verify/gates/gate_zpt_v4_dashboard.sh
+  - tier: T2
+  - budget: loc<2400
+  - est_loc: 1740
+  - estimate_basis: dashboard.rs virtualized cards/filters (~700) + dag.rs viewport-bounded canvas & topology cache (~600) + drawer.rs real Effect actions (~320) + gate (~120)
+  - capability: [tui-agent-dashboard, herdr-adaptive-tui]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
+- [x] [ZPT-009] Complete Default TUI Cutover, Teardown 24.9k `src/tui.rs` Monolith & Visual Anti-Slop Golden Verification (`teardown`): delete the 24,973-LOC `src/tui.rs` monolith, `synergy_mode_active` dual flag, `/synergy` command, 5-row legacy header, permanent footer, `Arch` console, `GoalConversation` duplicate lane, `Gantt`, `ResourcesZoom`, concurrency `[↑][↓]` spinners, and all 8 stub `"-"` renderers; assemble clean modular `src/tui/{mod,app,host,terminal,keys,mouse,shell,workspace,remote}.rs` (`<= 1,200` LOC each) with contextual keyboard routing (`Composer / PTY / Navigate / Resize / Copy / Approval / Dashboard / Modal`) resolving all `Alt-*` conflicts and guarding `Ctrl-W`; launch directly into the calm `herdr x zenterm` live TUI by default; replace `include_str!("../src/tui.rs")` in `tests/tui_task.rs` with behavioral coverage and lock live default/multi-pane/dashboard goldens in `tests/tui_synergy_golden.rs`
+  - layer: L3
+  - teardown: true
+  - depends_on: [ZPT-007, ZPT-008, zpp#ZPP-007]
+  - owned_paths: src/tui.rs, src/tui/mod.rs, src/tui/app.rs, src/tui/host.rs, src/tui/terminal.rs, src/tui/keys.rs, src/tui/mouse.rs, src/tui/shell.rs, src/tui/workspace.rs, src/tui/remote.rs, tests/tui_synergy_golden.rs, tests/tui_task.rs, verify/gates/gate_zpt_v4_default_cutover.sh
+  - oracle: verify/gates/gate_zpt_v4_default_cutover.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 4300
+  - estimate_basis: net deletion of 24973-LOC src/tui.rs replaced by modular app/host/terminal/keys/mouse/shell/workspace/remote/mod (~3600) + live golden & behavioral harness tests (~560) + gate (~140)
+  - capability: [tui-synergy-closure, herdr-adaptive-tui]
+  - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
+
 ## Decisions
 
 - DECIDE extract_new_tui_modules_under_src_tui_dir=true because `src/tui.rs` is already `24,312` LOC; building `theme.rs`, `chrome.rs`, `bento.rs`, and `dashboard.rs` as focused submodules under `src/tui/` keeps every item well under empirical LOC budgets and allows `ZPT-002` (Dual BentoBox) and `ZPT-003` (Dashboard + DAG) to execute in parallel after `ZPT-001`.

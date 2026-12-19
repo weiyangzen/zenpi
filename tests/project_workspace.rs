@@ -274,49 +274,12 @@ fn project_workspace_restart_child() {
     );
 }
 
-#[test]
-fn arch_owner_uses_an_independent_journal() {
-    use std::sync::{Arc, Mutex};
-
-    let root = tempdir().unwrap();
-    let cwd = root.path().canonicalize().unwrap();
-    let session = root.path().join("session.jsonl");
-    let agent = zenpi::core::Agent::prepare_project_with_options(
-        &session,
-        &cwd,
-        zenpi::config::ConfigOverrides::default(),
-        true,
-    )
-    .unwrap();
-    let discussion_path = agent.session().path().to_path_buf();
-    let mut pool =
-        zenpi::project_workspace::ProjectOwnerPool::new(Arc::new(Mutex::new(agent))).unwrap();
-    let id = pool.workspace().active().unwrap().id().as_str().to_owned();
-
-    let arch = pool.arch_agent(&id).unwrap();
-    let arch_path = arch.lock().unwrap().session().path().to_path_buf();
-    assert_ne!(
-        arch_path, discussion_path,
-        "arch must not share the discussion journal"
-    );
-    assert_eq!(arch_path.file_name().unwrap(), "arch.jsonl");
-
-    // Preparing arch never rewrites the discussion owner's session path.
-    let discussion = pool.owner(&id).unwrap();
-    assert_eq!(
-        discussion.lock().unwrap().session().path(),
-        discussion_path.as_path()
-    );
-    // Repeated calls reuse the same independent owner handle.
-    let again = pool.arch_agent(&id).unwrap();
-    assert!(Arc::ptr_eq(&arch, &again));
-}
-
 /// ZS1-180: `zenpi --auto` builds its root owner with `Agent::new` and then
-/// calls `enable_auto_approve`. That explicit choice must reach the arch owner
-/// the pool prepares, not only the root's own approval mode.
+/// calls `enable_auto_approve`. That explicit choice must propagate to every
+/// newly opened project owner the pool prepares, not only the root's own
+/// approval mode.
 #[test]
-fn auto_flag_on_a_constructed_root_reaches_the_arch_owner() {
+fn auto_flag_on_a_constructed_root_reaches_new_project_owners() {
     use std::sync::{Arc, Mutex};
     use zenpi::approval::{ApprovalDecision, ApprovalMode, ApprovalPolicy};
     use zenpi::core::Agent;
@@ -325,6 +288,7 @@ fn auto_flag_on_a_constructed_root_reaches_the_arch_owner() {
     use zenpi::tools::{SideEffectPolicy, ToolContext, ToolRegistry};
 
     let root = tempdir().unwrap();
+    let second = tempdir().unwrap();
     let mut agent = Agent::with_echo(
         SessionStore::open_in_workspace(root.path().join("root.jsonl"), root.path()).unwrap(),
     );
@@ -351,9 +315,12 @@ fn auto_flag_on_a_constructed_root_reaches_the_arch_owner() {
 
     let mut pool = ProjectOwnerPool::new(Arc::new(Mutex::new(agent))).unwrap();
     assert!(pool.auto_approve());
-    let id = pool.workspace().active().unwrap().id().as_str().to_owned();
-    let arch = pool.arch_agent(&id).unwrap();
-    let arch = arch.lock().unwrap();
-    assert!(arch.auto_approve());
-    assert_eq!(arch.approval_policy().unwrap().mode, ApprovalMode::Never);
+    pool.open(Some(second.path())).unwrap();
+    let second_owner = pool.active();
+    let second_owner = second_owner.lock().unwrap();
+    assert!(second_owner.auto_approve());
+    assert_eq!(
+        second_owner.approval_policy().unwrap().mode,
+        ApprovalMode::Never
+    );
 }

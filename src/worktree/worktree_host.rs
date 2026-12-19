@@ -3781,20 +3781,8 @@ impl WorktreeHost {
                         if !super::worker::WorkerOwner::idle(&guard) {
                             return Err(ErrorCode::Busy);
                         }
-                        let arch = pool.existing_arch_owner(project);
-                        let arch_guard = arch
-                            .as_ref()
-                            .map(|owner| owner.try_lock().map_err(|_| ErrorCode::Busy))
-                            .transpose()?;
-                        if arch_guard
-                            .as_ref()
-                            .is_some_and(|agent| !super::worker::WorkerOwner::idle(agent))
-                        {
-                            return Err(ErrorCode::Busy);
-                        }
                         pool.reserve_remote_quota(device.id(), request, &fingerprint, &candidate)
                             .map_err(|_| ErrorCode::InternalError)?;
-                        drop(arch_guard);
                         drop(guard);
                         if lane
                             .runner

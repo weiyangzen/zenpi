@@ -23,6 +23,221 @@ pub(crate) use imp::{current_euid, peer_uid};
 #[cfg(not(unix))]
 pub use fallback::{PtyShell, key_bytes};
 
+/// Identity of an interactive CLI agent process guarded against PID reuse via
+/// its OS start-time/generation token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AgentProcess {
+    pub pid: u32,
+    pub start_token: u64,
+}
+
+/// 4-state Unix job-control classification for an interactive PTY agent
+/// (`herdr` §4.2 clean-room contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AgentJobStatus {
+    /// Held process is alive in a process group distinct from both the shell
+    /// and the current foreground group (e.g. suspended via `Ctrl-Z`).
+    Background,
+    /// Held process died while backgrounded/suspended.
+    ExitedInBackground,
+    /// A different process (different `pid` or `start_token`) took the
+    /// foreground while the held agent remains alive in the background.
+    ReplacedInFront,
+    /// Untracked, currently running in foreground, or exited cleanly in front.
+    #[default]
+    Unknown,
+}
+
+/// Lazy OS process-group liveness probe queried ONLY when foreground detection
+/// misses or detects a replacement process.
+pub trait ProcessGroupProbe {
+    /// Return the live process group ID (`pgid`) of `process` iff that exact
+    /// `(pid, start_token)` process is still alive (not a zombie and not a
+    /// reused PID), else `None`.
+    fn live_group(&mut self, shell_pid: u32, process: AgentProcess) -> Option<u32>;
+}
+
+/// Zero-render-cost lazy Unix job-control tracker preserving interactive agent
+/// identity across `Ctrl-Z` suspensions without per-frame OS probing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundAgentTracker {
+    tracked: Option<AgentProcess>,
+    backgrounded: bool,
+    last_status: AgentJobStatus,
+}
+
+impl BackgroundAgentTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Currently tracked agent identity (retained while in foreground or background).
+    pub const fn tracked(&self) -> Option<AgentProcess> {
+        self.tracked
+    }
+
+    /// Returns `true` when the held agent is currently suspended/backgrounded.
+    pub const fn in_background(&self) -> bool {
+        self.backgrounded
+    }
+
+    /// Most recent observed [`AgentJobStatus`].
+    pub const fn status(&self) -> AgentJobStatus {
+        self.last_status
+    }
+
+    /// Reset all tracked state.
+    pub fn clear(&mut self) {
+        self.tracked = None;
+        self.backgrounded = false;
+        self.last_status = AgentJobStatus::Unknown;
+    }
+
+    /// Update tracker state from foreground observation.
+    ///
+    /// When `foreground_agent` matches `self.tracked` (the steady-state common
+    /// case) or starts fresh tracking, `probe.live_group` is NEVER called.
+    pub fn observe(
+        &mut self,
+        shell_pid: u32,
+        foreground_pgid: Option<u32>,
+        foreground_agent: Option<AgentProcess>,
+        probe: &mut dyn ProcessGroupProbe,
+    ) -> AgentJobStatus {
+        let is_bg_group =
+            |pgid: u32| pgid != 0 && pgid != shell_pid && foreground_pgid != Some(pgid);
+
+        match (self.tracked, foreground_agent) {
+            (None, None) => {
+                self.backgrounded = false;
+                self.last_status = AgentJobStatus::Unknown;
+            }
+            (None, Some(fg)) => {
+                self.tracked = Some(fg);
+                self.backgrounded = false;
+                self.last_status = AgentJobStatus::Unknown;
+            }
+            (Some(held), Some(fg)) if held == fg => {
+                // Steady-state foreground hit (or resumed from Ctrl-Z via `fg`):
+                // zero OS probes!
+                self.backgrounded = false;
+                self.last_status = AgentJobStatus::Unknown;
+            }
+            (Some(held), Some(fg)) => {
+                // A different process took the foreground; lazily check if the
+                // previously held agent is still alive in the background.
+                if probe.live_group(shell_pid, held).is_some_and(is_bg_group) {
+                    self.backgrounded = true;
+                    self.last_status = AgentJobStatus::ReplacedInFront;
+                } else {
+                    self.tracked = Some(fg);
+                    self.backgrounded = false;
+                    self.last_status = AgentJobStatus::Unknown;
+                }
+            }
+            (Some(held), None) => {
+                // Foreground detection missed: lazily probe held process group.
+                match probe.live_group(shell_pid, held) {
+                    Some(pgid) if is_bg_group(pgid) => {
+                        self.backgrounded = true;
+                        self.last_status = AgentJobStatus::Background;
+                    }
+                    Some(_) => {
+                        self.last_status = AgentJobStatus::Unknown;
+                    }
+                    None => {
+                        let exited_in_bg = self.backgrounded;
+                        self.tracked = None;
+                        self.backgrounded = false;
+                        self.last_status = if exited_in_bg {
+                            AgentJobStatus::ExitedInBackground
+                        } else {
+                            AgentJobStatus::Unknown
+                        };
+                    }
+                }
+            }
+        }
+        self.last_status
+    }
+}
+
+/// Real OS process-group probe backed by macOS `sysctl` / Linux `/proc`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsProcessGroupProbe;
+
+impl ProcessGroupProbe for OsProcessGroupProbe {
+    fn live_group(&mut self, _shell_pid: u32, process: AgentProcess) -> Option<u32> {
+        let (live, pgid) = os_process_identity(process.pid)?;
+        if live.start_token == process.start_token {
+            Some(pgid)
+        } else {
+            None
+        }
+    }
+}
+
+/// Query OS identity (`AgentProcess { pid, start_token }`) and process group ID
+/// for a live, non-zombie process.
+#[cfg(target_os = "macos")]
+pub fn os_process_identity(pid: u32) -> Option<(AgentProcess, u32)> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is valid writable storage of `size` bytes matching
+    // `PROC_PIDTBSDINFO`.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if filled < size {
+        return None;
+    }
+    // Reject zombie processes (`SZOMB == 5` on macOS/BSD).
+    const MACOS_SZOMB: u32 = 5;
+    if info.pbi_status == MACOS_SZOMB {
+        return None;
+    }
+    let start_token = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    Some((AgentProcess { pid, start_token }, info.pbi_pgid))
+}
+
+/// Query OS identity (`AgentProcess { pid, start_token }`) and process group ID
+/// for a live, non-zombie process on Linux via `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+pub fn os_process_identity(pid: u32) -> Option<(AgentProcess, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1.trim_start();
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // Fields after `(comm)`: [0]=state, [1]=ppid, [2]=pgrp, ..., [19]=starttime.
+    let state = *fields.first()?;
+    if state == "Z" || state == "X" {
+        return None;
+    }
+    let pgid = fields.get(2)?.parse::<u32>().ok()?;
+    let start_token = fields.get(19)?.parse::<u64>().ok()?;
+    Some((AgentProcess { pid, start_token }, pgid))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn os_process_identity(_pid: u32) -> Option<(AgentProcess, u32)> {
+    None
+}
+
 #[cfg(unix)]
 mod imp {
     use super::PathBuf;
@@ -46,6 +261,7 @@ mod imp {
     /// Upper bound on retained screen lines (scrollback) and columns.
     const MAX_LINES: usize = 4_000;
     const MAX_COLS: usize = 512;
+    const MAX_COMBINING_MARKS_PER_CELL: usize = 16;
     const OUTPUT_CHUNK_BYTES: usize = 8192;
     const OUTPUT_QUEUE_CHUNKS: usize = 32;
     const PUMP_CHUNKS: usize = 8;
@@ -77,14 +293,26 @@ mod imp {
     }
 
     /// One screen cell. `width == 0` marks the second cell of a wide glyph.
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub struct Cell {
         ch: char,
         width: u8,
+        combining: Option<Box<str>>,
     }
 
     impl Cell {
-        pub const BLANK: Self = Self { ch: ' ', width: 1 };
+        pub const BLANK: Self = Self {
+            ch: ' ',
+            width: 1,
+            combining: None,
+        };
+    }
+
+    struct SavedScreen {
+        lines: Vec<Vec<Cell>>,
+        soft_wrapped: Vec<bool>,
+        row: usize,
+        col: usize,
     }
 
     /// A bounded character grid produced by a minimal VT parser.
@@ -92,6 +320,8 @@ mod imp {
         pub lines: Vec<Vec<Cell>>,
         soft_wrapped: Vec<bool>,
         discard_escape: Option<DiscardEscape>,
+        alt_screen: bool,
+        saved_primary: Option<SavedScreen>,
         pub row: usize,
         pub col: usize,
     }
@@ -102,8 +332,47 @@ mod imp {
                 lines: vec![Vec::new()],
                 soft_wrapped: vec![false],
                 discard_escape: None,
+                alt_screen: false,
+                saved_primary: None,
                 row: 0,
                 col: 0,
+            }
+        }
+
+        /// Returns `true` while private CSI alternate screen (`?1049h`, `?1047h`,
+        /// or `?47h`) is active.
+        pub const fn in_alt_screen(&self) -> bool {
+            self.alt_screen
+        }
+
+        fn enter_alt_screen(&mut self) {
+            if self.alt_screen {
+                return;
+            }
+            let saved_lines = std::mem::replace(&mut self.lines, vec![Vec::new()]);
+            let saved_wrapped = std::mem::replace(&mut self.soft_wrapped, vec![false]);
+            self.saved_primary = Some(SavedScreen {
+                lines: saved_lines,
+                soft_wrapped: saved_wrapped,
+                row: self.row,
+                col: self.col,
+            });
+            self.row = 0;
+            self.col = 0;
+            self.alt_screen = true;
+        }
+
+        fn leave_alt_screen(&mut self) {
+            if !self.alt_screen {
+                return;
+            }
+            self.alt_screen = false;
+            if let Some(saved) = self.saved_primary.take() {
+                self.lines = saved.lines;
+                self.soft_wrapped = saved.soft_wrapped;
+                self.row = saved.row;
+                self.col = saved.col;
+                self.ensure_row();
             }
         }
 
@@ -136,22 +405,48 @@ mod imp {
         }
 
         fn put(&mut self, ch: char) {
-            let width = UnicodeWidthChar::width(ch).unwrap_or(0) as u8;
+            let Some(raw_width) = UnicodeWidthChar::width(ch) else {
+                return;
+            };
+            let width = raw_width as u8;
             if width == 0 {
-                // Combining mark / zero-width: attach is out of scope; drop it
-                // rather than corrupt the grid.
+                // Attach zero-width Unicode combining marks to the preceding
+                // base cell (stepping back across wide-glyph continuation cells).
+                if self.col == 0 {
+                    return;
+                }
+                self.ensure_row();
+                let line = &mut self.lines[self.row];
+                let mut target_col = self.col - 1;
+                if target_col < line.len() && line[target_col].width == 0 && target_col > 0 {
+                    target_col -= 1;
+                }
+                if let Some(cell) = line.get_mut(target_col) {
+                    let mut marks = cell
+                        .combining
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_default();
+                    if marks.chars().count() < MAX_COMBINING_MARKS_PER_CELL {
+                        marks.push(ch);
+                        cell.combining = Some(marks.into_boxed_str());
+                    }
+                }
                 return;
             }
             let cells = usize::from(width.min(2));
             if self.col + cells > MAX_COLS {
                 self.advance_line(true);
             }
-            self.cell_mut(self.row, self.col).ch = ch;
-            self.cell_mut(self.row, self.col).width = width;
+            let base = self.cell_mut(self.row, self.col);
+            base.ch = ch;
+            base.width = width;
+            base.combining = None;
             if cells == 2 {
                 let continuation = self.cell_mut(self.row, self.col + 1);
                 continuation.ch = ' ';
                 continuation.width = 0;
+                continuation.combining = None;
             }
             self.col += cells;
         }
@@ -222,7 +517,25 @@ mod imp {
         }
 
         fn csi(&mut self, params: &[u8], final_byte: u8) {
-            if params.first() == Some(&b'?') || params.first() == Some(&b'>') {
+            if params.first() == Some(&b'?') {
+                if matches!(final_byte, b'h' | b'l') {
+                    for part in params[1..].split(|byte| *byte == b';') {
+                        if let Some(mode) = std::str::from_utf8(part)
+                            .ok()
+                            .and_then(|text| text.parse::<u16>().ok())
+                            && matches!(mode, 47 | 1047 | 1049)
+                        {
+                            if final_byte == b'h' {
+                                self.enter_alt_screen();
+                            } else {
+                                self.leave_alt_screen();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if params.first() == Some(&b'>') {
                 return;
             }
             let numbers: Vec<usize> = params
@@ -273,6 +586,9 @@ mod imp {
                         continue;
                     }
                     text.push(cell.ch);
+                    if let Some(combining) = cell.combining.as_deref() {
+                        text.push_str(combining);
+                    }
                 }
             }
             text.trim_end().to_owned()
@@ -1119,6 +1435,33 @@ mod imp {
             };
             inner.screen.lines.len().max(1)
         }
+
+        /// Returns `true` when the PTY application is using the alternate screen
+        /// (`?1049h`, `?1047h`, or `?47h`), allowing chrome to reclaim the right
+        /// scrollbar gutter automatically.
+        pub fn in_alt_screen(&self) -> bool {
+            let Ok(inner) = self.inner.lock() else {
+                return false;
+            };
+            inner.screen.in_alt_screen()
+        }
+
+        /// Child shell leader PID, if still running.
+        pub fn child_pid(&self) -> Option<u32> {
+            let inner = self.inner.lock().ok()?;
+            (!inner.exited).then(|| u32::try_from(inner.child).ok())?
+        }
+
+        /// Current foreground process group on the PTY slave (`tcgetpgrp`), if any.
+        pub fn foreground_pgid(&self) -> Option<u32> {
+            let inner = self.inner.lock().ok()?;
+            if inner.exited {
+                return None;
+            }
+            // SAFETY: `inner.master` is an open PTY master owned while locked.
+            let pgid = unsafe { libc::tcgetpgrp(inner.master) };
+            u32::try_from(pgid).ok().filter(|&id| id > 0)
+        }
     }
 
     impl Drop for Inner {
@@ -1481,6 +1824,18 @@ mod fallback {
         pub fn line_count(&self) -> usize {
             1
         }
+
+        pub fn in_alt_screen(&self) -> bool {
+            false
+        }
+
+        pub fn child_pid(&self) -> Option<u32> {
+            None
+        }
+
+        pub fn foreground_pgid(&self) -> Option<u32> {
+            None
+        }
     }
 
     pub fn key_bytes(
@@ -1641,5 +1996,167 @@ mod tests {
         }
         assert!(text.contains("ZENPI_PTY_OK"), "no shell output: {text:?}");
         assert_eq!(shell.cwd(), dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alt_screen_modes_toggle_and_restore_primary_buffer() {
+        for (enter, leave) in [
+            (b"\x1b[?1049h".as_slice(), b"\x1b[?1049l".as_slice()),
+            (b"\x1b[?1047h".as_slice(), b"\x1b[?1047l".as_slice()),
+            (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
+            (b"\x1b[?1;1049h".as_slice(), b"\x1b[?1049;1l".as_slice()),
+        ] {
+            let mut screen = imp::Screen::new();
+            assert!(!screen.in_alt_screen());
+            let mut pending = b"primary line".to_vec();
+            imp::feed(&mut screen, &mut pending);
+            assert_eq!(screen.content(10), "primary line");
+            assert_eq!(screen.col, 12);
+
+            let mut pending = enter.to_vec();
+            pending.extend_from_slice(b"vim buffer");
+            imp::feed(&mut screen, &mut pending);
+            assert!(screen.in_alt_screen());
+            assert_eq!(screen.content(10), "vim buffer");
+
+            let mut pending = leave.to_vec();
+            imp::feed(&mut screen, &mut pending);
+            assert!(!screen.in_alt_screen());
+            assert_eq!(screen.content(10), "primary line");
+            assert_eq!(screen.col, 12);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combining_marks_attach_to_preceding_ascii_and_wide_cells() {
+        let mut screen = imp::Screen::new();
+        // `e` + U+0301 (combining acute) + `x` occupies 2 display cells, not 3.
+        let mut pending = "cafe\u{0301}x".as_bytes().to_vec();
+        imp::feed(&mut screen, &mut pending);
+        assert_eq!(screen.content(10), "cafe\u{0301}x");
+        assert_eq!(screen.col, 5);
+
+        // Overwriting the accented cell clears stale combining marks.
+        let mut pending = b"\x08\x08E".to_vec();
+        imp::feed(&mut screen, &mut pending);
+        assert_eq!(screen.content(10), "cafEx");
+
+        // Combining mark after a 2-cell wide glyph attaches to its base cell.
+        let mut wide = imp::Screen::new();
+        let mut pending = "か\u{3099}!".as_bytes().to_vec();
+        imp::feed(&mut wide, &mut pending);
+        assert_eq!(wide.content(10), "か\u{3099}!");
+        assert_eq!(wide.col, 3);
+    }
+
+    #[test]
+    fn background_agent_tracker_lazy_probes_and_covers_all_four_states() {
+        use std::collections::HashMap;
+
+        struct MockProbe {
+            live: HashMap<AgentProcess, u32>,
+            calls: usize,
+        }
+
+        impl ProcessGroupProbe for MockProbe {
+            fn live_group(&mut self, _shell_pid: u32, process: AgentProcess) -> Option<u32> {
+                self.calls += 1;
+                self.live.get(&process).copied()
+            }
+        }
+
+        let shell_pid = 100;
+        let agent_a = AgentProcess {
+            pid: 200,
+            start_token: 1111,
+        };
+        let agent_b = AgentProcess {
+            pid: 300,
+            start_token: 2222,
+        };
+        let reused_pid_a = AgentProcess {
+            pid: 200,
+            start_token: 9999,
+        };
+
+        let mut probe = MockProbe {
+            live: HashMap::from([(agent_a, 200)]),
+            calls: 0,
+        };
+        let mut tracker = BackgroundAgentTracker::new();
+
+        // Foreground frames incur ZERO OS probes.
+        assert_eq!(
+            tracker.observe(shell_pid, Some(200), Some(agent_a), &mut probe),
+            AgentJobStatus::Unknown
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                tracker.observe(shell_pid, Some(200), Some(agent_a), &mut probe),
+                AgentJobStatus::Unknown
+            );
+        }
+        assert_eq!(probe.calls, 0);
+        assert!(!tracker.in_background());
+
+        // Ctrl-Z suspends agent_a: foreground returns to shell_pid (100), probe fires lazily.
+        assert_eq!(
+            tracker.observe(shell_pid, Some(shell_pid), None, &mut probe),
+            AgentJobStatus::Background
+        );
+        assert_eq!(probe.calls, 1);
+        assert!(tracker.in_background());
+        assert_eq!(tracker.tracked(), Some(agent_a));
+
+        // Another agent starts in foreground while agent_a stays suspended -> ReplacedInFront.
+        assert_eq!(
+            tracker.observe(shell_pid, Some(300), Some(agent_b), &mut probe),
+            AgentJobStatus::ReplacedInFront
+        );
+        assert_eq!(tracker.tracked(), Some(agent_a));
+        assert!(tracker.in_background());
+
+        // Resuming agent_a to foreground returns to Unknown with zero extra probes.
+        let calls_before_fg = probe.calls;
+        assert_eq!(
+            tracker.observe(shell_pid, Some(200), Some(agent_a), &mut probe),
+            AgentJobStatus::Unknown
+        );
+        assert_eq!(probe.calls, calls_before_fg);
+        assert!(!tracker.in_background());
+
+        // Suspend again, then PID 200 dies and is reused with a different start_token!
+        assert_eq!(
+            tracker.observe(shell_pid, Some(shell_pid), None, &mut probe),
+            AgentJobStatus::Background
+        );
+        probe.live.remove(&agent_a);
+        probe.live.insert(reused_pid_a, 200);
+        assert_eq!(
+            tracker.observe(shell_pid, Some(shell_pid), None, &mut probe),
+            AgentJobStatus::ExitedInBackground
+        );
+        assert!(!tracker.in_background());
+        assert_eq!(tracker.tracked(), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn os_process_identity_resolves_current_process_and_guards_start_token() {
+        let pid = std::process::id();
+        let (identity, pgid) = os_process_identity(pid).expect("current process identity");
+        assert_eq!(identity.pid, pid);
+        assert!(identity.start_token > 0);
+        assert!(pgid > 0);
+
+        let mut probe = OsProcessGroupProbe;
+        assert_eq!(probe.live_group(0, identity), Some(pgid));
+        let wrong_token = AgentProcess {
+            pid,
+            start_token: identity.start_token.wrapping_add(1),
+        };
+        assert_eq!(probe.live_group(0, wrong_token), None);
     }
 }

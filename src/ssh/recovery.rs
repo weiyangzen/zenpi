@@ -16,7 +16,9 @@ use thiserror::Error;
 
 use crate::synergy::SessionRecoverySnapshot;
 use crate::synergy::bento::{BentoError, BentoLayoutSpec, PageViewMode};
-use crate::synergy::durable::{MAX_RING_BYTES, SceneCheckpoint};
+use crate::synergy::durable::{
+    HeadlessEventSeq, MAX_RING_BYTES, SceneCheckpoint, is_retired_goal_cursor_key,
+};
 
 use super::MAX_PATH_BYTES;
 
@@ -46,11 +48,44 @@ pub enum RecoveryError {
     Json(String),
 }
 
-/// Monotonic per-agent sequence deduplication guard rejecting any replayed
-/// event with `seq <= last_applied_seq`.
+/// Strict contiguous advancement decision returned by
+/// [`SeenSequenceTracker::accept_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceDecision {
+    /// Event matches the exact next expected sequence (`last_applied + 1`, or
+    /// the initial expected start sequence); watermark was advanced.
+    Apply,
+    /// Event was already applied (`seq <= last_applied`); ignore safely without
+    /// re-running any tool or modifying the watermark.
+    Duplicate,
+    /// Non-contiguous jump detected (`seq > expected`). Watermark is NOT
+    /// advanced past missing events; caller must request the missing suffix
+    /// starting at `expected` (or an authoritative snapshot).
+    Gap { expected: u64, observed: u64 },
+}
+
+impl SequenceDecision {
+    pub const fn should_apply(self) -> bool {
+        matches!(self, Self::Apply)
+    }
+
+    pub const fn is_duplicate(self) -> bool {
+        matches!(self, Self::Duplicate)
+    }
+
+    pub const fn is_gap(self) -> bool {
+        matches!(self, Self::Gap { .. })
+    }
+}
+
+/// Strict contiguous per-agent sequence guard enforcing:
+/// - `seq <= last_applied` -> [`SequenceDecision::Duplicate`]
+/// - `seq == last_applied + 1` (or initial expected start) -> [`SequenceDecision::Apply`]
+/// - `seq > expected` -> [`SequenceDecision::Gap`] without advancing watermark.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeenSequenceTracker {
     last_applied: BTreeMap<String, u64>,
+    expected_start: BTreeMap<String, u64>,
 }
 
 impl SeenSequenceTracker {
@@ -61,7 +96,13 @@ impl SeenSequenceTracker {
     pub fn from_watermarks(watermarks: &BTreeMap<String, u64>) -> Self {
         Self {
             last_applied: watermarks.clone(),
+            expected_start: BTreeMap::new(),
         }
+    }
+
+    /// Configure the expected initial sequence for an unseen stream (default `0`).
+    pub fn set_expected_start(&mut self, agent_id: impl Into<String>, start_seq: u64) {
+        self.expected_start.insert(agent_id.into(), start_seq);
     }
 
     /// Monotonically seed an agent's last applied sequence watermark.
@@ -73,29 +114,67 @@ impl SeenSequenceTracker {
             .or_insert(last_applied_seq);
     }
 
+    /// Advance the watermark monotonically after applying an authoritative
+    /// full-state snapshot covering up through `snapshot_seq`.
+    pub fn apply_authoritative_snapshot(&mut self, agent_id: impl Into<String>, snapshot_seq: u64) {
+        self.seed_watermark(agent_id, snapshot_seq);
+    }
+
     pub fn last_applied(&self, agent_id: &str) -> Option<u64> {
         self.last_applied.get(agent_id).copied()
     }
 
-    /// Return the first unseen sequence cursor (`last_applied + 1`, or `0` if unseen).
-    pub fn next_from_sequence(&self, agent_id: &str) -> u64 {
-        self.last_applied
-            .get(agent_id)
-            .map_or(0, |last| last.saturating_add(1))
+    /// Return the exact next expected sequence (`last_applied + 1`), or `None`
+    /// if `last_applied == u64::MAX`.
+    pub fn checked_next_from_sequence(&self, agent_id: &str) -> Option<u64> {
+        match self.last_applied.get(agent_id) {
+            Some(&last) => last.checked_add(1),
+            None => Some(self.expected_start.get(agent_id).copied().unwrap_or(0)),
+        }
     }
 
-    /// Admit an event iff strictly newer than `last_applied_seq`.
-    /// Returns `false` for duplicates or stale replays (`seq <= last_applied_seq`).
-    pub fn accept_event(&mut self, agent_id: &str, seq: u64) -> bool {
+    /// Return the first unseen sequence cursor (`last_applied + 1`, or initial
+    /// expected start sequence `0` if unseen).
+    pub fn next_from_sequence(&self, agent_id: &str) -> u64 {
+        match self.last_applied.get(agent_id) {
+            Some(&last) => last.saturating_add(1),
+            None => self.expected_start.get(agent_id).copied().unwrap_or(0),
+        }
+    }
+
+    /// Enforce strict contiguous sequence advancement:
+    /// - `seq <= last_applied` => [`SequenceDecision::Duplicate`]
+    /// - `seq == expected` => [`SequenceDecision::Apply`] (watermark advances)
+    /// - `seq > expected` => [`SequenceDecision::Gap`] (watermark unchanged)
+    pub fn accept_event(&mut self, agent_id: &str, seq: u64) -> SequenceDecision {
         if let Some(last) = self.last_applied.get_mut(agent_id) {
             if seq <= *last {
-                return false;
+                return SequenceDecision::Duplicate;
             }
-            *last = seq;
-            true
+            match last.checked_add(1) {
+                Some(expected) if seq == expected => {
+                    *last = seq;
+                    SequenceDecision::Apply
+                }
+                Some(expected) => SequenceDecision::Gap {
+                    expected,
+                    observed: seq,
+                },
+                None => SequenceDecision::Duplicate,
+            }
         } else {
-            self.last_applied.insert(agent_id.to_owned(), seq);
-            true
+            let expected = self.expected_start.get(agent_id).copied().unwrap_or(0);
+            if seq < expected {
+                SequenceDecision::Duplicate
+            } else if seq == expected {
+                self.last_applied.insert(agent_id.to_owned(), seq);
+                SequenceDecision::Apply
+            } else {
+                SequenceDecision::Gap {
+                    expected,
+                    observed: seq,
+                }
+            }
         }
     }
 
@@ -217,10 +296,20 @@ impl SceneRestorer {
         &mut self.tracker
     }
 
-    /// Filter a replayed headless event against the monotonic sequence watermark.
-    /// Returns `true` only for unseen events (`seq > last_applied_seq`).
-    pub fn filter_replayed_event(&mut self, agent_id: &str, seq: u64) -> bool {
+    /// Classify a replayed headless event against the strict contiguous sequence
+    /// watermark (`Apply`, `Duplicate`, or `Gap { expected, observed }`).
+    pub fn filter_replayed_event(&mut self, agent_id: &str, seq: u64) -> SequenceDecision {
         self.tracker.accept_event(agent_id, seq)
+    }
+
+    /// Build a canonical `{"type":"resume","from_sequence":expected}` command
+    /// to recover the missing suffix reported by [`SequenceDecision::Gap`].
+    pub fn resume_command_for_gap(
+        expected: u64,
+    ) -> Result<(HeadlessResumeCommand, String), RecoveryError> {
+        let command = HeadlessResumeCommand::new(expected);
+        let json = command.to_json()?;
+        Ok((command, json))
     }
 
     /// Validate `snapshot` fail-closed and generate an idempotent [`RecoveryPlan`].
@@ -274,16 +363,21 @@ impl SceneRestorer {
 
         let mut agent_resumes = Vec::with_capacity(snapshot.headless_sequences.len());
         for (agent_id, &snapshot_last_seq) in &snapshot.headless_sequences {
+            if is_retired_goal_cursor_key(agent_id) {
+                continue;
+            }
             validate_identifier(agent_id, "agent_id")?;
             let last_applied_seq = self
                 .tracker
                 .last_applied(agent_id)
                 .map_or(snapshot_last_seq, |current| current.max(snapshot_last_seq));
-            let from_sequence = last_applied_seq.checked_add(1).ok_or_else(|| {
-                RecoveryError::InvalidSnapshot(format!(
-                    "sequence cursor overflow for agent `{agent_id}`"
-                ))
-            })?;
+            let from_sequence = HeadlessEventSeq::new(last_applied_seq)
+                .next_from_sequence()
+                .ok_or_else(|| {
+                    RecoveryError::InvalidSnapshot(format!(
+                        "sequence cursor overflow for agent `{agent_id}`"
+                    ))
+                })?;
             let command = HeadlessResumeCommand::new(from_sequence);
             let command_json = command.to_json()?;
             agent_resumes.push(AgentResumeAction {
@@ -310,7 +404,9 @@ impl SceneRestorer {
         })
     }
 
-    /// Build a [`RecoveryPlan`] directly from a durable [`SceneCheckpoint`].
+    /// Build a [`RecoveryPlan`] directly from a durable [`SceneCheckpoint`],
+    /// projecting ONLY [`SceneCheckpoint::live_headless_cursors`] so retired
+    /// `goal:<target>` keys never produce agent resume actions.
     pub fn plan_from_checkpoint(
         &self,
         checkpoint: &SceneCheckpoint,
@@ -326,6 +422,11 @@ impl SceneRestorer {
         })?;
         snapshot.host_id = host_id;
         snapshot.scrollback_tail = scrollback_tail.clone();
+        snapshot.headless_sequences = checkpoint
+            .live_headless_cursors()
+            .into_iter()
+            .map(|(agent_id, seq)| (agent_id, seq.as_u64()))
+            .collect();
         self.plan(&snapshot, alive_ptys)
     }
 

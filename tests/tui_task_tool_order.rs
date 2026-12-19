@@ -54,25 +54,13 @@ fn screen_text(buffer: &Buffer) -> String {
         .join("\n")
 }
 
-/// Inner text of the bordered pane whose title starts with `title`.
-fn pane(buffer: &Buffer, title: &str) -> Option<Vec<String>> {
+/// Non-empty screen lines rendered inside the borderless v4 default live Chat shell.
+fn screen_lines(buffer: &Buffer) -> Vec<String> {
     let area = buffer.area;
-    let width = title.chars().count() as u16 + 2;
-    let (left, top) = (area.top()..area.bottom())
-        .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
-        .find(|&(x, y)| {
-            x + width < area.right()
-                && buffer[(x, y)].symbol() == "┌"
-                && row(buffer, y, x + 1..x + width) == format!(" {title}")
-        })?;
-    let right = (left + 1..area.right()).find(|&x| buffer[(x, top)].symbol() == "┐")?;
-    let bottom = (top + 1..area.bottom()).find(|&y| buffer[(left, y)].symbol() == "└")?;
-    Some(
-        (top + 1..bottom)
-            .map(|y| row(buffer, y, left + 1..right))
-            .filter(|line| !line.is_empty())
-            .collect(),
-    )
+    (area.top()..area.bottom())
+        .map(|y| row(buffer, y, area.left()..area.right()))
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 fn wait_for(
@@ -86,7 +74,7 @@ fn wait_for(
             let screen = screen.lock().unwrap();
             let buffer = screen.buffer();
             if ready(buffer) {
-                return pane(buffer, "Conversation").unwrap_or_default();
+                return screen_lines(buffer);
             }
             assert!(
                 Instant::now() < deadline,
@@ -133,7 +121,7 @@ fn text_tool_text_keeps_both_segments_in_order() {
     type_text(&events, "list the files");
     submit(&events);
     let transcript = wait_for(&screen, "the post-tool text", |buffer| {
-        pane(buffer, "Conversation").is_some_and(|lines| lines.iter().any(|l| l.contains(AFTER)))
+        screen_lines(buffer).iter().any(|l| l.contains(AFTER))
     });
     let position = |needle: &str| {
         transcript
@@ -141,11 +129,7 @@ fn text_tool_text_keeps_both_segments_in_order() {
             .position(|line| line.contains(needle))
             .unwrap_or_else(|| panic!("{needle} missing from {transcript:?}"))
     };
-    let (before, tool, after) = (
-        position(BEFORE),
-        position("list_directory"),
-        position(AFTER),
-    );
+    let (before, tool, after) = (position(BEFORE), position("list_dir"), position(AFTER));
     assert!(before < tool && tool < after, "order wrong: {transcript:?}");
 
     type_text(&events, "/quit");

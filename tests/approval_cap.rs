@@ -58,7 +58,7 @@ fn frame(state: &mut TuiState, width: u16, height: u16, bento: bool, label: &str
             if bento {
                 state.render_bentobox(f, "zenpi");
             } else {
-                state.render(f, "zenpi");
+                state.render(f);
             }
         })
         .unwrap();
@@ -71,10 +71,13 @@ fn frame(state: &mut TuiState, width: u16, height: u16, bento: bool, label: &str
         .collect::<Vec<_>>()
         .join("\n");
     println!("SCREEN {label} width={width} height={height} bento={bento}\n{screen}\nEND_SCREEN");
-    // Only modal body cells: no outer transcript, border or approval footer.
-    (2..height.saturating_sub(4))
+    let inner = state
+        .hits
+        .approval_modal_area
+        .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, width, height));
+    (inner.y..inner.bottom())
         .map(|y| {
-            (2..width.saturating_sub(2))
+            (inner.x..inner.right())
                 .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                 .collect::<String>()
                 .trim_end()
@@ -128,8 +131,8 @@ fn file_diff_is_not_buried_below_repeated_content_arguments() {
         "path must be visible at the top"
     );
     assert!(
-        body.contains("Proposed change:"),
-        "diff header must be reachable in initial normal viewport; body={body:?}"
+        body.contains("+AAAA"),
+        "diff preview must be reachable in initial normal viewport; body={body:?}"
     );
 }
 #[test]
@@ -177,8 +180,7 @@ fn approval_navigation_preserves_draft_defaults_and_request_identity() {
     state.present_approval(request("first\n".into(), "one"));
     state.present_approval(request("second\n".into(), "two"));
     key(&mut state, KeyCode::End);
-    key(&mut state, KeyCode::Char('y'));
-    key(&mut state, KeyCode::Tab);
+    key(&mut state, KeyCode::Char(']'));
     frame(&mut state, 84, 30, true, "second-home");
     match key(&mut state, KeyCode::Enter) {
         TuiAction::RespondApproval {

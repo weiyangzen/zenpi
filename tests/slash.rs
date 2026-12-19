@@ -6,8 +6,8 @@ use zenpi::approval::ApprovalMode;
 use zenpi::core::{Agent, Turn, TurnRole};
 use zenpi::session::SessionStore;
 use zenpi::slash::{
-    ApproveDecision, BlueprintAction, InputRoute, SessionAction, SlashCommand, SlashError,
-    SlashRoute, complete, help, parse, route_input, spec,
+    ApproveDecision, InputRoute, RETIRED_COMMANDS, SessionAction, SlashCommand, SlashError,
+    complete, help, parse, route_input, spec,
 };
 use zenpi::tui::{SlashDispatchAction, TuiState, dispatch_slash_command};
 
@@ -29,54 +29,7 @@ fn core_slash_commands_parse_to_typed_values() {
         })
     );
     assert_eq!(parse("/doctor").unwrap(), Some(SlashCommand::Doctor));
-    assert_eq!(
-        parse("/blueprint validate \"Docs/Blueprint v2.md\"").unwrap(),
-        Some(SlashCommand::Blueprint {
-            action: BlueprintAction::Validate {
-                path: Some("Docs/Blueprint v2.md".into()),
-            },
-        })
-    );
-    assert_eq!(
-        parse("/blueprint import plan@v1 result.json").unwrap(),
-        Some(SlashCommand::Blueprint {
-            action: BlueprintAction::Import {
-                target: "plan@v1".into(),
-                path: "result.json".into(),
-            },
-        })
-    );
-    assert_eq!(
-        parse("/blueprint handoffs").unwrap(),
-        Some(SlashCommand::Blueprint {
-            action: BlueprintAction::Handoffs,
-        })
-    );
-    assert_eq!(
-        parse("/learn src/core.rs").unwrap(),
-        Some(SlashCommand::Learn {
-            target: Some("src/core.rs".into()),
-        })
-    );
-    assert!(parse("/goal ship it").unwrap().unwrap().is_first_class());
-    assert_eq!(
-        parse("/goal cancel goal-1").unwrap(),
-        Some(SlashCommand::Goal {
-            instruction: "cancel goal-1".into(),
-        })
-    );
-    assert_eq!(
-        parse("/goal resume goal-1").unwrap(),
-        Some(SlashCommand::Goal {
-            instruction: "resume goal-1".into(),
-        })
-    );
-    assert_eq!(
-        parse("/goal run goal-1").unwrap(),
-        Some(SlashCommand::Goal {
-            instruction: "run goal-1".into(),
-        })
-    );
+    assert!(parse("/model gpt-test").unwrap().unwrap().is_first_class());
     assert!(!parse("/status").unwrap().unwrap().is_first_class());
     assert_eq!(
         parse("/yolo").unwrap(),
@@ -203,19 +156,33 @@ fn every_command_spec_has_help_and_completion_entry() {
 }
 
 #[test]
-fn slash_help_explains_goal_boundary_and_posture_controls() {
-    let goal_help = help(Some("goal")).unwrap();
-    assert!(goal_help.contains("separate host primitive"));
+fn slash_help_explains_posture_controls() {
     assert!(help(Some("yolo")).unwrap().contains("/yolo"));
     assert!(help(Some("approval")).unwrap().contains("ask|always|never"));
+    assert!(help(Some("resources")).unwrap().contains("/resources"));
 }
 
 #[test]
-fn compete_and_loop_are_runtime_routes() {
-    for input in ["/compete run-a", "/loop --budget 3"] {
-        let command = parse(input).unwrap().unwrap();
-        assert_eq!(command.route(), SlashRoute::Runtime);
-        assert!(command.is_runtime());
+fn retired_commands_fail_deterministically_and_never_route_to_resources_or_prompts() {
+    for name in RETIRED_COMMANDS {
+        let bare = format!("/{name}");
+        let with_args = format!("/{name} run-a");
+        assert_eq!(parse(&bare), Err(SlashError::RetiredCommand(name)));
+        assert_eq!(parse(&with_args), Err(SlashError::RetiredCommand(name)));
+        assert_eq!(
+            route_input(&with_args),
+            Err(SlashError::RetiredCommand(name))
+        );
+        assert!(!zenpi::slash::resource_input_candidate(&with_args));
+        assert!(spec(name).is_none(), "retired /{name} must not have a spec");
+        assert!(
+            help(Some(name)).is_none(),
+            "retired /{name} must not have help"
+        );
+        assert!(
+            !complete(name).contains(name),
+            "retired /{name} must not autocomplete"
+        );
     }
 }
 
@@ -259,11 +226,11 @@ fn recovery_commands_require_explicit_confirmation() {
 fn malformed_commands_fail_closed() {
     assert_eq!(parse("/").unwrap_err(), SlashError::Empty);
     assert!(matches!(
-        parse("/goal").unwrap_err(),
+        parse("/attach").unwrap_err(),
         SlashError::MissingArgument { .. }
     ));
     assert!(matches!(
-        parse("/blueprint run").unwrap_err(),
+        parse("/approve").unwrap_err(),
         SlashError::MissingArgument { .. }
     ));
     assert!(matches!(
@@ -275,7 +242,7 @@ fn malformed_commands_fail_closed() {
         SlashError::UnexpectedArgument { command: "models" }
     ));
     assert_eq!(
-        parse("/goal 'unfinished").unwrap_err(),
+        parse("/attach 'unfinished").unwrap_err(),
         SlashError::UnterminatedQuote
     );
 }
@@ -294,15 +261,7 @@ fn history_default_and_completion_are_bounded() {
         parse("/history 0").unwrap_err(),
         SlashError::InvalidHistoryLimit
     ));
-    assert_eq!(complete("/go"), vec!["goal"]);
-    assert!(complete("/").contains(&"blueprint"));
-    assert_eq!(spec("/BP").map(|entry| entry.name), Some("blueprint"));
-    assert!(
-        help(None)
-            .unwrap()
-            .contains("/goal [show|list|status|run GOAL_ID")
-    );
-    assert!(help(Some("loop")).unwrap().contains("b3ehive runtime"));
+    assert!(complete("/re").contains(&"resources"));
     assert!(help(Some("missing")).is_none());
     assert!(help(Some("doctor")).unwrap().contains("redacted"));
     assert!(complete("/mo").contains(&"models"));
@@ -310,15 +269,16 @@ fn history_default_and_completion_are_bounded() {
 
 #[test]
 fn oversized_slash_input_is_rejected_before_tokenization() {
-    let input = format!("/goal {}", "x".repeat(zenpi::slash::MAX_SLASH_INPUT_BYTES));
+    let input = format!(
+        "/attach {}",
+        "x".repeat(zenpi::slash::MAX_SLASH_INPUT_BYTES)
+    );
     assert_eq!(parse(&input).unwrap_err(), SlashError::TooLong);
 }
 
 #[test]
 fn typed_commands_round_trip_for_journal_events() {
-    let command = parse("/blueprint open 'Docs/Blueprint v2.md'")
-        .unwrap()
-        .unwrap();
+    let command = parse("/attach 'Docs/Guide v2.md'").unwrap().unwrap();
     let wire = serde_json::to_string(&command).unwrap();
     let decoded: SlashCommand = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded, command);
@@ -369,32 +329,6 @@ fn route_input_classifies_explicit_user_shell_before_provider() {
 
 #[test]
 fn common_workflow_commands_have_typed_arguments_and_metadata() {
-    assert_eq!(
-        parse("/plan sketch a safe migration").unwrap(),
-        Some(SlashCommand::Plan {
-            instruction: Some("sketch a safe migration".into()),
-        })
-    );
-    assert_eq!(
-        parse("/blueprint put target/blueprint.json").unwrap(),
-        Some(SlashCommand::Blueprint {
-            action: BlueprintAction::Put {
-                path: "target/blueprint.json".into(),
-            },
-        })
-    );
-    assert_eq!(
-        parse("/goal put target/goal.json").unwrap(),
-        Some(SlashCommand::GoalPut {
-            path: "target/goal.json".into(),
-        })
-    );
-    assert_eq!(
-        parse("/learn put target/learn.json").unwrap(),
-        Some(SlashCommand::LearnPut {
-            path: "target/learn.json".into(),
-        })
-    );
     assert_eq!(
         parse("/session fork source.jsonl fork.jsonl").unwrap(),
         Some(SlashCommand::Session {
@@ -461,7 +395,13 @@ fn common_workflow_commands_have_typed_arguments_and_metadata() {
         })
     );
     for command in [
-        "plan", "session", "resume", "compact", "diff", "attach", "approve",
+        "session",
+        "resume",
+        "compact",
+        "diff",
+        "attach",
+        "approve",
+        "resources",
     ] {
         assert!(spec(command).is_some(), "missing /{command} metadata");
     }
@@ -503,18 +443,6 @@ fn common_workflow_commands_fail_closed_on_invalid_arguments() {
         parse("/approve req-1 once extra").unwrap_err(),
         SlashError::UnexpectedArgument { .. }
     ));
-    assert!(matches!(
-        parse("/blueprint put").unwrap_err(),
-        SlashError::MissingArgument { .. }
-    ));
-    assert!(matches!(
-        parse("/goal put target/goal.json extra").unwrap_err(),
-        SlashError::UnexpectedArgument { .. }
-    ));
-    assert!(matches!(
-        parse("/learn put").unwrap_err(),
-        SlashError::MissingArgument { .. }
-    ));
 }
 
 #[test]
@@ -533,21 +461,10 @@ fn local_dispatch_updates_view_without_creating_a_turn() {
         SlashDispatchAction::Continue
     );
     assert_eq!(
-        dispatch_slash_command(
-            SlashCommand::Goal {
-                instruction: "keep it bounded".into(),
-            },
-            &mut state,
-            Some(&mut agent),
-        ),
+        dispatch_slash_command(SlashCommand::Status, &mut state, Some(&mut agent)),
         SlashDispatchAction::Continue
     );
     assert_eq!(agent.history().len(), 0);
-    assert!(state.messages().any(|message| {
-        message
-            .text
-            .contains("goal creation/execution requires an external b3ehive owner")
-    }));
 }
 
 #[test]
@@ -879,4 +796,36 @@ fn headless_reasoning_command_changes_the_next_provider_request() {
     assert_eq!(after["reasoning"]["effort"], "high", "{after}");
     let effort = responses.iter().find(|r| r["id"] == "effort").unwrap();
     assert_eq!(effort["data"]["reasoning_effort"], "high", "{effort}");
+}
+
+#[test]
+fn retired_command_never_falls_through_to_matching_prompt_template() {
+    let dir = tempdir().unwrap();
+    let templates_dir = dir.path().join("prompts");
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    std::fs::write(templates_dir.join("goal.md"), "shadow goal template $1").unwrap();
+    std::fs::write(templates_dir.join("custom.md"), "ordinary custom template").unwrap();
+
+    let mut agent = Agent::with_echo(
+        SessionStore::open_in_workspace(dir.path().join("session.jsonl"), dir.path()).unwrap(),
+    );
+    let paths = zenpi::resource_loader::ResourcePaths {
+        user_skills: dir.path().join("no-user-skills"),
+        project_skills: dir.path().join("no-project-skills"),
+        skill_paths: Vec::new(),
+        user_templates: dir.path().join("no-user-templates"),
+        project_templates: templates_dir,
+        template_paths: Vec::new(),
+        text_resources: Vec::new(),
+    };
+    agent.restore_resources(paths, || false).unwrap();
+
+    assert_eq!(
+        zenpi::slash_actions::route_input_for_agent(&agent, "/goal shadow"),
+        Err(SlashError::RetiredCommand("goal"))
+    );
+    assert_eq!(
+        zenpi::slash_actions::route_input_for_agent(&agent, "/custom"),
+        Ok(InputRoute::Prompt("/custom".into()))
+    );
 }

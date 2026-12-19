@@ -3,8 +3,8 @@ use std::time::Instant;
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 use zenpi::{
-    layout::{LayoutModel, TabId},
     runtime::{BackgroundRunner, JobOutcome, RuntimeConfig, RuntimeEvent},
+    synergy::bento::{LayoutModel, TabId},
     tui::{MessageRole, RenderScheduler, TuiState},
 };
 
@@ -30,11 +30,12 @@ fn main() {
     }
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
     let render_iterations = 500;
+    state.begin_stream_for_job(1);
     let started = Instant::now();
     for index in 0..render_iterations {
-        state.append_stream(MessageRole::Assistant, ".");
+        state.append_stream_for_job(1, MessageRole::Assistant, ".");
         terminal
-            .draw(|frame| state.render_bentobox(frame, "zenpi benchmark"))
+            .draw(|frame| state.render(frame))
             .expect("benchmark render");
         terminal
             .backend_mut()
