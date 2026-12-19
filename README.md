@@ -80,16 +80,21 @@ usage, and Codex gateways that insert NUL padding. Chat Completions remains an
 explicit compatibility adapter. `--backend echo` exists only in builds made
 with `--features dev-fixtures`; normal release binaries cannot use the mock.
 
-**Status (`v0.2.0` v3 Synergy).** In addition to the preserved v2 authority
+**Status (`v0.3.0` v4 Refactor — `herdr × zenterm` Default TUI & Occam's Razor).** In addition to the preserved v2 authority
 ([`Docs/Zenpi_Execution_Blueprint_v2.md`](Docs/Zenpi_Execution_Blueprint_v2.md),
-whose §7.1 BentoBox, Multi-Project/Worktree Tabs, and PTY Shell are now unfrozen
+whose §7.1 BentoBox, Multi-Project/Worktree Tabs, and PTY Shell were unfrozen
 via the v3 Synergy Addendum), the active cross-project blueprint stack is
 [`blueprints/00_Zenpi_Master_Blueprint.md`](blueprints/00_Zenpi_Master_Blueprint.md)
-(linked upward to `../zenterm/blueprints/00_Master_Blueprint.md#MST-020`).
-New in `v0.2.0`:
-- **TUI Craft & Dual BentoBox** (`src/tui/{theme,chrome,bento,dashboard}.rs`): TrueColor/256-color `zenterm` `DesignTokens`, sleek 2-row L1/L2 chrome with inline rename & click-vs-drag guard, Freeform + Preset (`Project`/`Goal`/`Learn`/`Review`/`Session`) dual BentoBox, and Headless Agent Dashboard + Unicode Sugiyama DAG.
-- **Hardened SSH & Scene Recovery** (`src/ssh/` + `src/synergy/durable.rs`): `~/.ssh/config` `Include`/`ProxyJump`, fail-closed `known_hosts` TOFU/MITM (incl. hashed entries), SFTP read, non-blocking exponential-backoff auto-reconnect, `512 KiB` PTY ring + `0700`/`0600` UDS supervisor, and `from_sequence` lossless scene recovery.
-- **Synergy CLI & Interop**: `zenpi layout export [preset]`, `zenpi layout import <file>`, `zenpi dag snapshot [--project <dir>] [--json]`, `zenpi ssh attach <target>`, `zenpi ssh recover <checkpoint.json>`.
+(linked upward to `../zenterm/blueprints/00_Master_Blueprint.md#MST-020`),
+extended by [`blueprints/ZENPI_V4_REFACTOR_SPEC.md`](blueprints/ZENPI_V4_REFACTOR_SPEC.md)
+and the 1:1 clean-room `herdr` learn dossier
+[`Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md`](Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md).
+New in `v0.3.0`:
+- **100% Default Modular `herdr × zenterm` TUI (`src/tui/`)**: deleted the legacy `24,973`-LOC `src/tui.rs` monolith, `synergy_mode_active` toggle, 5-row header, permanent bottom footer, `Arch`/`Gantt`/`ResourcesZoom` bloat, and 8 dead `"-"` placeholder panes; launching `zenpi` opens directly into a calm 1-row single-tab Chrome header (max 2 rows with L2 worktrees), borderless lone-pane live Chat + docked `› ` Composer, shared `LineCell` single-line multi-pane borders, host-adaptive `OSC 10/11/4` + WCAG contrast engine, slim `▕`/`▐` `?1049h`-aware scrollbars, optional collapsible left Rail, non-dimmed `"Go to"` fuzzy Navigator, ephemeral 1-row Mode Bar (`0` rows in Normal mode), and contextual keyboard routing (`Composer`/`PTY`/`Navigate`/`Resize`/`Copy`/`Approval`/`Dashboard`).
+- **Single Unified Layout Engine (`src/synergy/bento/`)**: deleted duplicate `src/layout.rs` and unified Freeform + 5 Presets (`Project`/`Goal`/`Learn`/`Review`/`Session`) + `herdr` BSP ergonomics (`prev_focus`, predictive `panes_after_split`, overlap-first focus, outer-edge resize fallback, `topology_signature` stale-drag guard) while keeping `BentoLayoutSpec` v1 wire-compatible with `zenterm`.
+- **2,000-Agent Dashboard, Viewport-Bounded Sugiyama DAG & `HeadlessAgentBridge` v1 (`src/synergy/bridge.rs`, `src/tui/{dashboard,dag,drawer}.rs`)**: host-side `AgentRegistry` indexing 2,000+ agents with bounded Filter/Sort AST, 5-state calm `Attention` (`Blocked > DoneUnseen > Working > IdleSeen > Unknown`, `Dots` & colorblind `Symbols`), topology-cached `O(vw * vh)` Unicode DAG canvas, and typed `DashboardEffect` action drawer enforcing `stale_preview`.
+- **Hardened SSH Live Recovery & Occam's Razor Pruning (`src/ssh/`, `src/synergy/durable.rs`)**: retired 11 disposable/domain/LAN-scanner modules (`diagnostics`, `persona`, `net_probe`, `cluster`, `exploration`, `goal_daemon`, `domain_execution`, `domain_store`, `domains`, `runtime_intent`, `sync`); fixed SSH headless resume to emit standard LF-JSONL `{"type":"resume","from_sequence":N}` frames, strict contiguous `SeenSequenceTracker` gap protection, unified `ProxyJump` host-key checks, and per-host isolated non-blocking reconnects.
+- **Synergy CLI & Interop**: `zenpi layout export [preset|freeform|dashboard]`, `zenpi layout import <file> [--out <dest>]`, `zenpi dag snapshot [--project <dir>] [--json] [--logical-only]`, `zenpi ssh attach <target> [--config <path>] [--dry-run|--exec]`, `zenpi ssh recover <checkpoint.json>`.
 - **Owned Rust `pi` Kernel Parity**: pinned 1:1 learn-back parity tests against `../pi-mono` (`bbb61e34a`) via `tests/pi_kernel_parity.rs`.
 
 Quality gates: `G-RUST` (fmt, clippy `-D warnings` for default and `--all-features`, `cargo test`), `tests/tui_synergy_golden.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, and `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`). `python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless

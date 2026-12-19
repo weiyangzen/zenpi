@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **v3 Synergy (`14 / 14`) ACCEPTED (`v0.2.0`); v4 Refactor & Occam's Razor Wave (`0 / 12` open — total `14 / 26`) READY FOR EXECUTION (`v0.3.0`)**.
+> **Status**: **ALL 26 / 26 ITEMS ACCEPTED (`v0.2.0` v3 Synergy `14 / 14 [x]` + `v0.3.0` v4 Refactor & Occam's Razor `12 / 12 [x]`)**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -107,7 +107,7 @@ flowchart TD
   - estimate_basis: src/main.rs live ssh/layout/dag subcommands (~240) + src/lib.rs export cleanup (~40) + tests/synergy_interop.rs HeadlessAgentBridge & 2k-agent coverage (~280) + verify/gates/gate_zpm_v4_interop.sh (~120)
   - canon: [C-ZPI-V4-REFACTOR-SPEC, C-ZT-V180-ZENPI-SYNERGY-SPEC]
 
-- [ ] [ZPM-006] Assemble & Verify `zenpi v0.3.0` Refactor Release, Real `G-LOAD(2000)` & Main Merge Gate (`Cargo.toml`, `README.md`): bump crate version to `0.3.0`; update `README.md` for the refactored default `herdr x zenterm` TUI, unified BentoBox, 2,000-agent Dashboard+DAG, hardened SSH recovery, and pruned surface; pass full `G-RUST` (default + `--all-features`), `tests/pi_kernel_parity.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, `tests/tui_synergy_golden.rs`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), `vendor/crossterm` preservation, net LOC reduction verification (`src/` substantially below `169,233` baseline), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+- [x] [ZPM-006] Assemble & Verify `zenpi v0.3.0` Refactor Release, Real `G-LOAD(2000)` & Main Merge Gate (`Cargo.toml`, `README.md`): bump crate version to `0.3.0`; update `README.md` for the refactored default `herdr x zenterm` TUI, unified BentoBox, 2,000-agent Dashboard+DAG, hardened SSH recovery, and pruned surface; pass full `G-RUST` (default + `--all-features`), `tests/pi_kernel_parity.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, `tests/tui_synergy_golden.rs`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), `vendor/crossterm` preservation, net LOC reduction verification (`src/` substantially below `169,233` baseline), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L4
   - depends_on: [ZPM-003, ZPM-005]
   - owned_paths: Cargo.toml, Cargo.lock, README.md, verify/gates/gate_zpm_v4_release.sh
