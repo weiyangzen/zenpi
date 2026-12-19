@@ -648,6 +648,66 @@ impl Drop for EditorSession {
     }
 }
 
+/// Safe scoped Unix signal guard shared with the TUI so `src/tui/` remains
+/// 100% safe Rust while still restoring the terminal on SIGINT/SIGTERM/SIGHUP/SIGQUIT.
+pub(crate) struct SignalGuard {
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+static SIGNAL_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SIGNAL_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn record_stop_signal(signal: libc::c_int) {
+    SIGNAL_CODE.store(signal, Ordering::Relaxed);
+}
+
+impl SignalGuard {
+    pub(crate) fn install() -> io::Result<Self> {
+        if SIGNAL_OWNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a TUI already owns terminal signal handling",
+            ));
+        }
+        SIGNAL_CODE.store(0, Ordering::Relaxed);
+        let mut guard = Self {
+            previous: Vec::with_capacity(4),
+        };
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = record_stop_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+            }
+            if unsafe { libc::sigaction(signal, &action, &mut previous) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            guard.previous.push((signal, previous));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        SIGNAL_CODE.load(Ordering::Relaxed) != 0
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (signal, previous) in self.previous.iter().rev() {
+            unsafe {
+                libc::sigaction(*signal, previous, std::ptr::null_mut());
+            }
+        }
+        SIGNAL_OWNED.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

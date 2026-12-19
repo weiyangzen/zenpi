@@ -5933,9 +5933,13 @@ fn execute_headless_slash(
         }
         SlashCommand::Layout { action } => headless_layout_action(action),
         SlashCommand::Pane { action } => headless_pane_action(action),
-        SlashCommand::Synergy { action } => Ok(SlashExecution::Response(json!({
-            "command": "synergy",
-            "action": action,
+        SlashCommand::Dashboard => Ok(SlashExecution::Response(json!({
+            "command": "dashboard",
+            "tui_only": true,
+        }))),
+        SlashCommand::Ssh { action } => Ok(SlashExecution::Response(json!({
+            "command": "ssh",
+            "action": action.unwrap_or_else(|| "status".into()),
             "tui_only": true,
         }))),
         SlashCommand::Clear => Ok(SlashExecution::Response(json!({
