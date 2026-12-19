@@ -205,3 +205,337 @@ fn zenterm_exact_bento_fixture_loads_when_present() {
     assert_eq!(loaded.mode, PageViewMode::Preset);
     let _ = std::fs::remove_file(&spec_file);
 }
+
+#[test]
+fn headless_agent_bridge_v1_end_to_end_lifecycle_and_contiguous_sequence_guard() {
+    use zenpi::approval::ApprovalDecision;
+    use zenpi::ssh::recovery::{SeenSequenceTracker, SequenceDecision};
+    use zenpi::synergy::bridge::{
+        AgentBridge, ApprovalReply, BridgeError, BridgeLifecyclePhase, CancelRequest,
+        HeadlessAgentBridge, PendingBridgeApproval, ResumeRequest, SteerRequest,
+    };
+
+    let mut bridge = HeadlessAgentBridge::new();
+    bridge.register_agent(
+        "ag-worker-1",
+        AgentStatus::Running,
+        Some("sess-01".to_owned()),
+        1_000,
+    );
+    let attachment = bridge.attach("ag-worker-1").expect("attach");
+    assert_eq!(attachment.agent_id, "ag-worker-1");
+    assert_eq!(
+        bridge.phase("ag-worker-1"),
+        Some(BridgeLifecyclePhase::Bound)
+    );
+
+    bridge
+        .record_stream_event(
+            "ag-worker-1",
+            1,
+            "reading src/tui/shell.rs",
+            Some("turn-1".to_owned()),
+            1_010,
+        )
+        .expect("stream event");
+    let preview = bridge.peek("ag-worker-1").expect("peek");
+    assert_eq!(preview.phase, BridgeLifecyclePhase::Streaming);
+    assert_eq!(preview.last_sequence, 1);
+
+    let steer = bridge
+        .steer(SteerRequest {
+            agent_id: "ag-worker-1".to_owned(),
+            text: "focus on tests".to_owned(),
+            expected_turn_id: Some("turn-1".to_owned()),
+            request_id: Some("req-steer-1".to_owned()),
+        })
+        .expect("steer");
+    assert!(steer.wire_jsonl.contains("\"steer\""));
+
+    bridge
+        .set_pending_approval(
+            "ag-worker-1",
+            PendingBridgeApproval {
+                request_id: "appr-1".to_owned(),
+                digest: "sha256:fresh".to_owned(),
+                tool: "write_file".to_owned(),
+                summary: "edit src/main.rs".to_owned(),
+                stale_preview: true,
+            },
+        )
+        .expect("set stale approval");
+    let stale_err = bridge
+        .approve(
+            "ag-worker-1",
+            ApprovalReply {
+                request_id: "appr-1".to_owned(),
+                digest: "sha256:fresh".to_owned(),
+                decision: ApprovalDecision::Allow,
+                remember: false,
+                note: None,
+            },
+        )
+        .expect_err("stale preview must hard-block approval");
+    assert!(matches!(stale_err, BridgeError::StaleApprovalDigest { .. }));
+
+    bridge
+        .set_pending_approval(
+            "ag-worker-1",
+            PendingBridgeApproval {
+                request_id: "appr-1".to_owned(),
+                digest: "sha256:fresh".to_owned(),
+                tool: "write_file".to_owned(),
+                summary: "edit src/main.rs".to_owned(),
+                stale_preview: false,
+            },
+        )
+        .expect("set fresh approval");
+    let approved = bridge
+        .approve(
+            "ag-worker-1",
+            ApprovalReply {
+                request_id: "appr-1".to_owned(),
+                digest: "sha256:fresh".to_owned(),
+                decision: ApprovalDecision::Allow,
+                remember: false,
+                note: None,
+            },
+        )
+        .expect("fresh approval succeeds");
+    assert!(approved.wire_jsonl.contains("\"approval\""));
+
+    bridge
+        .set_phase("ag-worker-1", BridgeLifecyclePhase::Disconnected)
+        .expect("disconnect");
+    let resumed = bridge
+        .resume(ResumeRequest {
+            agent_id: "ag-worker-1".to_owned(),
+            from_sequence: 2,
+            request_id: Some("req-resume-1".to_owned()),
+        })
+        .expect("resume");
+    assert!(resumed.wire_jsonl.contains("\"resume\""));
+    assert!(resumed.wire_jsonl.contains("\"from_sequence\":2"));
+
+    let cancelled = bridge
+        .cancel(CancelRequest {
+            agent_id: "ag-worker-1".to_owned(),
+            target_id: "turn-1".to_owned(),
+            request_id: Some("req-cancel-1".to_owned()),
+            reason: Some("operator stop".to_owned()),
+        })
+        .expect("cancel");
+    assert!(cancelled.wire_jsonl.contains("\"cancel\""));
+
+    // Contiguous replay guard prevents skipping missing events or duplicating tools.
+    let mut tracker = SeenSequenceTracker::new();
+    tracker.set_expected_start("ag-worker-1", 1);
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 1),
+        SequenceDecision::Apply
+    );
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 1),
+        SequenceDecision::Duplicate
+    );
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 4),
+        SequenceDecision::Gap {
+            expected: 2,
+            observed: 4,
+        }
+    );
+    assert_eq!(tracker.last_applied("ag-worker-1"), Some(1));
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 2),
+        SequenceDecision::Apply
+    );
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 3),
+        SequenceDecision::Apply
+    );
+    assert_eq!(
+        tracker.accept_event("ag-worker-1", 4),
+        SequenceDecision::Apply
+    );
+    assert_eq!(tracker.last_applied("ag-worker-1"), Some(4));
+}
+
+#[test]
+fn agent_registry_2000_agents_windowed_projection_and_live_bento_filter() {
+    use zenpi::synergy::agent_graph::MAX_GRAPH_NODES;
+    use zenpi::synergy::bento::LivePaneFilter;
+    use zenpi::synergy::bridge::AgentRegistry;
+
+    let mut registry = AgentRegistry::new();
+    for i in 0..2_000usize {
+        let id = format!("ag-{i:04}");
+        let status = match i % 4 {
+            0 => AgentStatus::WaitingApproval,
+            1 => AgentStatus::Running,
+            2 => AgentStatus::Green,
+            _ => AgentStatus::Idle,
+        };
+        registry.upsert_agent_with_seen(
+            format!("ws-{}", i % 8),
+            AgentNodeDto {
+                id,
+                label: format!("Worker {i}"),
+                status,
+                ..Default::default()
+            },
+            status == AgentStatus::Idle,
+        );
+    }
+    assert_eq!(registry.len(), 2_000);
+    assert!(registry.get("ag-1999").is_some());
+
+    let window = registry.project_window("/repo", 1_797_610_000_000, 0, 2_000);
+    assert_eq!(window.total_agents, 2_000);
+    assert_eq!(window.filtered_agents, 2_000);
+    assert!(window.truncated);
+    assert_eq!(window.snapshot.agents.len(), MAX_GRAPH_NODES);
+    assert_eq!(window.global_attention.blocked, 500);
+    assert_eq!(window.global_attention.done_unseen, 500);
+    assert_eq!(window.global_attention.working, 500);
+    assert_eq!(window.global_attention.idle_seen, 500);
+
+    // LivePaneFilter keeps v1 wire compatibility while omitting all legacy stub slots.
+    let filter = LivePaneFilter::default();
+    for kind in [
+        PresetKind::Project,
+        PresetKind::Goal,
+        PresetKind::Learn,
+        PresetKind::Review,
+        PresetKind::Session,
+    ] {
+        let slots: Vec<&str> = zenpi::synergy::bento::LayoutPreset::for_tab(kind)
+            .panes
+            .into_iter()
+            .filter(|pane| filter.is_live(*pane))
+            .map(|pane| pane.id.as_str())
+            .collect();
+        assert!(!slots.is_empty(), "preset {kind:?} must have live slots");
+        assert!(
+            !slots.contains(&"browser"),
+            "optional stub `browser` leaked into {kind:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_ssh_attach_resolves_ssh_config_and_recover_emits_jsonl_resume_without_retired_goals() {
+    use zenpi::synergy::durable::{
+        PageCheckpoint, SceneCheckpoint, WorkspaceCheckpoint, save_checkpoint,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_zenpi");
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let ssh_cfg = dir.path().join("ssh_config");
+    std::fs::write(
+        &ssh_cfg,
+        concat!(
+            "Host bastion\n",
+            "  HostName 10.0.0.10\n",
+            "  User jumpuser\n",
+            "  Port 2222\n",
+            "\n",
+            "Host gpu-prod\n",
+            "  HostName 10.0.1.50\n",
+            "  User alice\n",
+            "  Port 2200\n",
+            "  ProxyJump bastion\n",
+            "  IdentityFile ~/.ssh/id_ed25519_prod\n",
+        ),
+    )
+    .expect("write ssh config");
+
+    let attach = Command::new(bin)
+        .args([
+            "ssh",
+            "attach",
+            "gpu-prod",
+            "--config",
+            ssh_cfg.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .expect("ssh attach");
+    assert!(
+        attach.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&attach.stdout).expect("parse ssh attach json");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["hostname"], "10.0.1.50");
+    assert_eq!(parsed["user"], "alice");
+    assert_eq!(parsed["port"], 2200);
+    assert_eq!(parsed["proxy_jump"], "bastion");
+    let argv: Vec<&str> = parsed["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(argv.contains(&"-J"), "missing ProxyJump flag in {argv:?}");
+    assert!(
+        !argv.iter().any(|a| a.contains("StrictHostKeyChecking=no")),
+        "forbidden StrictHostKeyChecking=no in {argv:?}"
+    );
+
+    // Checkpoint containing both a live headless agent cursor and a retired `goal:` key.
+    let secure_dir = dir.path().join("secure");
+    std::fs::create_dir_all(&secure_dir).expect("mkdir secure");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secure_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+    }
+    let cp_path = secure_dir.join("checkpoint.json");
+    let mut cp = SceneCheckpoint::new(
+        "ws-main",
+        vec![WorkspaceCheckpoint {
+            workspace_id: "ws-main".to_owned(),
+            active_page_id: "main".to_owned(),
+            pages: vec![PageCheckpoint {
+                page_id: "main".to_owned(),
+                cwd: "/repo".to_owned(),
+                layout: BentoLayoutSpec::preset_default(PresetKind::Project),
+                panes: Vec::new(),
+            }],
+        }],
+        1_797_610_000_000,
+    );
+    cp.headless_last_sequence
+        .insert("agent-live-1".to_owned(), 41);
+    cp.headless_last_sequence
+        .insert("goal:retired-1".to_owned(), 9);
+    save_checkpoint(&cp_path, &cp).expect("save checkpoint");
+
+    let rec = Command::new(bin)
+        .args(["ssh", "recover", cp_path.to_str().unwrap(), "--dry-run"])
+        .output()
+        .expect("ssh recover");
+    assert!(
+        rec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let rec_json: serde_json::Value =
+        serde_json::from_slice(&rec.stdout).expect("parse ssh recover json");
+    assert_eq!(rec_json["ok"], true);
+    assert_eq!(rec_json["agent_resumes"], 1);
+    assert_eq!(rec_json["retired_goals_skipped"], 1);
+    let frames = rec_json["resume_frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["agent_id"], "agent-live-1");
+    assert_eq!(frames[0]["from_sequence"], 42);
+    let jsonl = frames[0]["jsonl"].as_str().unwrap();
+    assert!(jsonl.contains("\"type\":\"resume\""));
+    assert!(jsonl.contains("\"from_sequence\":42"));
+    assert!(!jsonl.contains("--from-sequence"));
+}

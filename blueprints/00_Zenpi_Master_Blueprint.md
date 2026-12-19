@@ -96,7 +96,7 @@ flowchart TD
   - estimate_basis: blueprints/ZENPI_V4_REFACTOR_SPEC.md (~150) + Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md & source_manifest.tsv (~335) + blueprint_stack.json & gate_zpm_v4_canon.sh (~135)
   - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
 
-- [ ] [ZPM-005] Wire v4 Live CLI Subcommands (`layout`/`dag`/`ssh`), Clean `src/lib.rs` Exports & Full `HeadlessAgentBridge` Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): remove deleted module exports from `src/lib.rs`; upgrade `zenpi ssh attach|recover`, `zenpi layout import`, and `zenpi dag snapshot` in `src/main.rs` to resolve real `~/.ssh/config` hosts and support live execution alongside `--dry-run` JSON plans; expand `tests/synergy_interop.rs` to verify `HeadlessAgentBridge` v1 lifecycle, `BentoLayoutSpec` v1 round-trip with live capability filtering, 2,000-agent registry slicing, and zero boundary violations
+- [x] [ZPM-005] Wire v4 Live CLI Subcommands (`layout`/`dag`/`ssh`), Clean `src/lib.rs` Exports & Full `HeadlessAgentBridge` Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): remove deleted module exports from `src/lib.rs`; upgrade `zenpi ssh attach|recover`, `zenpi layout import`, and `zenpi dag snapshot` in `src/main.rs` to resolve real `~/.ssh/config` hosts and support live execution alongside `--dry-run` JSON plans; expand `tests/synergy_interop.rs` to verify `HeadlessAgentBridge` v1 lifecycle, `BentoLayoutSpec` v1 round-trip with live capability filtering, 2,000-agent registry slicing, and zero boundary violations
   - layer: L4
   - depends_on: [ZPM-002, ZPM-004, zpp#ZPP-007, zpo#ZPO-004, zpt#ZPT-009]
   - owned_paths: src/main.rs, src/lib.rs, tests/synergy_interop.rs, verify/gates/gate_zpm_v4_interop.sh
