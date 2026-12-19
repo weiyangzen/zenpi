@@ -7,16 +7,24 @@
 //! cells; resize notifications are coalesced by [`RenderScheduler`] so a
 //! resize drag or a burst of stream chunks does not cause a draw per event.
 
+pub mod approvals;
 pub mod bento;
 pub(crate) mod bootstrap;
 pub mod cells;
 pub mod chrome;
+pub mod composer;
 pub mod dashboard;
+pub mod files;
 pub mod navigator;
 pub mod overlay;
+pub mod palette;
+pub mod panes;
 pub mod probe;
+pub mod pty;
 pub mod rail;
+pub mod sessions;
 pub mod theme;
+pub mod transcript;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
