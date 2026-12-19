@@ -4,7 +4,6 @@ pub mod approval;
 pub(crate) mod auth;
 pub mod b3;
 pub mod backend;
-pub mod cluster;
 pub mod config;
 pub mod context;
 pub mod core;
@@ -19,7 +18,6 @@ pub mod headless;
 #[cfg(feature = "remote")]
 pub mod host_pair;
 pub mod input_queue;
-pub mod net_probe;
 pub mod project_workspace;
 pub mod prompt_templates;
 pub mod protocol;

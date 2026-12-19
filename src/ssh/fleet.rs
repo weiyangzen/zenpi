@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,15 +17,20 @@ use thiserror::Error;
 use crate::security::redact_text;
 use crate::synergy::agent_graph::{
     AGENT_GRAPH_SCHEMA_VERSION, AgentEdgeDto, AgentEdgeKind, AgentGraphSnapshot, AgentKind,
-    AgentNodeDto, AgentRuntimeMode, AgentStatus, MAX_GRAPH_EDGES, MAX_GRAPH_NODES,
+    AgentNodeDto, AgentRuntimeMode, AgentStatus, INFRA_HOST_NODE_PREFIX, MAX_GRAPH_EDGES,
+    MAX_GRAPH_NODES, PartitionOptions, PartitionedAgentGraph, filter_logical_agent_graph,
+    partition_agent_graph_with_options,
 };
 use crate::synergy::{ConnectionPhase, HostKeyChallenge, RemoteHostSummary, RemoteSessionError};
 
 use super::reconnect::{
-    HostReconnectMachine, JitterSource, ReconnectAttemptOutcome, ReconnectCoordinator,
-    ReconnectDialer, ReconnectPolicy, ReconnectTarget,
+    HostReconnectMachine, IsolatedReconnectDialer, JitterSource, ReconnectAttemptOutcome,
+    ReconnectCoordinator, ReconnectDialer, ReconnectPolicy, ReconnectTarget,
 };
-use super::transport::{SshInvocationOptions, build_remote_headless_argv};
+use super::transport::{
+    RemoteHeadlessLaunch, RemoteSessionTarget, SshInvocationOptions, build_remote_headless_argv,
+    build_remote_headless_launch,
+};
 use super::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_SERVER_ALIVE_COUNT_MAX, DEFAULT_SERVER_ALIVE_INTERVAL,
     DEFAULT_SSH_PORT, MAX_PATH_BYTES, ResolvedHost, SshConfig, SshConfigError, expand_tilde,
@@ -48,6 +54,9 @@ pub const MAX_HOST_TAGS: usize = 16;
 pub const MAX_ERROR_CHARS: usize = 256;
 /// Default local controller node ID used when linking remote headless workers.
 pub const DEFAULT_CONTROLLER_ID: &str = "local-controller";
+/// Label prefix tagging purely infrastructural `ssh-host:* -> worker` edges so
+/// visual partitioning can separate host membership from logical DAG edges.
+pub const INFRA_HOST_EDGE_TAG: &str = "infra:host";
 
 /// Errors produced during read-only fleet discovery or bounded registration.
 #[derive(Debug, Error)]
@@ -78,7 +87,6 @@ pub enum FleetError {
 pub enum HostSource {
     SshConfig,
     ZentermProfile,
-    Cluster,
     Manual,
 }
 
@@ -131,13 +139,17 @@ impl HostProfile {
     }
 }
 
-/// Remote headless worker attached to a fleet host and linked to its controller.
+/// Remote headless worker attached to a fleet host and optionally linked to
+/// a logical parent/controller agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteWorkerNode {
     pub worker_id: String,
     pub host_id: String,
     pub label: String,
-    pub controller_id: String,
+    /// Optional logical parent/controller ID. When `None`, the worker is an
+    /// independent agent running on `host_id` and will NOT be collapsed into a
+    /// shared DAG cluster with unrelated agents on the same SSH host.
+    pub controller_id: Option<String>,
     pub edge_kind: AgentEdgeKind,
     pub cwd: String,
     pub worktree: String,
@@ -149,7 +161,7 @@ pub struct RemoteWorkerNode {
 }
 
 impl RemoteWorkerNode {
-    /// Create a worker node linked to its controller via `AgentEdgeKind::Spawn`.
+    /// Create a worker node linked to a logical controller via `AgentEdgeKind::Spawn`.
     pub fn spawned(
         worker_id: impl Into<String>,
         host_id: impl Into<String>,
@@ -157,11 +169,33 @@ impl RemoteWorkerNode {
     ) -> Self {
         let worker_id = worker_id.into();
         let label = worker_id.clone();
+        let controller = controller_id.into();
         Self {
             worker_id,
             host_id: host_id.into(),
             label,
-            controller_id: controller_id.into(),
+            controller_id: (!controller.is_empty()).then_some(controller),
+            edge_kind: AgentEdgeKind::Spawn,
+            cwd: String::new(),
+            worktree: "main".to_owned(),
+            status: AgentStatus::Running,
+            summary: String::new(),
+            heartbeat_ms: 0,
+            session_ref: None,
+            from_sequence: None,
+        }
+    }
+
+    /// Create an independent remote headless worker running on `host_id` with
+    /// no logical parent/controller edge.
+    pub fn independent(worker_id: impl Into<String>, host_id: impl Into<String>) -> Self {
+        let worker_id = worker_id.into();
+        let label = worker_id.clone();
+        Self {
+            worker_id,
+            host_id: host_id.into(),
+            label,
+            controller_id: None,
             edge_kind: AgentEdgeKind::Spawn,
             cwd: String::new(),
             worktree: "main".to_owned(),
@@ -546,7 +580,7 @@ impl RemoteFleet {
         }
     }
 
-    /// Step all due reconnect targets without letting one host block others.
+    /// Step all due reconnect targets synchronously (deterministic test hook).
     pub fn step_reconnects(
         &mut self,
         targets: &[ReconnectTarget],
@@ -555,7 +589,36 @@ impl RemoteFleet {
         dialer: &mut dyn ReconnectDialer,
     ) -> Vec<(String, ReconnectAttemptOutcome)> {
         let outcomes = self.reconnect.step_all_due(targets, now_ms, jitter, dialer);
-        for (host_id, outcome) in &outcomes {
+        self.apply_reconnect_outcomes(&outcomes);
+        outcomes
+    }
+
+    /// Non-blocking dispatch across all due fleet targets on isolated per-host
+    /// workers so one slow or unreachable VPN/SSH host never stalls healthy hosts.
+    pub fn dispatch_reconnects(
+        &mut self,
+        targets: &[ReconnectTarget],
+        now_ms: u64,
+        dialer: Arc<dyn IsolatedReconnectDialer>,
+    ) -> Vec<(String, ReconnectAttemptOutcome)> {
+        let outcomes = self.reconnect.dispatch_all_due(targets, now_ms, dialer);
+        self.apply_reconnect_outcomes(&outcomes);
+        outcomes
+    }
+
+    /// Non-blocking poll reaping completed per-host reconnect workers.
+    pub fn poll_reconnects(
+        &mut self,
+        now_ms: u64,
+        jitter: &mut dyn JitterSource,
+    ) -> Vec<(String, ReconnectAttemptOutcome)> {
+        let outcomes = self.reconnect.poll_completed(now_ms, jitter);
+        self.apply_reconnect_outcomes(&outcomes);
+        outcomes
+    }
+
+    fn apply_reconnect_outcomes(&mut self, outcomes: &[(String, ReconnectAttemptOutcome)]) {
+        for (host_id, outcome) in outcomes {
             if let Some(entry) = self.hosts.get_mut(host_id) {
                 match outcome {
                     ReconnectAttemptOutcome::Connected { .. } => {
@@ -571,50 +634,83 @@ impl RemoteFleet {
                     | ReconnectAttemptOutcome::HaltedCancelled => {
                         entry.rtt_ms = None;
                     }
-                    ReconnectAttemptOutcome::NotDue => {}
+                    ReconnectAttemptOutcome::InProgress { .. }
+                    | ReconnectAttemptOutcome::NotDue => {}
                 }
             }
         }
-        outcomes
     }
 
-    /// Build fail-closed `known_hosts` reconnect targets for all fleet hosts.
+    /// Build fail-closed `known_hosts` reconnect targets for all fleet hosts,
+    /// including resolved `ProxyJump` hop chains.
     pub fn build_reconnect_targets(&self, default_known_hosts: &Path) -> Vec<ReconnectTarget> {
         self.hosts
             .values()
-            .map(|entry| ReconnectTarget {
-                host_id: entry.profile.host_id.clone(),
-                hostname: entry.profile.hostname.clone(),
-                port: entry.profile.port,
-                known_hosts_path: entry
-                    .profile
-                    .resolved
-                    .user_known_hosts_file
-                    .clone()
-                    .unwrap_or_else(|| default_known_hosts.to_path_buf()),
+            .map(|entry| {
+                ReconnectTarget::from_resolved_host(
+                    &entry.profile.host_id,
+                    &self.ssh_config,
+                    &entry.profile.resolved,
+                    default_known_hosts,
+                )
+                .unwrap_or_else(|_| {
+                    ReconnectTarget::new(
+                        entry.profile.host_id.clone(),
+                        entry.profile.hostname.clone(),
+                        entry.profile.port,
+                        entry
+                            .profile
+                            .resolved
+                            .user_known_hosts_file
+                            .clone()
+                            .unwrap_or_else(|| default_known_hosts.to_path_buf()),
+                    )
+                })
             })
             .collect()
     }
 
-    /// Build a hardened argv-only remote headless `zenpi` command for `host_id`.
+    /// Build a hardened argv-only remote headless `zenpi` command for `host_id`
+    /// without any unsupported `--from-sequence` CLI flag.
     pub fn build_remote_headless_argv(
         &self,
         host_id: &str,
         opts: &SshInvocationOptions,
-        session_id: &str,
-        from_sequence: Option<u64>,
+        session: &RemoteSessionTarget,
         remote_binary: &str,
     ) -> Result<Vec<String>, RemoteSessionError> {
         let entry = self.hosts.get(host_id).ok_or_else(|| {
             RemoteSessionError::InvalidRequest(format!("unknown host `{host_id}`"))
         })?;
-        build_remote_headless_argv(
-            &entry.profile.resolved,
-            opts,
-            session_id,
-            from_sequence,
-            remote_binary,
-        )
+        let resolved = self
+            .ssh_config
+            .resolve_jump_chain(&entry.profile.resolved)
+            .map_err(RemoteSessionError::InvalidRequest)?
+            .pop()
+            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
+        build_remote_headless_argv(&resolved, opts, session, remote_binary)
+    }
+
+    /// Build a hardened remote headless launch command paired with its optional
+    /// stdin LF-JSONL `{"type":"resume","from_sequence":N}\n` frame.
+    pub fn build_remote_headless_launch(
+        &self,
+        host_id: &str,
+        opts: &SshInvocationOptions,
+        session: &RemoteSessionTarget,
+        from_sequence: Option<u64>,
+        remote_binary: &str,
+    ) -> Result<RemoteHeadlessLaunch, RemoteSessionError> {
+        let entry = self.hosts.get(host_id).ok_or_else(|| {
+            RemoteSessionError::InvalidRequest(format!("unknown host `{host_id}`"))
+        })?;
+        let resolved = self
+            .ssh_config
+            .resolve_jump_chain(&entry.profile.resolved)
+            .map_err(RemoteSessionError::InvalidRequest)?
+            .pop()
+            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
+        build_remote_headless_launch(&resolved, opts, session, from_sequence, remote_binary)
     }
 
     /// Return resolved connection settings + optional default project CWD for
@@ -647,8 +743,8 @@ impl RemoteFleet {
         let mut clean = worker;
         clean.summary = redact_and_truncate(&clean.summary, MAX_ERROR_CHARS);
         clean.label = truncate_chars(&clean.label, MAX_LABEL_CHARS);
-        if clean.controller_id.is_empty() {
-            clean.controller_id = self.controller_id.clone();
+        if clean.controller_id.as_deref().is_some_and(str::is_empty) {
+            clean.controller_id = None;
         }
         self.workers.insert(clean.worker_id.clone(), clean);
         self.refresh_active_session_counts();
@@ -831,28 +927,48 @@ impl RemoteFleet {
                 ),
             };
 
-            let controller_id = if worker.controller_id.is_empty() {
-                &self.controller_id
-            } else {
-                &worker.controller_id
-            };
-            if !agent_index.contains_key(controller_id) {
-                let controller_node = AgentNodeDto {
-                    id: controller_id.to_owned(),
-                    label: controller_id.to_owned(),
-                    kind: AgentKind::ZenpiHeadless,
-                    runtime_mode: AgentRuntimeMode::Headless,
-                    host: "local".to_owned(),
-                    cwd: snapshot.project_root.clone(),
-                    worktree: "main".to_owned(),
-                    status: AgentStatus::Running,
-                    summary: "fleet controller".to_owned(),
-                    attention: 0,
-                    heartbeat_ms: generated_ms,
-                    session_ref: None,
-                    block_id: None,
+            if let Some(controller_id) = worker.controller_id.as_deref() {
+                if !agent_index.contains_key(controller_id) {
+                    let controller_node = AgentNodeDto {
+                        id: controller_id.to_owned(),
+                        label: controller_id.to_owned(),
+                        kind: AgentKind::ZenpiHeadless,
+                        runtime_mode: AgentRuntimeMode::Headless,
+                        host: "local".to_owned(),
+                        cwd: snapshot.project_root.clone(),
+                        worktree: "main".to_owned(),
+                        status: AgentStatus::Running,
+                        summary: "fleet controller".to_owned(),
+                        attention: 0,
+                        heartbeat_ms: generated_ms,
+                        session_ref: None,
+                        block_id: None,
+                    };
+                    upsert_graph_node(&mut snapshot.agents, &mut agent_index, controller_node);
+                }
+
+                let edge_label = match &host_status {
+                    Some(hs) if hs.mitm_alert => format!("{host_label} (mitm)"),
+                    Some(hs)
+                        if hs.reconnect_attempt > 0
+                            && !matches!(hs.phase, ConnectionPhase::Connected) =>
+                    {
+                        format!("{host_label} (retry #{})", hs.reconnect_attempt)
+                    }
+                    Some(hs) => match hs.rtt_ms {
+                        Some(rtt) => format!("{host_label} ({rtt}ms)"),
+                        None => host_label.clone(),
+                    },
+                    None => host_label.clone(),
                 };
-                upsert_graph_node(&mut snapshot.agents, &mut agent_index, controller_node);
+                let controller_edge = AgentEdgeDto {
+                    from: controller_id.to_owned(),
+                    to: worker.worker_id.clone(),
+                    kind: worker.edge_kind,
+                    label: edge_label,
+                    pending_messages: 0,
+                };
+                upsert_graph_edge(&mut snapshot.edges, &mut edge_index, controller_edge);
             }
 
             let worker_node = AgentNodeDto {
@@ -872,37 +988,17 @@ impl RemoteFleet {
             };
             upsert_graph_node(&mut snapshot.agents, &mut agent_index, worker_node);
 
-            let edge_label = match &host_status {
-                Some(hs) if hs.mitm_alert => format!("{host_label} (mitm)"),
-                Some(hs)
-                    if hs.reconnect_attempt > 0
-                        && !matches!(hs.phase, ConnectionPhase::Connected) =>
-                {
-                    format!("{host_label} (retry #{})", hs.reconnect_attempt)
-                }
-                Some(hs) => match hs.rtt_ms {
-                    Some(rtt) => format!("{host_label} ({rtt}ms)"),
-                    None => host_label.clone(),
-                },
-                None => host_label.clone(),
-            };
-            let controller_edge = AgentEdgeDto {
-                from: controller_id.to_owned(),
-                to: worker.worker_id.clone(),
-                kind: worker.edge_kind,
-                label: edge_label,
-                pending_messages: 0,
-            };
-            upsert_graph_edge(&mut snapshot.edges, &mut edge_index, controller_edge);
-
+            // Infrastructural host-membership edge (`ssh-host:<id> -> worker`),
+            // explicitly tagged and cleanly excluded from visual DAG clusters
+            // when partitioned with `PartitionOptions::logical_only()`.
             let host_edge = AgentEdgeDto {
                 from: host_node_id(&worker.host_id),
                 to: worker.worker_id.clone(),
                 kind: AgentEdgeKind::SharedGoal,
-                label: worker
-                    .from_sequence
-                    .map(|seq| format!("seq:{seq}"))
-                    .unwrap_or_default(),
+                label: match worker.from_sequence {
+                    Some(seq) => format!("{INFRA_HOST_EDGE_TAG} seq:{seq}"),
+                    None => INFRA_HOST_EDGE_TAG.to_owned(),
+                },
                 pending_messages: 0,
             };
             upsert_graph_edge(&mut snapshot.edges, &mut edge_index, host_edge);
@@ -910,7 +1006,7 @@ impl RemoteFleet {
     }
 
     /// Convenience helper creating a standalone `AgentGraphSnapshot` v1 containing
-    /// all remote hosts and headless workers in this fleet.
+    /// all remote hosts and headless workers in this fleet (full wire export).
     pub fn to_agent_graph_snapshot(
         &self,
         project_root: &str,
@@ -925,6 +1021,30 @@ impl RemoteFleet {
         };
         self.publish_to_agent_graph(&mut snapshot, generated_ms);
         snapshot
+    }
+
+    /// Build a logical-only `AgentGraphSnapshot` v1 dropping `ssh-host:*`
+    /// infrastructure anchor nodes and host-membership edges while retaining
+    /// each agent's `host` metadata and logical inter-agent edges.
+    pub fn to_logical_agent_graph_snapshot(
+        &self,
+        project_root: &str,
+        generated_ms: u64,
+    ) -> AgentGraphSnapshot {
+        let full = self.to_agent_graph_snapshot(project_root, generated_ms);
+        filter_logical_agent_graph(&full)
+    }
+
+    /// Partition this fleet's agent graph using [`PartitionOptions::logical_only`]
+    /// so unrelated independent agents on the same SSH host stay in
+    /// `independent_cards` rather than collapsing into one visual DAG blob.
+    pub fn partition_logical_agent_graph(
+        &self,
+        project_root: &str,
+        generated_ms: u64,
+    ) -> PartitionedAgentGraph {
+        let full = self.to_agent_graph_snapshot(project_root, generated_ms);
+        partition_agent_graph_with_options(&full, &PartitionOptions::logical_only())
     }
 
     fn refresh_active_session_counts(&mut self) {
@@ -1328,7 +1448,7 @@ fn validate_profile(profile: &HostProfile) -> Result<(), FleetError> {
 }
 
 fn host_node_id(host_id: &str) -> String {
-    format!("ssh-host:{host_id}")
+    format!("{INFRA_HOST_NODE_PREFIX}{host_id}")
 }
 
 fn display_host(status: &FleetHostStatus) -> String {

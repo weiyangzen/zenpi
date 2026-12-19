@@ -24,15 +24,17 @@ pub use known_hosts::{
     verify_host_key,
 };
 pub use transport::{
-    CommandRequest, CommandResponse, PresentedHostKey, SftpEntry, SshInvocationOptions, SshRunner,
-    SshTransport, SystemSshRunner, build_remote_headless_argv, build_remote_pty_argv,
-    build_sftp_argv, build_ssh_argv,
+    CommandRequest, CommandResponse, PresentedHostKey, RemoteHeadlessLaunch, RemoteSessionTarget,
+    SftpEntry, SshInvocationOptions, SshRunner, SshTransport, SystemSshRunner,
+    build_host_key_fetch_request, build_remote_headless_argv, build_remote_headless_launch,
+    build_remote_pty_argv, build_remote_resume_request, build_sftp_argv, build_ssh_argv,
 };
 
 pub const DEFAULT_SSH_PORT: u16 = 22;
 pub const DEFAULT_SERVER_ALIVE_INTERVAL: u32 = 10;
 pub const DEFAULT_SERVER_ALIVE_COUNT_MAX: u32 = 3;
 pub const DEFAULT_CONNECT_TIMEOUT: u32 = 10;
+pub const MAX_PROXY_JUMP_HOPS: usize = 8;
 pub const MAX_CONFIG_INCLUDE_DEPTH: usize = 8;
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub const MAX_INCLUDE_FILES: usize = 128;
@@ -202,6 +204,158 @@ impl SshConfig {
         }
         seen.into_iter().collect()
     }
+
+    /// Resolve `host` together with its ordered `ProxyJump` hop chain
+    /// `[jump_0, ..., jump_k, final_host]` using OpenSSH alias precedence,
+    /// cycle detection, and a strict [`MAX_PROXY_JUMP_HOPS`] bound.
+    ///
+    /// Every entry carries the canonicalized `proxy_jump` prefix of its
+    /// preceding hops so host-key verification and `build_ssh_argv` resolve
+    /// the exact same destinations and ports.
+    pub fn resolve_jump_chain(&self, host: &ResolvedHost) -> Result<Vec<ResolvedHost>, String> {
+        let mut chain = Vec::new();
+        let mut active = BTreeSet::new();
+        active.insert(host.alias.to_ascii_lowercase());
+        if let Some(spec) = &host.proxy_jump {
+            self.expand_proxy_jump_spec(spec, &mut active, &mut chain)?;
+        }
+        let mut final_host = host.clone();
+        final_host.forward_agent = false;
+        final_host.proxy_jump = format_jump_prefix(&chain);
+        chain.push(final_host);
+        Ok(chain)
+    }
+
+    fn expand_proxy_jump_spec(
+        &self,
+        spec: &str,
+        active: &mut BTreeSet<String>,
+        chain: &mut Vec<ResolvedHost>,
+    ) -> Result<(), String> {
+        for hop in parse_proxy_jump_hops(spec)? {
+            let key = hop.host.to_ascii_lowercase();
+            if !active.insert(key.clone()) {
+                return Err(format!("ProxyJump cycle detected at `{}`", hop.host));
+            }
+            let mut resolved = self.resolve(&hop.host);
+            if let Some(user) = hop.user {
+                resolved.user = Some(user);
+            }
+            if let Some(port) = hop.port {
+                resolved.port = port;
+            }
+            resolved.forward_agent = false;
+            if let Some(nested) = resolved.proxy_jump.take() {
+                self.expand_proxy_jump_spec(&nested, active, chain)?;
+            }
+            active.remove(&key);
+            if chain.len() >= MAX_PROXY_JUMP_HOPS {
+                return Err(format!(
+                    "ProxyJump exceeds maximum hop count ({MAX_PROXY_JUMP_HOPS})"
+                ));
+            }
+            resolved.proxy_jump = format_jump_prefix(chain);
+            chain.push(resolved);
+        }
+        Ok(())
+    }
+}
+
+/// One parsed hop from an OpenSSH `ProxyJump` specification (`[user@]host[:port]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyJumpHop {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl ProxyJumpHop {
+    /// Format as a canonical OpenSSH `-J` hop token (`[user@]host[:port]`),
+    /// bracketing IPv6 addresses and omitting default port 22.
+    pub fn format_canonical(&self) -> String {
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let port_fmt = match self.port {
+            Some(port) if port != DEFAULT_SSH_PORT => format!(":{port}"),
+            _ => String::new(),
+        };
+        match &self.user {
+            Some(user) => format!("{user}@{host_fmt}{port_fmt}"),
+            None => format!("{host_fmt}{port_fmt}"),
+        }
+    }
+}
+
+/// Parse and validate an OpenSSH `ProxyJump` comma-separated hop list.
+pub fn parse_proxy_jump_hops(spec: &str) -> Result<Vec<ProxyJumpHop>, String> {
+    if spec.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    if !ssh_word_safe(spec) {
+        return Err(format!("unsafe ProxyJump value `{spec}`"));
+    }
+    let mut hops = Vec::new();
+    for raw_hop in spec.split(',') {
+        if raw_hop.is_empty() {
+            return Err("ProxyJump contains an empty hop".to_owned());
+        }
+        if hops.len() >= MAX_PROXY_JUMP_HOPS {
+            return Err(format!(
+                "ProxyJump exceeds maximum hop count ({MAX_PROXY_JUMP_HOPS})"
+            ));
+        }
+        let (user, host_port) = match raw_hop.split_once('@') {
+            Some((u, rest)) => {
+                validate_user(u)?;
+                (Some(u.to_owned()), rest)
+            }
+            None => (None, raw_hop),
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            let (host, after) = rest
+                .split_once(']')
+                .ok_or_else(|| format!("unterminated IPv6 hop `{raw_hop}`"))?;
+            validate_host(host)?;
+            let port = if after.is_empty() {
+                None
+            } else {
+                let port_str = after
+                    .strip_prefix(':')
+                    .ok_or_else(|| format!("invalid ProxyJump hop `{raw_hop}`"))?;
+                Some(parse_nonzero_port(port_str)?)
+            };
+            (host.to_owned(), port)
+        } else if let Some((host, port_str)) = host_port.rsplit_once(':') {
+            validate_host(host)?;
+            (host.to_owned(), Some(parse_nonzero_port(port_str)?))
+        } else {
+            validate_host(host_port)?;
+            (host_port.to_owned(), None)
+        };
+        hops.push(ProxyJumpHop { user, host, port });
+    }
+    Ok(hops)
+}
+
+pub(crate) fn format_jump_prefix(hops: &[ResolvedHost]) -> Option<String> {
+    if hops.is_empty() {
+        return None;
+    }
+    let tokens: Vec<String> = hops
+        .iter()
+        .map(|h| {
+            ProxyJumpHop {
+                user: h.user.clone(),
+                host: h.hostname.clone(),
+                port: (h.port != DEFAULT_SSH_PORT).then_some(h.port),
+            }
+            .format_canonical()
+        })
+        .collect();
+    Some(tokens.join(","))
 }
 
 pub fn parse_ssh_config(input: &str) -> Result<SshConfig, SshConfigError> {
@@ -253,42 +407,7 @@ pub(crate) fn validate_user(user: &str) -> Result<(), String> {
 }
 
 pub(crate) fn validate_proxy_jump(spec: &str) -> Result<(), String> {
-    if spec.eq_ignore_ascii_case("none") {
-        return Ok(());
-    }
-    if !ssh_word_safe(spec) {
-        return Err(format!("unsafe ProxyJump value `{spec}`"));
-    }
-    for hop in spec.split(',') {
-        if hop.is_empty() {
-            return Err("ProxyJump contains an empty hop".to_owned());
-        }
-        let host_port = match hop.split_once('@') {
-            Some((user, rest)) => {
-                validate_user(user)?;
-                rest
-            }
-            None => hop,
-        };
-        if let Some(rest) = host_port.strip_prefix('[') {
-            let (host, after) = rest
-                .split_once(']')
-                .ok_or_else(|| format!("unterminated IPv6 hop `{hop}`"))?;
-            validate_host(host)?;
-            if !after.is_empty() {
-                let port_str = after
-                    .strip_prefix(':')
-                    .ok_or_else(|| format!("invalid ProxyJump hop `{hop}`"))?;
-                parse_nonzero_port(port_str)?;
-            }
-        } else if let Some((host, port_str)) = host_port.rsplit_once(':') {
-            validate_host(host)?;
-            parse_nonzero_port(port_str)?;
-        } else {
-            validate_host(host_port)?;
-        }
-    }
-    Ok(())
+    parse_proxy_jump_hops(spec).map(|_| ())
 }
 
 pub(crate) fn validate_local_path(path: &Path) -> Result<(), String> {

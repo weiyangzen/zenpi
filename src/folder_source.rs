@@ -186,12 +186,21 @@ impl RemoteSpec {
 
     /// Build hardened argv via `crate::ssh::transport::build_ssh_argv` for a
     /// bounded, read-only `ls` probe using an optional `~/.ssh/config`.
+    /// Resolves `ProxyJump` hop aliases consistently with `SshTransport`.
     pub fn probe_argv_with_config(
         &self,
         path: &str,
         ssh_config: Option<&SshConfig>,
     ) -> Result<Vec<String>, FolderSourceError> {
-        let resolved = self.resolve_host(ssh_config);
+        let base_resolved = self.resolve_host(ssh_config);
+        let resolved = match ssh_config {
+            Some(cfg) => cfg
+                .resolve_jump_chain(&base_resolved)
+                .map_err(FolderSourceError::Remote)?
+                .pop()
+                .unwrap_or(base_resolved),
+            None => base_resolved,
+        };
         let opts = SshInvocationOptions {
             batch_mode: true,
             known_hosts_path: resolved.user_known_hosts_file.clone(),

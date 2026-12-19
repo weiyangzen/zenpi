@@ -8,28 +8,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tempfile::TempDir;
+use zenpi::ssh::fleet::{INFRA_HOST_EDGE_TAG, RemoteFleet, RemoteWorkerNode};
 use zenpi::ssh::known_hosts::{record_tofu_entry, sha256_fingerprint};
 use zenpi::ssh::reconnect::{
-    FixedJitter, HostReconnectMachine, ReconnectAttemptOutcome, ReconnectCoordinator,
-    ReconnectDialer, ReconnectPolicy, ReconnectState, ReconnectTarget, ZeroJitter,
+    FixedJitter, HostReconnectMachine, IsolatedReconnectDialer, ReconnectAttemptOutcome,
+    ReconnectCoordinator, ReconnectDialer, ReconnectJumpHop, ReconnectPolicy, ReconnectState,
+    ReconnectTarget, ZeroJitter,
 };
 use zenpi::ssh::recovery::{
     HeadlessResumeCommand, MAX_RING_TAIL_BYTES, RecoveryError, RecoveryExecutor, SceneRestorer,
-    SeenSequenceTracker, WorkspaceRestore,
+    SeenSequenceTracker, SequenceDecision, WorkspaceRestore,
 };
-use zenpi::ssh::transport::PresentedHostKey;
+use zenpi::ssh::transport::{
+    CommandRequest, CommandResponse, PresentedHostKey, RemoteSessionTarget, SshInvocationOptions,
+    SshRunner, SshTransport, build_host_key_fetch_request, build_remote_headless_launch,
+    build_remote_resume_request, build_ssh_argv,
+};
+use zenpi::ssh::{parse_ssh_config, resolve_host};
+use zenpi::synergy::agent_graph::{
+    AgentEdgeKind, PartitionOptions, is_host_membership_edge, is_infra_host_node_id,
+    parse_agent_graph_bytes, partition_agent_graph_with_options, to_json_bytes,
+};
 use zenpi::synergy::bento::{
     Axis, BentoLayoutSpec, FreeformLayoutSpec, FreeformNode, PageViewMode, PresetKind,
 };
 use zenpi::synergy::durable::{
-    OutputRing, PageCheckpoint, PaneCheckpoint, SceneCheckpoint, WorkspaceCheckpoint,
-    load_checkpoint, save_checkpoint,
+    GoalDaemonCheckpoint, OutputRing, PageCheckpoint, PaneCheckpoint, SceneCheckpoint,
+    WorkspaceCheckpoint, load_checkpoint, save_checkpoint,
 };
-use zenpi::synergy::{ConnectionPhase, SYNERGY_SCHEMA_VERSION, SessionRecoverySnapshot};
+use zenpi::synergy::{
+    ConnectionPhase, HostKeyDecision, RemoteSessionError, RemoteSessionPort,
+    SYNERGY_SCHEMA_VERSION, SessionRecoverySnapshot,
+};
 
 fn sample_key(seed: u8) -> PresentedHostKey {
     PresentedHostKey {
@@ -251,18 +267,8 @@ fn disconnected_or_halted_host_never_blocks_healthy_host() {
     dialer.set_host("host-b", key_b, true);
 
     let targets = vec![
-        ReconnectTarget {
-            host_id: "host-a".to_owned(),
-            hostname: "a.example".to_owned(),
-            port: 22,
-            known_hosts_path: kh.clone(),
-        },
-        ReconnectTarget {
-            host_id: "host-b".to_owned(),
-            hostname: "b.example".to_owned(),
-            port: 22,
-            known_hosts_path: kh,
-        },
+        ReconnectTarget::new("host-a", "a.example", 22, kh.clone()),
+        ReconnectTarget::new("host-b", "b.example", 22, kh),
     ];
 
     // Drop host-a silently while host-b responds to keepalives.
@@ -329,7 +335,10 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
     let mut executed_tool_calls = Vec::new();
     let mut restorer = SceneRestorer::new();
     for seq in 0..=2_u64 {
-        assert!(restorer.filter_replayed_event("agent-1", seq));
+        assert_eq!(
+            restorer.filter_replayed_event("agent-1", seq),
+            SequenceDecision::Apply
+        );
         executed_tool_calls.push(seq);
     }
 
@@ -342,12 +351,7 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
         .host_mut("worker")
         .unwrap()
         .schedule_next_retry(1_000, &mut jitter);
-    let target = ReconnectTarget {
-        host_id: "worker".to_owned(),
-        hostname: "worker.example".to_owned(),
-        port: 22,
-        known_hosts_path: kh,
-    };
+    let target = ReconnectTarget::new("worker", "worker.example", 22, kh);
     let outcome = coord.step_host_reconnect(&target, 2_000, false, &mut jitter, &mut dialer);
     assert_eq!(
         outcome,
@@ -390,7 +394,10 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
 
     // Overlapping/duplicate replay (1, 2, 3, 3, 4) -> ONLY 3 and 4 execute!
     for seq in [1_u64, 2, 3, 3, 4] {
-        if restorer.filter_replayed_event("agent-1", seq) {
+        if restorer
+            .filter_replayed_event("agent-1", seq)
+            .should_apply()
+        {
             executed_tool_calls.push(seq);
         }
     }
@@ -399,8 +406,11 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
     // Fresh unseen stream starting at seq = 0 admits 0 once, rejects duplicate 0.
     let mut fresh = SeenSequenceTracker::new();
     assert_eq!(fresh.next_from_sequence("new-agent"), 0);
-    assert!(fresh.accept_event("new-agent", 0));
-    assert!(!fresh.accept_event("new-agent", 0));
+    assert_eq!(fresh.accept_event("new-agent", 0), SequenceDecision::Apply);
+    assert_eq!(
+        fresh.accept_event("new-agent", 0),
+        SequenceDecision::Duplicate
+    );
     assert_eq!(fresh.next_from_sequence("new-agent"), 1);
 }
 
@@ -439,24 +449,9 @@ fn mitm_key_swap_and_revoked_and_unknown_keys_fail_closed_on_reconnect() {
     dialer.set_host("rev", revoked_key, true);
     dialer.set_host("unknown", sample_key(44), true);
 
-    let bastion_target = ReconnectTarget {
-        host_id: "bastion".to_owned(),
-        hostname: "bastion.example".to_owned(),
-        port: 2222,
-        known_hosts_path: kh.clone(),
-    };
-    let rev_target = ReconnectTarget {
-        host_id: "rev".to_owned(),
-        hostname: "rev.example".to_owned(),
-        port: 22,
-        known_hosts_path: kh.clone(),
-    };
-    let unknown_target = ReconnectTarget {
-        host_id: "unknown".to_owned(),
-        hostname: "unknown.example".to_owned(),
-        port: 22,
-        known_hosts_path: kh,
-    };
+    let bastion_target = ReconnectTarget::new("bastion", "bastion.example", 2222, kh.clone());
+    let rev_target = ReconnectTarget::new("rev", "rev.example", 22, kh.clone());
+    let unknown_target = ReconnectTarget::new("unknown", "unknown.example", 22, kh);
 
     // 1. Key swap -> immediate MitmAlert, establish() NEVER called.
     let res = coord.step_host_reconnect(&bastion_target, 1_100, false, &mut jitter, &mut dialer);
@@ -625,8 +620,14 @@ fn simulated_sigkill_restart_restores_checkpoint_workspace_bento_ring_tail_and_w
     );
     assert_eq!(exec.resumes[0].1, r#"{"type":"resume","from_sequence":42}"#);
     assert_eq!(exec.resumes[1].1, r#"{"type":"resume","from_sequence":10}"#);
-    assert!(!restorer.filter_replayed_event("worker-a", 41));
-    assert!(restorer.filter_replayed_event("worker-a", 42));
+    assert_eq!(
+        restorer.filter_replayed_event("worker-a", 41),
+        SequenceDecision::Duplicate
+    );
+    assert_eq!(
+        restorer.filter_replayed_event("worker-a", 42),
+        SequenceDecision::Apply
+    );
 
     // Reject corrupt / wrong-version snapshots and invalid BentoLayoutSpec fail-closed.
     let mut bad_version = loaded.to_recovery_snapshot().unwrap();
@@ -671,4 +672,820 @@ fn simulated_sigkill_restart_restores_checkpoint_workspace_bento_ring_tail_and_w
     dash.layout = BentoLayoutSpec::dashboard_default();
     let dash_plan = restorer.plan(&dash, &alive_ptys).unwrap();
     assert_eq!(dash_plan.workspace.mode, PageViewMode::Dashboard);
+}
+
+#[test]
+fn remote_headless_launch_drops_from_sequence_cli_and_pairs_with_jsonl_resume() {
+    let cfg = parse_ssh_config(
+        "Host bastion\n  HostName 203.0.113.10\n  User jump\n  Port 2200\n\
+         Host worker\n  HostName 10.200.0.5\n  User ops\n  Port 2222\n  ProxyJump bastion\n",
+    )
+    .unwrap();
+    let host = resolve_host(&cfg, "worker");
+    let opts = SshInvocationOptions {
+        known_hosts_path: Some(PathBuf::from("/tmp/zenpi_kh")),
+        ..Default::default()
+    };
+
+    // Cached session ID -> `-s <id>`, ZERO `--from-sequence` in argv, LF-JSONL resume frame paired.
+    let id_target = RemoteSessionTarget::parse("worker-alpha");
+    assert_eq!(
+        id_target,
+        RemoteSessionTarget::NameOrId("worker-alpha".to_owned())
+    );
+    let launch_id =
+        build_remote_headless_launch(&host, &opts, &id_target, Some(42), "zenpi").unwrap();
+    assert!(
+        launch_id
+            .argv
+            .iter()
+            .all(|arg| !arg.contains("--from-sequence")),
+        "argv must never include unsupported --from-sequence: {:?}",
+        launch_id.argv
+    );
+    assert!(
+        launch_id
+            .argv
+            .last()
+            .unwrap()
+            .contains("zenpi --mode headless -s worker-alpha")
+    );
+    assert_eq!(
+        launch_id.resume_jsonl.as_deref(),
+        Some("{\"type\":\"resume\",\"from_sequence\":42}\n")
+    );
+    let parsed_cmd: HeadlessResumeCommand =
+        serde_json::from_str(launch_id.resume_jsonl.as_deref().unwrap().trim()).unwrap();
+    assert_eq!(parsed_cmd, HeadlessResumeCommand::new(42));
+    assert_eq!(
+        build_remote_resume_request(42).unwrap(),
+        "{\"type\":\"resume\",\"from_sequence\":42}\n"
+    );
+
+    // Explicit journal path -> `--session <path>`, ZERO `--from-sequence`.
+    let path_target = RemoteSessionTarget::parse("/srv/sessions/run-1.jsonl");
+    assert_eq!(
+        path_target,
+        RemoteSessionTarget::Path("/srv/sessions/run-1.jsonl".to_owned())
+    );
+    let launch_path =
+        build_remote_headless_launch(&host, &opts, &path_target, Some(7), "zenpi").unwrap();
+    assert!(
+        launch_path
+            .argv
+            .iter()
+            .all(|arg| !arg.contains("--from-sequence"))
+    );
+    assert!(
+        launch_path
+            .argv
+            .last()
+            .unwrap()
+            .contains("zenpi --mode headless --session /srv/sessions/run-1.jsonl")
+    );
+    assert_eq!(
+        launch_path.resume_jsonl.as_deref(),
+        Some("{\"type\":\"resume\",\"from_sequence\":7}\n")
+    );
+
+    // Fleet builder unifies jump alias resolution and also omits `--from-sequence`.
+    let mut fleet = RemoteFleet::new(cfg);
+    fleet.register_ssh_config_hosts(0).unwrap();
+    let fleet_launch = fleet
+        .build_remote_headless_launch("worker", &opts, &id_target, Some(99), "zenpi")
+        .unwrap();
+    assert!(
+        fleet_launch
+            .argv
+            .windows(2)
+            .any(|w| w == ["-J", "jump@203.0.113.10:2200"])
+    );
+    assert!(
+        fleet_launch
+            .argv
+            .iter()
+            .all(|arg| !arg.contains("--from-sequence"))
+    );
+    assert_eq!(
+        fleet_launch.resume_jsonl.as_deref(),
+        Some("{\"type\":\"resume\",\"from_sequence\":99}\n")
+    );
+}
+
+#[test]
+fn contiguous_sequence_tracker_detects_gaps_without_advancing_watermark() {
+    let mut tracker = SeenSequenceTracker::new();
+    tracker.seed_watermark("agent-x", 7);
+
+    // Duplicates / stale replays are ignored cleanly.
+    assert_eq!(
+        tracker.accept_event("agent-x", 6),
+        SequenceDecision::Duplicate
+    );
+    assert_eq!(
+        tracker.accept_event("agent-x", 7),
+        SequenceDecision::Duplicate
+    );
+    assert_eq!(tracker.last_applied("agent-x"), Some(7));
+
+    // Discontinuous jump 7 -> 10 reports explicit Gap WITHOUT advancing past 7!
+    assert_eq!(
+        tracker.accept_event("agent-x", 10),
+        SequenceDecision::Gap {
+            expected: 8,
+            observed: 10,
+        }
+    );
+    assert_eq!(tracker.last_applied("agent-x"), Some(7));
+    assert_eq!(tracker.next_from_sequence("agent-x"), 8);
+    assert_eq!(tracker.checked_next_from_sequence("agent-x"), Some(8));
+
+    let (gap_cmd, gap_json) = SceneRestorer::resume_command_for_gap(8).unwrap();
+    assert_eq!(gap_cmd, HeadlessResumeCommand::new(8));
+    assert_eq!(gap_json, r#"{"type":"resume","from_sequence":8}"#);
+
+    // Replaying the missing suffix 8, 9, 10 advances cleanly to 10.
+    assert_eq!(tracker.accept_event("agent-x", 8), SequenceDecision::Apply);
+    assert_eq!(tracker.last_applied("agent-x"), Some(8));
+    assert_eq!(tracker.accept_event("agent-x", 9), SequenceDecision::Apply);
+    assert_eq!(tracker.last_applied("agent-x"), Some(9));
+    assert_eq!(tracker.accept_event("agent-x", 10), SequenceDecision::Apply);
+    assert_eq!(tracker.last_applied("agent-x"), Some(10));
+
+    // Re-seeing 8, 9, 10 is now a duplicate (never re-runs tools).
+    for dup in [8_u64, 9, 10] {
+        assert_eq!(
+            tracker.accept_event("agent-x", dup),
+            SequenceDecision::Duplicate
+        );
+    }
+
+    // Fresh unseen stream rejects non-zero first event as a Gap without setting watermark.
+    assert_eq!(
+        tracker.accept_event("agent-fresh", 3),
+        SequenceDecision::Gap {
+            expected: 0,
+            observed: 3,
+        }
+    );
+    assert_eq!(tracker.last_applied("agent-fresh"), None);
+    for seq in 0..=3_u64 {
+        assert_eq!(
+            tracker.accept_event("agent-fresh", seq),
+            SequenceDecision::Apply
+        );
+    }
+    assert_eq!(tracker.last_applied("agent-fresh"), Some(3));
+
+    // Authoritative snapshot advances watermark safely; u64::MAX never overflows.
+    tracker.apply_authoritative_snapshot("agent-x", 25);
+    assert_eq!(
+        tracker.accept_event("agent-x", 25),
+        SequenceDecision::Duplicate
+    );
+    assert_eq!(tracker.accept_event("agent-x", 26), SequenceDecision::Apply);
+
+    tracker.seed_watermark("agent-max", u64::MAX);
+    assert_eq!(tracker.checked_next_from_sequence("agent-max"), None);
+    assert_eq!(
+        tracker.accept_event("agent-max", u64::MAX),
+        SequenceDecision::Duplicate
+    );
+}
+
+#[test]
+fn retired_goal_checkpoint_entries_produce_zero_agent_resume_actions() {
+    let dir = TempDir::new().unwrap();
+    let cp_path = dir.path().join("durable").join("scene.json");
+
+    let mut cp = SceneCheckpoint::new(
+        "ws-main",
+        vec![WorkspaceCheckpoint {
+            workspace_id: "ws-main".to_owned(),
+            active_page_id: "pg-1".to_owned(),
+            pages: vec![PageCheckpoint {
+                page_id: "pg-1".to_owned(),
+                cwd: "/srv/repo".to_owned(),
+                layout: BentoLayoutSpec::preset_default(PresetKind::Project),
+                panes: vec![PaneCheckpoint {
+                    pane_id: "pane-0".to_owned(),
+                    pty_id: "pty-1".to_owned(),
+                    cwd: "/srv/repo".to_owned(),
+                    ring_seq: 64,
+                }],
+            }],
+        }],
+        1_700_000_000_999,
+    );
+    // Mix live headless cursors with retired legacy `goal:<target>` keys and goal_daemons.
+    cp.headless_last_sequence
+        .insert("worker-live".to_owned(), 12);
+    cp.headless_last_sequence.insert("worker-two".to_owned(), 3);
+    cp.headless_last_sequence
+        .insert("goal:build-all".to_owned(), 5);
+    cp.headless_last_sequence
+        .insert("goal:lint-fix".to_owned(), 2);
+    cp.upsert_goal_daemon(GoalDaemonCheckpoint {
+        target: "build-all".to_owned(),
+        goal_id: "g-1".to_owned(),
+        session_path: "/srv/repo/.zenpi/goal.jsonl".to_owned(),
+        status: "running".to_owned(),
+        pid: Some(1234),
+        pid_alive: false,
+        attempts_used: 5,
+        receipt_count: 5,
+        latest_receipt_status: Some("failed".to_owned()),
+        updated_at_ms: 1_700_000_000_999,
+    });
+    save_checkpoint(&cp_path, &cp).unwrap();
+
+    let loaded = load_checkpoint(&cp_path).unwrap();
+    assert_eq!(loaded.retired_goal_cursors().len(), 2);
+    assert_eq!(loaded.live_headless_cursors().len(), 2);
+
+    let restorer = SceneRestorer::new();
+    let plan = restorer
+        .plan_from_checkpoint(&loaded, None, &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let resumed_ids: Vec<(&str, u64)> = plan
+        .agent_resumes
+        .iter()
+        .map(|a| (a.agent_id.as_str(), a.from_sequence))
+        .collect();
+    assert_eq!(resumed_ids, vec![("worker-live", 13), ("worker-two", 4)]);
+    assert!(
+        plan.agent_resumes
+            .iter()
+            .all(|a| !a.agent_id.starts_with("goal:"))
+    );
+
+    // Even a raw legacy SessionRecoverySnapshot carrying `goal:*` produces zero goal resumes.
+    let mut raw_snapshot = loaded.to_recovery_snapshot().unwrap();
+    raw_snapshot
+        .headless_sequences
+        .insert("goal:legacy-target".to_owned(), 9);
+    let raw_plan = restorer.plan(&raw_snapshot, &BTreeSet::new()).unwrap();
+    assert_eq!(raw_plan.agent_resumes.len(), 2);
+    assert!(
+        raw_plan
+            .agent_resumes
+            .iter()
+            .all(|a| !a.agent_id.starts_with("goal:"))
+    );
+}
+
+struct BlockingIsolatedDialer {
+    stalled_entered: Mutex<bool>,
+    stalled_entered_cv: Condvar,
+    release_stalled: Mutex<bool>,
+    release_stalled_cv: Condvar,
+    healthy_key: PresentedHostKey,
+    stalled_key: PresentedHostKey,
+    stalled_establish_calls: Mutex<usize>,
+}
+
+impl BlockingIsolatedDialer {
+    fn new(healthy_key: PresentedHostKey, stalled_key: PresentedHostKey) -> Self {
+        Self {
+            stalled_entered: Mutex::new(false),
+            stalled_entered_cv: Condvar::new(),
+            release_stalled: Mutex::new(false),
+            release_stalled_cv: Condvar::new(),
+            healthy_key,
+            stalled_key,
+            stalled_establish_calls: Mutex::new(0),
+        }
+    }
+
+    fn wait_stalled_entered(&self) {
+        let guard = self.stalled_entered.lock().unwrap();
+        let (guard, _) = self
+            .stalled_entered_cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |entered| !*entered)
+            .unwrap();
+        assert!(*guard, "stalled worker never entered dial");
+    }
+
+    fn release_stalled(&self) {
+        let mut released = self.release_stalled.lock().unwrap();
+        *released = true;
+        self.release_stalled_cv.notify_all();
+    }
+}
+
+impl IsolatedReconnectDialer for BlockingIsolatedDialer {
+    fn fetch_host_key(&self, target: &ReconnectTarget) -> Result<PresentedHostKey, String> {
+        if target.host_id == "stalled-vpn" {
+            {
+                let mut entered = self.stalled_entered.lock().unwrap();
+                *entered = true;
+                self.stalled_entered_cv.notify_all();
+            }
+            let guard = self.release_stalled.lock().unwrap();
+            let _ = self
+                .release_stalled_cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .unwrap();
+            return Ok(self.stalled_key.clone());
+        }
+        Ok(self.healthy_key.clone())
+    }
+
+    fn establish(&self, target: &ReconnectTarget) -> Result<(), String> {
+        if target.host_id == "stalled-vpn" {
+            *self.stalled_establish_calls.lock().unwrap() += 1;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn per_host_slow_dial_isolation_never_delays_healthy_host_reconnects() {
+    let dir = TempDir::new().unwrap();
+    let healthy_key = sample_key(12);
+    let pinned_stalled_key = sample_key(34);
+    let evil_stalled_key = sample_key(99);
+    let kh = pin_host(&dir, "healthy.example", 22, &healthy_key);
+    record_tofu_entry(
+        &kh,
+        "vpn.example",
+        22,
+        &pinned_stalled_key.key_type,
+        &pinned_stalled_key.key_blob,
+    )
+    .unwrap();
+
+    let mut coord = ReconnectCoordinator::new();
+    coord.register_host("stalled-vpn", ReconnectPolicy::default(), 0);
+    coord.register_host("healthy-box", ReconnectPolicy::default(), 0);
+    let mut jitter = ZeroJitter;
+    for id in ["stalled-vpn", "healthy-box"] {
+        coord.host_mut(id).unwrap().on_connected(0).unwrap();
+        coord.host_mut(id).unwrap().on_disconnect(100, "drop");
+        coord
+            .host_mut(id)
+            .unwrap()
+            .schedule_next_retry(100, &mut jitter);
+    }
+
+    let targets = vec![
+        ReconnectTarget::new("stalled-vpn", "vpn.example", 22, kh.clone()),
+        ReconnectTarget::new("healthy-box", "healthy.example", 22, kh),
+    ];
+    let dialer = Arc::new(BlockingIsolatedDialer::new(
+        healthy_key.clone(),
+        evil_stalled_key,
+    ));
+
+    // Dispatch returns immediately without blocking on stalled-vpn.
+    let started = Instant::now();
+    let dispatched = coord.dispatch_all_due(&targets, 1_100, dialer.clone());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "dispatch_all_due must be non-blocking"
+    );
+    assert_eq!(
+        dispatched,
+        vec![
+            (
+                "stalled-vpn".to_owned(),
+                ReconnectAttemptOutcome::InProgress { attempt: 1 }
+            ),
+            (
+                "healthy-box".to_owned(),
+                ReconnectAttemptOutcome::InProgress { attempt: 1 }
+            ),
+        ]
+    );
+
+    // Wait until stalled-vpn is confirmed blocked inside its dial.
+    dialer.wait_stalled_entered();
+
+    // Poll until healthy-box completes WHILE stalled-vpn remains blocked!
+    let mut healthy_done = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && healthy_done.is_none() {
+        for (id, outcome) in coord.poll_completed(1_150, &mut jitter) {
+            if id == "healthy-box" {
+                healthy_done = Some(outcome);
+            }
+        }
+        if healthy_done.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(
+        healthy_done,
+        Some(ReconnectAttemptOutcome::Connected {
+            attempt: 1,
+            fingerprint_sha256: sha256_fingerprint(&healthy_key.key_blob),
+        })
+    );
+    assert_eq!(
+        coord.host("healthy-box").unwrap().state(),
+        &ReconnectState::Healthy
+    );
+    assert!(coord.is_in_flight("stalled-vpn"));
+
+    // Even a SECOND disconnect + reconnect on healthy-box finishes while stalled-vpn is stuck.
+    coord
+        .host_mut("healthy-box")
+        .unwrap()
+        .on_disconnect(2_000, "blip");
+    coord
+        .host_mut("healthy-box")
+        .unwrap()
+        .schedule_next_retry(2_000, &mut jitter);
+    let second = coord.dispatch_all_due(&targets, 3_000, dialer.clone());
+    assert_eq!(
+        second[0],
+        (
+            "stalled-vpn".to_owned(),
+            ReconnectAttemptOutcome::InProgress { attempt: 1 }
+        )
+    );
+    assert_eq!(
+        second[1],
+        (
+            "healthy-box".to_owned(),
+            ReconnectAttemptOutcome::InProgress { attempt: 1 }
+        )
+    );
+    let mut healthy_second = None;
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline2 && healthy_second.is_none() {
+        for (id, outcome) in coord.poll_completed(3_050, &mut jitter) {
+            if id == "healthy-box" {
+                healthy_second = Some(outcome);
+            }
+        }
+        if healthy_second.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(matches!(
+        healthy_second,
+        Some(ReconnectAttemptOutcome::Connected { .. })
+    ));
+
+    // Release stalled-vpn -> its swapped key triggers fail-closed HaltedMitm without establish()!
+    dialer.release_stalled();
+    let mut stalled_done = None;
+    let deadline3 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline3 && stalled_done.is_none() {
+        for (id, outcome) in coord.poll_completed(4_000, &mut jitter) {
+            if id == "stalled-vpn" {
+                stalled_done = Some(outcome);
+            }
+        }
+        if stalled_done.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(matches!(
+        stalled_done,
+        Some(ReconnectAttemptOutcome::HaltedMitm { challenge }) if challenge.is_mismatch
+    ));
+    assert_eq!(*dialer.stalled_establish_calls.lock().unwrap(), 0);
+    assert_eq!(coord.in_flight_count(), 0);
+}
+
+#[derive(Default)]
+struct JumpMockRunner {
+    keys_by_host_port: BTreeMap<(String, u16), PresentedHostKey>,
+    fetched_hops: Vec<(String, u16, Option<String>)>,
+    commands: Vec<CommandRequest>,
+}
+
+impl SshRunner for JumpMockRunner {
+    fn run(&mut self, request: &CommandRequest) -> Result<CommandResponse, RemoteSessionError> {
+        self.commands.push(request.clone());
+        Ok(CommandResponse {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn fetch_host_key(
+        &mut self,
+        host: &zenpi::ssh::ResolvedHost,
+    ) -> Result<PresentedHostKey, RemoteSessionError> {
+        self.fetched_hops
+            .push((host.hostname.clone(), host.port, host.proxy_jump.clone()));
+        self.keys_by_host_port
+            .get(&(host.hostname.clone(), host.port))
+            .cloned()
+            .ok_or_else(|| {
+                RemoteSessionError::Transport(format!("missing key for {}", host.hostname))
+            })
+    }
+
+    fn read_sftp_file(
+        &mut self,
+        _sftp_argv: &[String],
+        _remote_path: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, RemoteSessionError> {
+        Ok(Vec::new())
+    }
+}
+
+struct JumpReconnectDialer {
+    jump_key: PresentedHostKey,
+    target_key: PresentedHostKey,
+    jump_fetches: usize,
+    target_fetches: usize,
+    establishes: usize,
+}
+
+impl ReconnectDialer for JumpReconnectDialer {
+    fn fetch_host_key(&mut self, _host_id: &str) -> Result<PresentedHostKey, String> {
+        self.target_fetches += 1;
+        Ok(self.target_key.clone())
+    }
+
+    fn fetch_jump_host_key(
+        &mut self,
+        _host_id: &str,
+        _hop: &ReconnectJumpHop,
+    ) -> Result<PresentedHostKey, String> {
+        self.jump_fetches += 1;
+        Ok(self.jump_key.clone())
+    }
+
+    fn establish(&mut self, _host_id: &str) -> Result<(), String> {
+        self.establishes += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn proxy_jump_host_key_verification_consistency_and_mitm_rejection_on_reconnect() {
+    let dir = TempDir::new().unwrap();
+    let bastion_key = sample_key(20);
+    let private_key = sample_key(30);
+    let evil_key = sample_key(99);
+    let kh = pin_host(&dir, "203.0.113.10", 2200, &bastion_key);
+
+    let cfg = parse_ssh_config(
+        "Host bastion\n  HostName 203.0.113.10\n  User jump\n  Port 2200\n\
+         Host private-worker\n  HostName 10.200.0.5\n  User deploy\n  Port 2222\n  ProxyJump bastion\n",
+    )
+    .unwrap();
+    let resolved = resolve_host(&cfg, "private-worker");
+    let chain = cfg.resolve_jump_chain(&resolved).unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].hostname, "203.0.113.10");
+    assert_eq!(chain[0].port, 2200);
+    assert_eq!(chain[0].proxy_jump, None);
+    assert_eq!(chain[1].hostname, "10.200.0.5");
+    assert_eq!(chain[1].port, 2222);
+    assert_eq!(
+        chain[1].proxy_jump.as_deref(),
+        Some("jump@203.0.113.10:2200")
+    );
+
+    // Direct hop fetches via local ssh-keyscan; jumped target fetches THROUGH bastion ssh!
+    let bastion_fetch = build_host_key_fetch_request(&chain[0], Some(&kh)).unwrap();
+    assert_eq!(bastion_fetch.program, "ssh-keyscan");
+    assert!(bastion_fetch.args.windows(2).any(|w| w == ["-p", "2200"]));
+    assert_eq!(bastion_fetch.args.last().unwrap(), "203.0.113.10");
+
+    let private_fetch = build_host_key_fetch_request(&chain[1], Some(&kh)).unwrap();
+    assert_eq!(private_fetch.program, "ssh");
+    assert!(
+        private_fetch
+            .args
+            .windows(2)
+            .any(|w| w == ["-o", "StrictHostKeyChecking=yes"])
+    );
+    assert!(private_fetch.args.windows(2).any(|w| w == ["-p", "2200"]));
+    assert!(private_fetch.args.contains(&"jump@203.0.113.10".to_owned()));
+    assert!(
+        private_fetch
+            .args
+            .last()
+            .unwrap()
+            .contains("ssh-keyscan -T 10 -p 2222 -- 10.200.0.5")
+    );
+
+    // Final SSH connection argv matches the exact same canonical `-J` hop.
+    let conn_argv = build_ssh_argv(&chain[1], &SshInvocationOptions::default(), None).unwrap();
+    assert!(
+        conn_argv
+            .windows(2)
+            .any(|w| w == ["-J", "jump@203.0.113.10:2200"])
+    );
+
+    // SshTransport verifies bastion first (already pinned) then prompts TOFU for private-worker.
+    let mut runner = JumpMockRunner::default();
+    runner
+        .keys_by_host_port
+        .insert(("203.0.113.10".to_owned(), 2200), bastion_key.clone());
+    runner
+        .keys_by_host_port
+        .insert(("10.200.0.5".to_owned(), 2222), private_key.clone());
+    let mut transport = SshTransport::new(cfg.clone(), kh.clone(), Box::new(runner));
+    assert_eq!(
+        transport.connect("private-worker").unwrap(),
+        ConnectionPhase::HostKeyPrompt
+    );
+    let challenge = transport.pending_host_key().unwrap();
+    assert_eq!(challenge.host, "10.200.0.5");
+    assert_eq!(challenge.port, 2222);
+    assert!(!challenge.is_mismatch);
+    transport
+        .resolve_host_key(&challenge, HostKeyDecision::TrustAndSave)
+        .unwrap();
+    assert_eq!(transport.phase(), ConnectionPhase::Connected);
+
+    // Fleet reconnect targets automatically include the resolved ProxyJump hop!
+    let mut fleet = RemoteFleet::new(cfg);
+    fleet.register_ssh_config_hosts(0).unwrap();
+    let targets = fleet.build_reconnect_targets(&kh);
+    let priv_target = targets
+        .iter()
+        .find(|t| t.host_id == "private-worker")
+        .unwrap()
+        .clone();
+    assert_eq!(priv_target.proxy_jump_hops.len(), 1);
+    assert_eq!(priv_target.proxy_jump_hops[0].hostname, "203.0.113.10");
+    assert_eq!(priv_target.proxy_jump_hops[0].port, 2200);
+
+    // MITM on jump hop halts IMMEDIATELY without probing private target or calling establish().
+    let mut coord = ReconnectCoordinator::new();
+    coord.register_host("private-worker", ReconnectPolicy::default(), 0);
+    let mut jitter = ZeroJitter;
+    coord
+        .host_mut("private-worker")
+        .unwrap()
+        .on_connected(0)
+        .unwrap();
+    coord
+        .host_mut("private-worker")
+        .unwrap()
+        .on_disconnect(100, "drop");
+    coord
+        .host_mut("private-worker")
+        .unwrap()
+        .schedule_next_retry(100, &mut jitter);
+    let mut bad_jump_dialer = JumpReconnectDialer {
+        jump_key: evil_key.clone(),
+        target_key: private_key.clone(),
+        jump_fetches: 0,
+        target_fetches: 0,
+        establishes: 0,
+    };
+    let jump_mitm = coord.step_host_reconnect(
+        &priv_target,
+        1_100,
+        false,
+        &mut jitter,
+        &mut bad_jump_dialer,
+    );
+    assert!(matches!(
+        jump_mitm,
+        ReconnectAttemptOutcome::HaltedMitm { challenge }
+            if challenge.host == "203.0.113.10" && challenge.port == 2200 && challenge.is_mismatch
+    ));
+    assert_eq!(bad_jump_dialer.jump_fetches, 1);
+    assert_eq!(bad_jump_dialer.target_fetches, 0);
+    assert_eq!(bad_jump_dialer.establishes, 0);
+
+    // MITM on private target (with valid bastion) also halts fail-closed without establish().
+    let mut coord2 = ReconnectCoordinator::new();
+    coord2.register_host("private-worker", ReconnectPolicy::default(), 0);
+    coord2
+        .host_mut("private-worker")
+        .unwrap()
+        .on_connected(0)
+        .unwrap();
+    coord2
+        .host_mut("private-worker")
+        .unwrap()
+        .on_disconnect(100, "drop");
+    coord2
+        .host_mut("private-worker")
+        .unwrap()
+        .schedule_next_retry(100, &mut jitter);
+    let mut bad_target_dialer = JumpReconnectDialer {
+        jump_key: bastion_key,
+        target_key: evil_key,
+        jump_fetches: 0,
+        target_fetches: 0,
+        establishes: 0,
+    };
+    let target_mitm = coord2.step_host_reconnect(
+        &priv_target,
+        1_100,
+        false,
+        &mut jitter,
+        &mut bad_target_dialer,
+    );
+    assert!(matches!(
+        target_mitm,
+        ReconnectAttemptOutcome::HaltedMitm { challenge }
+            if challenge.host == "10.200.0.5" && challenge.port == 2222 && challenge.is_mismatch
+    ));
+    assert_eq!(bad_target_dialer.jump_fetches, 1);
+    assert_eq!(bad_target_dialer.target_fetches, 1);
+    assert_eq!(bad_target_dialer.establishes, 0);
+}
+
+#[test]
+fn remote_fleet_separates_logical_agent_dag_from_infrastructural_host_edges() {
+    let cfg = parse_ssh_config("Host gpu-01\n  HostName 10.0.5.10\n  User ops\n").unwrap();
+    let mut fleet = RemoteFleet::new(cfg);
+    fleet.register_ssh_config_hosts(0).unwrap();
+    fleet.record_connected("gpu-01", Some(9), 100).unwrap();
+
+    // Two unrelated independent agents + one logical parent-child pair ALL on gpu-01.
+    fleet
+        .upsert_worker(
+            RemoteWorkerNode::independent("solo-a", "gpu-01")
+                .with_cwd("/srv/a")
+                .with_from_sequence(10),
+        )
+        .unwrap();
+    fleet
+        .upsert_worker(RemoteWorkerNode::independent("solo-b", "gpu-01").with_cwd("/srv/b"))
+        .unwrap();
+    fleet
+        .upsert_worker(RemoteWorkerNode::independent("lead", "gpu-01").with_cwd("/srv/team"))
+        .unwrap();
+    fleet
+        .upsert_worker(
+            RemoteWorkerNode::spawned("child", "gpu-01", "lead")
+                .with_edge_kind(AgentEdgeKind::Spawn)
+                .with_cwd("/srv/team"),
+        )
+        .unwrap();
+
+    // Full wire graph preserves `ssh-host:gpu-01` anchor and tagged infra edges.
+    let wire = fleet.to_agent_graph_snapshot("/proj", 500);
+    let roundtrip = parse_agent_graph_bytes(&to_json_bytes(&wire).unwrap()).unwrap();
+    assert_eq!(roundtrip, wire);
+    assert!(wire.agents.iter().any(|a| is_infra_host_node_id(&a.id)));
+    let infra_edges: Vec<_> = wire
+        .edges
+        .iter()
+        .filter(|e| is_host_membership_edge(e))
+        .collect();
+    assert_eq!(infra_edges.len(), 4);
+    assert!(
+        infra_edges
+            .iter()
+            .all(|e| e.label.starts_with(INFRA_HOST_EDGE_TAG))
+    );
+    assert!(
+        wire.edges
+            .iter()
+            .any(|e| e.from == "lead" && e.to == "child" && !is_host_membership_edge(e))
+    );
+
+    // Logical partitioning separates unrelated agents on the same SSH host!
+    let logical = fleet.partition_logical_agent_graph("/proj", 500);
+    let via_options = partition_agent_graph_with_options(&wire, &PartitionOptions::logical_only());
+    assert_eq!(logical, via_options);
+
+    let card_ids: BTreeSet<&str> = logical
+        .independent_cards
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(card_ids, BTreeSet::from(["solo-a", "solo-b"]));
+    assert!(
+        logical
+            .independent_cards
+            .iter()
+            .all(|c| c.host == "gpu-01" && !is_infra_host_node_id(&c.id))
+    );
+
+    // Only the real logical `lead -> child` relationship forms a DAG cluster.
+    assert_eq!(logical.dag_clusters.len(), 1);
+    let cluster_ids: BTreeSet<&str> = logical.dag_clusters[0]
+        .nodes
+        .iter()
+        .map(|n| n.agent.id.as_str())
+        .collect();
+    assert_eq!(cluster_ids, BTreeSet::from(["lead", "child"]));
+    assert_eq!(logical.dag_clusters[0].edges.len(), 1);
+    assert_eq!(logical.dag_clusters[0].edges[0].edge.from, "lead");
+    assert_eq!(logical.dag_clusters[0].edges[0].edge.to, "child");
+
+    // Logical-only snapshot drops ssh-host:* nodes and host-membership edges.
+    let logical_snap = fleet.to_logical_agent_graph_snapshot("/proj", 500);
+    assert!(
+        logical_snap
+            .agents
+            .iter()
+            .all(|a| !is_infra_host_node_id(&a.id))
+    );
+    assert!(
+        logical_snap
+            .edges
+            .iter()
+            .all(|e| !is_host_membership_edge(e))
+    );
 }

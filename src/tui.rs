@@ -91,9 +91,6 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// cadence. Collection still runs on the single-slot worker so it never
 /// competes with interactive input.
 pub const RESOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-/// The LAN topology changes slowly and a scan touches the network, so it
-/// refreshes far less often than the local host monitor (ZS1-158).
-pub const LAN_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 const MIN_LOOP_INTERVAL: Duration = Duration::from_millis(1);
 const FOOTER_NOTICE_TTL: Duration = Duration::from_secs(4);
 const COPY_NOTICE_TTL: Duration = Duration::from_secs(5);
@@ -2690,17 +2687,6 @@ pub struct TuiState {
     /// rendering only reads this small value and therefore never walks disk.
     resource_snapshot: Option<crate::resources::ResourceSnapshot>,
     resource_status: ResourcePaneStatus,
-    /// Last bounded LAN snapshot (ZS1-158). Global rather than per-project
-    /// because the local subnet does not depend on the active workspace.
-    lan_snapshot: Option<crate::net_probe::LanSnapshot>,
-    /// Selected block row in the Resources pane when no block is open.
-    resource_block_index: usize,
-    /// Block whose detail table is currently open, if any.
-    resource_open_block: Option<crate::net_probe::DeviceClass>,
-    /// Last bounded LAN headless cluster projection (ZS1-160). The local
-    /// control plane owns dispatch and aggregation; rendering only reads this
-    /// small, credential-free value.
-    cluster_snapshot: Option<crate::cluster::ClusterSnapshot>,
     /// Last valid Blueprint/Goal projection. Collection and store validation
     /// happen on a dedicated bounded worker in the production host.
     gantt_snapshot: Option<GanttPaneSnapshot>,
@@ -2903,10 +2889,6 @@ impl TuiState {
             layout_resets: BTreeSet::new(),
             resource_snapshot: None,
             resource_status: ResourcePaneStatus::Idle,
-            lan_snapshot: None,
-            resource_block_index: 0,
-            resource_open_block: None,
-            cluster_snapshot: None,
             gantt_snapshot: None,
             gantt_status: GanttPaneStatus::Idle,
             terminal_snapshot: "No local shell result".into(),
@@ -4687,103 +4669,6 @@ impl TuiState {
         self.resource_snapshot.as_ref()
     }
 
-    /// Publish a completed LAN scan for the Resources pane block list.
-    pub fn set_lan_snapshot(&mut self, snapshot: crate::net_probe::LanSnapshot) {
-        if snapshot.blocks.is_empty() {
-            self.resource_block_index = 0;
-        } else {
-            self.resource_block_index = self.resource_block_index.min(snapshot.blocks.len() - 1);
-        }
-        self.lan_snapshot = Some(snapshot);
-        self.dirty = true;
-    }
-
-    pub fn lan_snapshot(&self) -> Option<&crate::net_probe::LanSnapshot> {
-        self.lan_snapshot.as_ref()
-    }
-
-    pub fn resource_block_count(&self) -> usize {
-        self.lan_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.blocks.len())
-            .unwrap_or(0)
-    }
-
-    /// Move the block selection, wrapping at both ends so the list is always
-    /// reachable from the keyboard.
-    pub fn move_resource_block(&mut self, delta: isize) {
-        let count = self.resource_block_count();
-        if count == 0 {
-            self.resource_block_index = 0;
-            return;
-        }
-        let current = self.resource_block_index as isize;
-        let next = (current + delta).rem_euclid(count as isize);
-        self.resource_block_index = next as usize;
-        self.dirty = true;
-    }
-
-    /// Open the selected block's detail table. Returns a redraw either way.
-    pub fn activate_resource_block(&mut self) -> TuiAction {
-        let Some(snapshot) = self.lan_snapshot.as_ref() else {
-            return TuiAction::Redraw;
-        };
-        if let Some(block) = snapshot.blocks.get(self.resource_block_index) {
-            self.resource_open_block = Some(block.class);
-        }
-        self.dirty = true;
-        TuiAction::Redraw
-    }
-
-    pub fn open_resource_block(&mut self, class: crate::net_probe::DeviceClass) {
-        self.resource_open_block = Some(class);
-        self.dirty = true;
-    }
-
-    pub fn close_resource_block(&mut self) {
-        self.resource_open_block = None;
-        self.dirty = true;
-    }
-
-    /// Publish a completed cluster projection (ZS1-160). The projection never
-    /// carries credentials; it is a read-only aggregation for the Resources
-    /// pane.
-    pub fn set_cluster_snapshot(&mut self, snapshot: crate::cluster::ClusterSnapshot) {
-        self.cluster_snapshot = Some(snapshot);
-        self.dirty = true;
-    }
-
-    pub fn cluster_snapshot(&self) -> Option<&crate::cluster::ClusterSnapshot> {
-        self.cluster_snapshot.as_ref()
-    }
-
-    /// Drop the cluster projection (e.g. after authorization is withdrawn).
-    pub fn clear_cluster_snapshot(&mut self) {
-        self.cluster_snapshot = None;
-        self.dirty = true;
-    }
-
-    /// Number of hosts currently running at least one worker.
-    pub fn cluster_active_hosts(&self) -> usize {
-        self.cluster_snapshot
-            .as_ref()
-            .map(|snapshot| {
-                snapshot
-                    .hosts
-                    .iter()
-                    .filter(|host| host.worker_count > 0)
-                    .count()
-            })
-            .unwrap_or(0)
-    }
-
-    pub fn cluster_running_workers(&self) -> usize {
-        self.cluster_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.running_workers)
-            .unwrap_or(0)
-    }
-
     /// Publish the active conversation's context usage so the resource monitor
     /// can show the opencode-style `context` column. Either side may be absent
     /// independently; the pane then reports `context unavailable`.
@@ -5561,11 +5446,11 @@ impl TuiState {
         }
     }
 
-    /// Keys owned by the Resources hot zone (ZS1-177): block selection,
-    /// drill-down and leaving to the explicit no-hot-zone state.
+    /// Keys owned by the Resources hot zone (ZS1-177): scrolling, zoom overlay
+    /// and leaving to the explicit no-hot-zone state.
     fn resources_zone_key(&mut self, key: KeyEvent) -> bool {
         // Modified keys belong to the global layer. Without this, Ctrl-Up moves
-        // the resource block while Ctrl-Up in every other pane moves focus --
+        // the resource scroll while Ctrl-Up in every other pane moves focus --
         // one chord meaning two things depending on which pane happens to be
         // hot. The same guard `handle_key` applies to the prompt chords.
         if !key.modifiers.is_empty() {
@@ -5573,23 +5458,28 @@ impl TuiState {
         }
         match key.code {
             KeyCode::Char('z') => self.open_resources_zoom(),
-            KeyCode::Up => self.move_resource_block(-1),
-            KeyCode::Down => self.move_resource_block(1),
-            KeyCode::PageUp => self.move_resource_block(-8),
-            KeyCode::PageDown => self.move_resource_block(8),
-            KeyCode::Enter => {
-                let _ = self.activate_resource_block();
-                self.dirty = true;
+            KeyCode::Up => {
+                let scroll = self.pane_scroll.entry(PaneId::Resources).or_insert(0);
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let scroll = self.pane_scroll.entry(PaneId::Resources).or_insert(0);
+                *scroll = scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                let scroll = self.pane_scroll.entry(PaneId::Resources).or_insert(0);
+                *scroll = scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                let scroll = self.pane_scroll.entry(PaneId::Resources).or_insert(0);
+                *scroll = scroll.saturating_add(8);
             }
             KeyCode::Esc => {
-                if self.resource_open_block.is_some() {
-                    self.close_resource_block();
-                } else {
-                    self.set_hot_zone(HotZone::None);
-                }
+                self.set_hot_zone(HotZone::None);
             }
             _ => return false,
         }
+        self.dirty = true;
         true
     }
 
@@ -7846,29 +7736,10 @@ impl TuiState {
                         return TuiAction::Redraw;
                     }
                 }
-                if pane.id == PaneId::Resources {
-                    // A double click enlarges the pane into the worker/stdio
-                    // overlay; a single click keeps block selection.
-                    if double_click {
-                        self.open_resources_zoom();
-                        return TuiAction::Redraw;
-                    }
-                    // Clicking a block row enters its detail table; clicking
-                    // again closes it. Content line 0 is the LAN header, so the
-                    // first block row is two cells below the pane's top border.
-                    if self.resource_open_block.is_some() {
-                        self.close_resource_block();
-                        return TuiAction::Redraw;
-                    }
-                    let scroll =
-                        usize::from(*self.pane_scroll.get(&PaneId::Resources).unwrap_or(&0));
-                    let row = usize::from(mouse.row.saturating_sub(pane.rect.y.saturating_add(2)))
-                        + scroll;
-                    if row < self.resource_block_count() {
-                        self.resource_block_index = row;
-                        self.activate_resource_block();
-                        return TuiAction::Redraw;
-                    }
+                if pane.id == PaneId::Resources && double_click {
+                    // A double click enlarges the pane into the worker/stdio overlay.
+                    self.open_resources_zoom();
+                    return TuiAction::Redraw;
                 }
             }
         }
@@ -8762,33 +8633,6 @@ impl TuiState {
                     self.visible_line_boundary(true)
                 };
                 self.preferred_column = None;
-            }
-            KeyCode::Up
-                if self.input.is_empty()
-                    && self.workspace_layout.focused == Some(PaneId::Resources) =>
-            {
-                self.move_resource_block(-1);
-                return TuiAction::Redraw;
-            }
-            KeyCode::Down
-                if self.input.is_empty()
-                    && self.workspace_layout.focused == Some(PaneId::Resources) =>
-            {
-                self.move_resource_block(1);
-                return TuiAction::Redraw;
-            }
-            KeyCode::Enter
-                if self.input.is_empty()
-                    && self.workspace_layout.focused == Some(PaneId::Resources) =>
-            {
-                return self.activate_resource_block();
-            }
-            KeyCode::Esc
-                if self.workspace_layout.focused == Some(PaneId::Resources)
-                    && self.resource_open_block.is_some() =>
-            {
-                self.close_resource_block();
-                return TuiAction::Redraw;
             }
             KeyCode::Up
                 if self.input.is_empty()
@@ -10889,124 +10733,6 @@ impl TuiState {
         content
     }
 
-    /// Bounded LAN section (ZS1-158/159): either the class block list or, when
-    /// a block is open, that block's per-host detail table.
-    fn resource_lan_content(&self) -> Option<String> {
-        let snapshot = self.lan_snapshot.as_ref()?;
-        let cidr = short_cidr(&snapshot.local_ip);
-        if snapshot.hosts.is_empty() {
-            return Some(format!("LAN {cidr}  无存活主机"));
-        }
-        if let Some(class) = self.resource_open_block {
-            let Some(block) = snapshot.block(class) else {
-                return Some(format!("LAN {cidr}  块已消失（Esc 返回）"));
-            };
-            let mut lines = vec![
-                format!(
-                    "LAN {cidr}  {}  共 {} 台  [Esc 返回]",
-                    block.title,
-                    block.count()
-                ),
-                "  IP              MAC                厂商       主机/OS            端口                    资源".into(),
-            ];
-            for index in &block.host_indices {
-                let host = &snapshot.hosts[*index];
-                let mac = host.mac.as_deref().unwrap_or("-");
-                let vendor = host.vendor.as_deref().unwrap_or("-");
-                let name = host.hostname.as_deref().unwrap_or("-");
-                let os = host
-                    .resources
-                    .as_ref()
-                    .and_then(|resources| resources.os.clone())
-                    .unwrap_or_else(|| "-".into());
-                let ports = host
-                    .open_ports
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let resource = format_host_resources(host.resources.as_ref());
-                lines.push(format!(
-                    "  {:<15} {:<19} {:<10} {:<16} {:<22} {resource}",
-                    host.ip,
-                    truncate_cells(mac, 19),
-                    truncate_cells(vendor, 10),
-                    truncate_cells(&format!("{name}/{os}"), 16),
-                    truncate_cells(&ports, 22),
-                ));
-            }
-            if snapshot.truncated {
-                lines.push("  (truncated)".into());
-            }
-            return Some(lines.join("\n"));
-        }
-        let mut lines = vec![format!(
-            "LAN {cidr}  共 {} 台  (↑↓ 选择, Enter 进入)",
-            snapshot.hosts.len()
-        )];
-        for (index, block) in snapshot.blocks.iter().enumerate() {
-            let marker = if index == self.resource_block_index {
-                '▶'
-            } else {
-                ' '
-            };
-            lines.push(format!("{marker} {}", block.title));
-        }
-        if snapshot.truncated {
-            lines.push("  (truncated)".into());
-        }
-        Some(lines.join("\n"))
-    }
-
-    /// Bounded cluster section (ZS1-160): aggregate worker/host counts plus one
-    /// line per admitted host. It is credential-free by construction.
-    fn cluster_pane_content(&self) -> Option<String> {
-        let snapshot = self.cluster_snapshot.as_ref()?;
-        let mut lines = vec![format!(
-            "Cluster {} host(s) authorized {}  workers {} run / {} reclaimed / {} failed",
-            snapshot.hosts.len(),
-            snapshot.authorized_hosts,
-            snapshot.running_workers,
-            snapshot.reclaimed_workers,
-            snapshot.failed_workers,
-        )];
-        const MAX_CLUSTER_ROWS: usize = 12;
-        for host in snapshot.hosts.iter().take(MAX_CLUSTER_ROWS) {
-            let name = host
-                .hostname
-                .clone()
-                .unwrap_or_else(|| host.class.label().to_owned());
-            let auth = if host.authorized { "auth" } else { "     " };
-            let cred = if host.has_credentials {
-                "cred"
-            } else {
-                "     "
-            };
-            let gpu = if host.gpus > 0 {
-                format!(" gpu{}", host.gpus)
-            } else {
-                String::new()
-            };
-            lines.push(format!(
-                "  {:<15} {:<12} {auth} {cred} cpu {:>3}/{:<3} mem {:>5}/{:<5}{gpu} w{}",
-                host.ip,
-                truncate_cells(&name, 12),
-                host.available_cpu_slots,
-                host.logical_cpus,
-                format_byte_count(host.available_memory_bytes),
-                format_byte_count(host.memory_total_bytes),
-                host.worker_count,
-            ));
-        }
-        if snapshot.hosts.len() > MAX_CLUSTER_ROWS {
-            lines.push(format!(
-                "  ... {} more host(s)",
-                snapshot.hosts.len() - MAX_CLUSTER_ROWS
-            ));
-        }
-        Some(lines.join("\n"))
-    }
-
     /// Whether the enlarged Resources overlay owns the keyboard.
     pub fn resources_zoom_open(&self) -> bool {
         self.resources_zoom.is_some()
@@ -11513,23 +11239,13 @@ impl TuiState {
     }
 
     fn resource_pane_content(&self) -> String {
-        let lan = self.resource_lan_content();
-        let cluster = self.cluster_pane_content();
         let Some(snapshot) = self.resource_snapshot.as_ref() else {
-            let base = match (&self.resource_status, lan) {
-                (_, Some(lan)) => lan,
-                (ResourcePaneStatus::Idle, None) => "Waiting for workspace snapshot".into(),
-                (ResourcePaneStatus::Collecting, None) => "Collecting workspace snapshot...".into(),
-                (ResourcePaneStatus::Failed(error), None) => format!("Snapshot failed\n{error}"),
-                (ResourcePaneStatus::Ready, None) => "Workspace snapshot unavailable".into(),
+            return match &self.resource_status {
+                ResourcePaneStatus::Idle => "Waiting for workspace snapshot".into(),
+                ResourcePaneStatus::Collecting => "Collecting workspace snapshot...".into(),
+                ResourcePaneStatus::Failed(error) => format!("Snapshot failed\n{error}"),
+                ResourcePaneStatus::Ready => "Workspace snapshot unavailable".into(),
             };
-            let mut output = String::new();
-            if let Some(cluster) = cluster {
-                output.push_str(&cluster);
-                output.push_str("\n\n");
-            }
-            output.push_str(&base);
-            return output;
         };
         let workspace = &snapshot.workspace;
         let memory = snapshot
@@ -11621,17 +11337,7 @@ impl TuiState {
             ResourcePaneStatus::Failed(error) => lines.push(format!("refresh failed: {error}")),
             ResourcePaneStatus::Idle | ResourcePaneStatus::Ready => {}
         }
-        let mut output = String::new();
-        if let Some(cluster) = cluster {
-            output.push_str(&cluster);
-            output.push_str("\n\n");
-        }
-        if let Some(lan) = lan {
-            output.push_str(&lan);
-            output.push_str("\n\n");
-        }
-        output.push_str(&lines.join("\n"));
-        output
+        lines.join("\n")
     }
 
     fn gantt_pane_content(&self) -> String {
@@ -15410,13 +15116,6 @@ fn format_disk_signal(disk: &crate::resources::DiskSignal) -> String {
     }
 }
 
-fn short_cidr(ip: &str) -> String {
-    match ip.rsplit_once('.') {
-        Some((prefix, _)) => format!("{prefix}.0/24"),
-        None => ip.to_owned(),
-    }
-}
-
 fn truncate_cells(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_owned();
@@ -15427,33 +15126,6 @@ fn truncate_cells(value: &str, max: usize) -> String {
     let mut truncated: String = value.chars().take(max - 1).collect();
     truncated.push('…');
     truncated
-}
-
-fn format_host_resources(resources: Option<&crate::net_probe::HostResources>) -> String {
-    let Some(resources) = resources else {
-        return "-".into();
-    };
-    let mut parts = Vec::new();
-    if let Some(cpu) = &resources.cpu {
-        parts.push(cpu.clone());
-    }
-    if let Some(cpus) = resources.logical_cpus {
-        parts.push(format!("{cpus} core"));
-    }
-    if let Some(memory) = resources.memory_total_bytes {
-        parts.push(format_byte_count(memory));
-    }
-    if let Some(free) = resources.disk_available_bytes {
-        parts.push(format!("{} free", format_byte_count(free)));
-    }
-    if !resources.gpus.is_empty() {
-        parts.push(format!("GPU {}", resources.gpus.join("+")));
-    }
-    if parts.is_empty() {
-        "-".into()
-    } else {
-        parts.join(" · ")
-    }
 }
 
 fn format_gpu_signal(gpu: &crate::resources::GpuSignal) -> String {
@@ -17693,43 +17365,6 @@ fn run_tui_loop(
             poll_interval: Duration::from_millis(10),
         },
     );
-    // LAN discovery is read-only and bounded, but still touches the network,
-    // so it runs on its own single-slot worker with a slow cadence.
-    let lan_runner = BackgroundRunner::spawn(
-        |_: (), token| -> Result<crate::net_probe::LanSnapshot, String> {
-            if token.is_cancelled() {
-                return Err("lan scan cancelled".into());
-            }
-            let local =
-                crate::net_probe::local_ipv4().ok_or_else(|| "no local ipv4".to_string())?;
-            let credentials = crate::net_probe::NetCredentials::from_env();
-            // Credentialed scans use the SSH backend for resource extraction;
-            // without credentials the read-only system backend is enough.
-            let system_backend = crate::net_probe::SystemProbeBackend::new();
-            let ssh_backend = crate::net_probe::SshProbeBackend::new();
-            let backend: &dyn crate::net_probe::ProbeBackend = if credentials.is_empty() {
-                &system_backend
-            } else {
-                &ssh_backend
-            };
-            let scanner = crate::net_probe::LanScanner::new(local);
-            // The ARP table already lists recent peers; scanning it avoids a
-            // 254-address ping sweep on every automatic refresh. Hosts without
-            // an ARP entry can be probed by an explicit deep scan later.
-            let snapshot = scanner.scan(backend, &[], &credentials);
-            if token.is_cancelled() {
-                return Err("lan scan cancelled".into());
-            }
-            token.mark_completed();
-            Ok(snapshot)
-        },
-        RuntimeConfig {
-            command_capacity: 1,
-            event_capacity: 4,
-            max_pending: 1,
-            poll_interval: Duration::from_millis(25),
-        },
-    );
     let mut state = TuiState {
         async_session_browser: true,
         ..TuiState::default()
@@ -17780,8 +17415,6 @@ fn run_tui_loop(
     };
     let mut active_resource_project = state.active_project().to_owned();
     let mut last_resource_refresh = Instant::now();
-    let mut active_lan_job = lan_runner.try_submit(()).ok();
-    let mut last_lan_refresh = Instant::now();
     let mut active_gantt_generation = Some(gantt_tracker.generation);
     let mut active_gantt_job = match gantt_runner.try_submit(gantt_tracker.request()) {
         Ok(id) => {
@@ -17809,7 +17442,6 @@ fn run_tui_loop(
             let _ = resource_runner.shutdown_and_join();
             let _ = completion_runner.shutdown_and_join();
             let _ = gantt_runner.shutdown_and_join();
-            let _ = lan_runner.shutdown_and_join();
             return Err(crate::error::ZenpiError::Message(error.to_string()));
         }
     };
@@ -18412,45 +18044,7 @@ fn run_tui_loop(
                     _ => {}
                 }
             }
-            while let Ok(event) = lan_runner.try_next_event() {
-                match event {
-                    RuntimeEvent::Completed { id, outcome } => {
-                        if Some(id) != active_lan_job {
-                            continue;
-                        }
-                        active_lan_job = None;
-                        match outcome {
-                            JobOutcome::Succeeded(snapshot) => state.set_lan_snapshot(snapshot),
-                            JobOutcome::Failed(error) => state.resource_refresh_failed(error),
-                            JobOutcome::Cancelled => {}
-                            JobOutcome::Panicked => {
-                                state.resource_refresh_failed("lan worker panicked")
-                            }
-                        }
-                        last_lan_refresh = Instant::now();
-                        scheduler.request();
-                    }
-                    RuntimeEvent::Rejected { id, reason } => {
-                        if Some(id) != active_lan_job {
-                            continue;
-                        }
-                        active_lan_job = None;
-                        last_lan_refresh = Instant::now();
-                        state.resource_refresh_failed(reason.to_string());
-                    }
-                    RuntimeEvent::Closed => {}
-                    _ => {}
-                }
-            }
             let now = Instant::now();
-            if active_lan_job.is_none()
-                && now.saturating_duration_since(last_lan_refresh) >= LAN_REFRESH_INTERVAL
-                && let Ok(id) = lan_runner.try_submit(())
-            {
-                active_lan_job = Some(id);
-                last_lan_refresh = now;
-                scheduler.request();
-            }
             if active_resource_job.is_none()
                 && now.saturating_duration_since(last_resource_refresh) >= RESOURCE_REFRESH_INTERVAL
             {
@@ -20156,7 +19750,6 @@ fn run_tui_loop(
     let resource_join_result = resource_runner.shutdown_and_join();
     let completion_join_result = completion_runner.shutdown_and_join();
     let gantt_join_result = gantt_runner.shutdown_and_join();
-    let lan_join_result = lan_runner.shutdown_and_join();
     project_host.pool.close_all();
     match loop_result {
         Err(error) => {
@@ -20168,7 +19761,6 @@ fn run_tui_loop(
             .and(resource_join_result)
             .and(completion_join_result)
             .and(gantt_join_result)
-            .and(lan_join_result)
             .map_err(|_| crate::error::ZenpiError::Message("runtime worker panicked".into())),
     }
 }
