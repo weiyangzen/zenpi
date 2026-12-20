@@ -74,6 +74,7 @@ pub struct ApprovalItem {
     pub diff_path: Option<String>,
     pub diff_patch: Option<String>,
     pub diff_truncated: bool,
+    pub diff_bytes: Option<(usize, usize)>,
     pub project_label: Option<String>,
 }
 
@@ -81,16 +82,30 @@ impl ApprovalItem {
     /// Construct from a local [`ApprovalRequest`] with computed SHA-256 digest.
     pub fn from_request(req: &ApprovalRequest, project_label: Option<String>) -> Self {
         let digest = req.digest().unwrap_or_default();
-        let (diff_path, diff_patch, diff_truncated) = match req.preview.as_ref() {
+        let (diff_path, diff_patch, diff_truncated, diff_bytes) = match req.preview.as_ref() {
             Some(ToolPreview::Diff {
                 path,
                 patch,
                 truncated,
+                before_bytes,
+                after_bytes,
                 ..
-            }) => (Some(path.clone()), Some(patch.clone()), *truncated),
-            None => (None, None, false),
+            }) => (
+                Some(path.clone()),
+                Some(patch.clone()),
+                *truncated,
+                Some((*before_bytes, *after_bytes)),
+            ),
+            None => (None, None, false, None),
         };
-        let summary = serde_json::to_string(&req.arguments).unwrap_or_default();
+        let redacted = crate::security::redact_json(&req.arguments, &[]);
+        let summary = if diff_patch.is_none()
+            && let Some(cmd) = redacted.get("command").and_then(serde_json::Value::as_str)
+        {
+            cmd.to_owned()
+        } else {
+            redacted.to_string()
+        };
         Self {
             request_id: req.request_id.clone(),
             turn_id: req.turn_id.clone(),
@@ -104,7 +119,28 @@ impl ApprovalItem {
             diff_path,
             diff_patch,
             diff_truncated,
+            diff_bytes,
             project_label,
+        }
+    }
+
+    /// Compact `+N -M lines` diff summary line when a file diff preview is attached.
+    pub fn diff_summary(&self) -> Option<String> {
+        let path = self.diff_path.as_deref()?;
+        let patch = self.diff_patch.as_deref()?;
+        let added = patch
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        let removed = patch
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        match self.diff_bytes {
+            Some((before, after)) => Some(format!(
+                "{path} · +{added} -{removed} lines · {before} → {after} bytes"
+            )),
+            None => Some(format!("{path} · +{added} -{removed} lines")),
         }
     }
 
@@ -128,6 +164,7 @@ impl ApprovalItem {
             diff_path: None,
             diff_patch: None,
             diff_truncated: false,
+            diff_bytes: None,
             project_label,
         }
     }
@@ -263,6 +300,7 @@ pub struct ApprovalInspectorState {
     diff_scroll: usize,
     last_diff_rows: usize,
     last_diff_viewport: usize,
+    expanded: bool,
     background_pending_count: usize,
     unicode: bool,
 }
@@ -278,6 +316,7 @@ impl Default for ApprovalInspectorState {
             diff_scroll: 0,
             last_diff_rows: 0,
             last_diff_viewport: 0,
+            expanded: true,
             background_pending_count: 0,
             unicode: true,
         }
@@ -325,6 +364,33 @@ impl ApprovalInspectorState {
         self.unicode = unicode;
     }
 
+    pub const fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// Preselect a safe option from bare composer `y`/`n` shorthand without auto-approving.
+    /// Returns `true` when the active preview is stale (and never selects Approve).
+    pub fn preselect_from_shorthand(&mut self, allow: bool) -> bool {
+        self.stage = ApprovalStage::Select;
+        self.feedback_buffer.clear();
+        let can_approve = self.current().is_some_and(ApprovalItem::can_approve);
+        if !can_approve {
+            self.selected_option = if allow {
+                ApprovalOption::RefreshStale
+            } else {
+                ApprovalOption::Deny
+            };
+            true
+        } else {
+            self.selected_option = if allow {
+                ApprovalOption::ApproveOnce
+            } else {
+                ApprovalOption::Deny
+            };
+            false
+        }
+    }
+
     /// Push a pending approval; always resets decision selection to default-deny.
     pub fn push_item(&mut self, item: ApprovalItem) {
         if let Some(existing) = self.queue.iter_mut().find(|q| {
@@ -370,19 +436,32 @@ impl ApprovalInspectorState {
         self.stage = ApprovalStage::Select;
         self.feedback_buffer.clear();
         self.diff_scroll = 0;
+        self.expanded = true;
     }
 
     fn available_options(item: &ApprovalItem) -> Vec<ApprovalOption> {
         if item.stale_preview || !item.can_approve() {
-            vec![ApprovalOption::Deny, ApprovalOption::RefreshStale]
+            vec![ApprovalOption::RefreshStale, ApprovalOption::Deny]
         } else if item.can_remember() {
             vec![
-                ApprovalOption::Deny,
                 ApprovalOption::ApproveOnce,
                 ApprovalOption::ApproveRemember,
+                ApprovalOption::Deny,
             ]
         } else {
-            vec![ApprovalOption::Deny, ApprovalOption::ApproveOnce]
+            vec![ApprovalOption::ApproveOnce, ApprovalOption::Deny]
+        }
+    }
+
+    fn choice_label(opt: ApprovalOption, item: &ApprovalItem) -> String {
+        match opt {
+            ApprovalOption::ApproveOnce => "Yes".into(),
+            ApprovalOption::ApproveRemember => {
+                format!("Yes, and don't ask again for {}", item.tool)
+            }
+            ApprovalOption::Deny if item.stale_preview || !item.can_approve() => "No, deny".into(),
+            ApprovalOption::Deny => "No, and tell zenpi what to do differently".into(),
+            ApprovalOption::RefreshStale => "Refresh stale preview [R]".into(),
         }
     }
 
@@ -493,37 +572,91 @@ impl ApprovalInspectorState {
                     self.selected_option = allowed[(pos + 1) % allowed.len()];
                     ApprovalUiAction::None
                 }
-                KeyCode::Up => {
-                    self.diff_scroll = self.diff_scroll.saturating_sub(1);
+                KeyCode::Up | KeyCode::Char('k') if !has_mod => {
+                    let pos = allowed
+                        .iter()
+                        .position(|o| *o == self.selected_option)
+                        .unwrap_or(0);
+                    self.selected_option = allowed[pos.saturating_sub(1)];
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('k') if !has_mod => {
-                    self.diff_scroll = self.diff_scroll.saturating_sub(1);
+                KeyCode::Down | KeyCode::Char('j') if !has_mod => {
+                    let pos = allowed
+                        .iter()
+                        .position(|o| *o == self.selected_option)
+                        .unwrap_or(0);
+                    self.selected_option = allowed[(pos + 1).min(allowed.len() - 1)];
                     ApprovalUiAction::None
                 }
-                KeyCode::Down => {
-                    self.scroll_diff_down(1);
+                KeyCode::Char('v') if !has_mod => {
+                    self.expanded = !self.expanded;
                     ApprovalUiAction::None
                 }
-                KeyCode::Char('j') if !has_mod => {
-                    self.scroll_diff_down(1);
-                    ApprovalUiAction::None
+                KeyCode::Char(digit @ '1'..='3') if !has_mod => {
+                    let idx = usize::from(digit as u8 - b'1');
+                    let Some(choice) = allowed.get(idx).copied() else {
+                        return ApprovalUiAction::None;
+                    };
+                    match choice {
+                        ApprovalOption::ApproveOnce => {
+                            if !cur.can_approve() {
+                                self.selected_option = ApprovalOption::RefreshStale;
+                                return ApprovalUiAction::None;
+                            }
+                            self.selected_option = ApprovalOption::ApproveOnce;
+                            ApprovalUiAction::ApproveOnce {
+                                request_id: cur.request_id,
+                                turn_id: cur.turn_id,
+                                call_id: cur.call_id,
+                                preview_digest: cur.preview_digest,
+                            }
+                        }
+                        ApprovalOption::ApproveRemember => {
+                            if !cur.can_remember() {
+                                return ApprovalUiAction::None;
+                            }
+                            // Strictly enforce 2-step ConfirmRemember before permanent grant.
+                            self.selected_option = ApprovalOption::ApproveRemember;
+                            self.stage = ApprovalStage::ConfirmRemember;
+                            ApprovalUiAction::None
+                        }
+                        ApprovalOption::Deny => {
+                            self.selected_option = ApprovalOption::Deny;
+                            ApprovalUiAction::Deny {
+                                request_id: cur.request_id,
+                                turn_id: cur.turn_id,
+                                call_id: cur.call_id,
+                                preview_digest: cur.preview_digest,
+                                feedback: None,
+                            }
+                        }
+                        ApprovalOption::RefreshStale => {
+                            self.selected_option = ApprovalOption::RefreshStale;
+                            ApprovalUiAction::RefreshStale {
+                                request_id: cur.request_id,
+                            }
+                        }
+                    }
                 }
                 KeyCode::Home => {
+                    self.expanded = true;
                     self.diff_scroll = 0;
                     ApprovalUiAction::None
                 }
                 KeyCode::End => {
+                    self.expanded = true;
                     self.diff_scroll = usize::MAX;
                     ApprovalUiAction::None
                 }
                 KeyCode::PageUp => {
+                    self.expanded = true;
                     self.diff_scroll = self
                         .diff_scroll
                         .saturating_sub(self.last_diff_viewport.max(4));
                     ApprovalUiAction::None
                 }
                 KeyCode::PageDown => {
+                    self.expanded = true;
                     self.scroll_diff_down(self.last_diff_viewport.max(4));
                     ApprovalUiAction::None
                 }
@@ -644,8 +777,12 @@ impl ApprovalInspectorState {
             }
             ApprovalPresentation::BlockingModal => {
                 apply_backdrop_dim(OverlayKind::BlockingModal, clipped, buf);
-                let desired_w = (clipped.width * 4 / 5).clamp(40, 100);
-                let desired_h = (clipped.height * 4 / 5).clamp(12, 32);
+                let desired_w = (clipped.width * 4 / 5).clamp(44, 104);
+                let desired_h = if self.expanded {
+                    (clipped.height * 4 / 5).clamp(14, 34)
+                } else {
+                    12.min(clipped.height.saturating_sub(2).max(4))
+                };
                 let outer = centered_popup_rect(clipped, desired_w, desired_h)?;
                 fill_area(buf, outer, theme.elevated_style());
                 let title = self
@@ -692,6 +829,13 @@ impl ApprovalInspectorState {
             return Some(inner);
         };
 
+        let options = Self::available_options(&cur);
+        let cramped = inner.height < 10;
+        let actions_height = match self.stage {
+            ApprovalStage::Select if cramped => 1,
+            ApprovalStage::Select => (options.len() as u16).saturating_add(2),
+            ApprovalStage::ConfirmRemember | ApprovalStage::DenyFeedback => 1,
+        };
         let stack = modal_stack_areas(
             inner,
             ModalStackSpec {
@@ -701,7 +845,7 @@ impl ApprovalInspectorState {
                     1
                 },
                 footer_height: 1,
-                actions_height: 1,
+                actions_height,
                 gap: 0,
             },
         );
@@ -763,10 +907,23 @@ impl ApprovalInspectorState {
             );
         }
 
-        // Scrollable diff/preview content area with slim scrollbar.
-        self.render_preview_content(&cur, stack.content, theme, focused, buf);
+        // Scrollable diff/preview content area (collapsed when `v` hides diff).
+        if self.expanded {
+            self.render_preview_content(&cur, stack.content, theme, focused, buf);
+        } else if stack.content.height > 0 {
+            let line = cur
+                .diff_summary()
+                .unwrap_or_else(|| format!("{} {}", cur.tool, cur.summary));
+            buf.set_stringn(
+                stack.content.x,
+                stack.content.y,
+                truncate_end(&line, usize::from(stack.content.width)),
+                usize::from(stack.content.width),
+                Style::default().fg(theme.adaptive().text_fg),
+            );
+        }
 
-        // Footer: stage prompt (ConfirmRemember / DenyFeedback / path summary).
+        // Footer: stage prompt or compact diff/command summary.
         if let Some(footer) = stack.footer {
             match self.stage {
                 ApprovalStage::ConfirmRemember => {
@@ -793,11 +950,17 @@ impl ApprovalInspectorState {
                     );
                 }
                 ApprovalStage::Select => {
-                    let hint = cur.diff_path.as_deref().unwrap_or(&cur.summary);
+                    let summary = cur.diff_summary().unwrap_or_else(|| cur.summary.clone());
+                    let toggle = if self.expanded {
+                        "v hide details"
+                    } else {
+                        "v show details"
+                    };
+                    let hint = format!("{summary} · {toggle}");
                     buf.set_stringn(
                         footer.x,
                         footer.y,
-                        truncate_end(hint, usize::from(footer.width)),
+                        truncate_end(&hint, usize::from(footer.width)),
                         usize::from(footer.width),
                         theme.dim_style(),
                     );
@@ -805,53 +968,136 @@ impl ApprovalInspectorState {
             }
         }
 
-        // Action pills row (default-deny highlighted; prioritize Refresh when stale).
+        // Claude-Code numbered choice list (default-deny cursor; stale hard-disables allow).
         if let Some(actions) = stack.actions {
-            let mut x = actions.x;
-            let pills: Vec<(ApprovalOption, &str, bool)> = if cur.stale_preview {
-                vec![
-                    (ApprovalOption::Deny, " Deny [n/d] ", true),
-                    (ApprovalOption::RefreshStale, " Refresh [R] ", true),
-                    (ApprovalOption::ApproveOnce, " Approve [y] ", false),
-                ]
-            } else {
-                vec![
-                    (ApprovalOption::Deny, " Deny [n/d] ", true),
-                    (
-                        ApprovalOption::ApproveOnce,
-                        " Approve [y] ",
-                        cur.can_approve(),
-                    ),
-                    (
-                        ApprovalOption::ApproveRemember,
-                        " Remember [r] ",
-                        cur.can_remember(),
-                    ),
-                ]
-            };
-            for (opt, label, enabled) in pills {
-                let style = if !enabled {
-                    theme.dim_style().add_modifier(Modifier::CROSSED_OUT)
-                } else if self.selected_option == opt {
-                    theme.active_row_style()
-                } else if opt == ApprovalOption::Deny {
-                    theme.badge_style(BadgeKind::Error)
-                } else if opt == ApprovalOption::RefreshStale {
-                    theme.badge_style(BadgeKind::Warn)
-                } else {
-                    theme.chip_style()
-                };
-                let rem = usize::from(actions.right().saturating_sub(x));
-                if rem == 0 {
-                    break;
-                }
-                x = buf
-                    .set_stringn(x, actions.y, label, rem, style)
-                    .0
-                    .saturating_add(1);
-            }
+            self.render_choices(&cur, &options, actions, cramped, theme, buf);
         }
         Some(inner)
+    }
+
+    fn render_choices(
+        &self,
+        cur: &ApprovalItem,
+        options: &[ApprovalOption],
+        actions: Rect,
+        cramped: bool,
+        theme: &TuiTheme,
+        buf: &mut Buffer,
+    ) {
+        let w = usize::from(actions.width);
+        if w == 0 || actions.height == 0 {
+            return;
+        }
+        match self.stage {
+            ApprovalStage::ConfirmRemember => {
+                let txt = "Enter / y confirm permanent remember · Esc / n cancel";
+                buf.set_stringn(
+                    actions.x,
+                    actions.y,
+                    truncate_end(txt, w),
+                    w,
+                    theme.dim_style(),
+                );
+                return;
+            }
+            ApprovalStage::DenyFeedback => {
+                let txt = "Type optional note for model · Enter deny · Esc back";
+                buf.set_stringn(
+                    actions.x,
+                    actions.y,
+                    truncate_end(txt, w),
+                    w,
+                    theme.dim_style(),
+                );
+                return;
+            }
+            ApprovalStage::Select => {}
+        }
+        let cursor = if self.unicode { "❯" } else { ">" };
+        if cramped || actions.height < 3 {
+            let line = options
+                .iter()
+                .enumerate()
+                .map(|(i, opt)| {
+                    let short = match opt {
+                        ApprovalOption::ApproveOnce => "Yes [y]",
+                        ApprovalOption::ApproveRemember => "Remember [r]",
+                        ApprovalOption::Deny => "Deny [n/d]",
+                        ApprovalOption::RefreshStale => "Refresh [R]",
+                    };
+                    let mark = if *opt == self.selected_option {
+                        cursor
+                    } else {
+                        ""
+                    };
+                    format!("{mark}{}. {short}", i + 1)
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            buf.set_stringn(
+                actions.x,
+                actions.y,
+                truncate_end(&line, w),
+                w,
+                theme.warn_style(),
+            );
+            return;
+        }
+        let prompt = if cur.stale_preview || !cur.can_approve() {
+            "Stale preview — refresh or deny?"
+        } else {
+            "Do you want to proceed?"
+        };
+        let prompt_style = if cur.stale_preview || !cur.can_approve() {
+            theme.error_style()
+        } else {
+            Style::default()
+                .fg(theme.adaptive().text_fg)
+                .add_modifier(Modifier::BOLD)
+        };
+        buf.set_stringn(
+            actions.x,
+            actions.y,
+            truncate_end(prompt, w),
+            w,
+            prompt_style,
+        );
+
+        let mut y = actions.y.saturating_add(1);
+        for (i, opt) in options.iter().enumerate() {
+            if y >= actions.bottom() {
+                break;
+            }
+            let selected = *opt == self.selected_option;
+            let text = format!(
+                "{} {}. {}",
+                if selected { cursor } else { " " },
+                i + 1,
+                Self::choice_label(*opt, cur)
+            );
+            let st = if selected {
+                theme.active_row_style()
+            } else {
+                Style::default().fg(theme.adaptive().text_fg)
+            };
+            if selected {
+                for x in actions.x..actions.right() {
+                    buf[(x, y)].set_symbol(" ").set_style(st);
+                }
+            }
+            buf.set_stringn(actions.x, y, truncate_end(&text, w), w, st);
+            y = y.saturating_add(1);
+        }
+        if y < actions.bottom() {
+            let hint = if cur.stale_preview || !cur.can_approve() {
+                "↑↓/1-2 choose · Enter confirm · Refresh [R] · Deny [n/d] · v details · Esc later"
+            } else if cur.can_remember() {
+                "↑↓/1-3 choose · Enter confirm · y approve · Remember [r] · Deny [n/d] · v details · Esc later"
+            } else {
+                "↑↓/1-2 choose · Enter confirm · y approve · Deny [n/d] · v details · Esc later"
+            };
+            buf.set_stringn(actions.x, y, truncate_end(hint, w), w, theme.dim_style());
+        }
     }
 
     fn render_preview_content(
@@ -938,6 +1184,7 @@ mod tests {
             diff_path: Some("src/slash.rs".into()),
             diff_patch: Some("@@ -1,2 +1,2 @@\n-old line\n+new line\n".into()),
             diff_truncated: false,
+            diff_bytes: Some((10, 10)),
             project_label: Some("zenpi".into()),
         }
     }

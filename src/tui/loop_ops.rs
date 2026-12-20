@@ -1,20 +1,26 @@
 //! Event-loop job helpers, external editor handoff, typed effect execution,
 //! submission routing, and live pane refresh helpers (`ZPT-009`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event;
 use ratatui::Terminal;
 
-use crate::core::{Agent, AgentError, TurnInputRequest};
-use crate::protocol::TurnMode;
+use crate::core::{Agent, AgentError, Turn, TurnInputRequest};
+use crate::dag::{DAG_STORE_ENV, DagNode, DagStore, MAX_DAG_SNAPSHOT_BYTES};
+use crate::input_queue::{InputQueue, InputQueueLimits};
+use crate::protocol::{InputQueueAction, InputQueueRequest, PROTOCOL_VERSION, TurnMode};
 use crate::pty_shell::PtyShell;
 use crate::runtime::{BackgroundRunner, CancellationToken, JobId, JobOutcome, RuntimeEvent};
 use crate::session::SessionStore;
 use crate::slash::{self, InputRoute, ProjectAction, SessionAction, SlashCommand};
+use crate::synergy::agent_graph::{AgentGraphSnapshot, AgentStatus};
 use crate::synergy::bridge::AgentBridge;
+use crate::trajectory::Trajectory;
 use crate::tui::app::{
     ExternalEditToken, MessageRole, ToolRunStatus, TuiEffect, TuiError, TuiState, bound_text,
     terminal_clipboard_sequence,
@@ -31,7 +37,21 @@ use crate::tui::slash::{
     format_output_projection, format_resource_view, format_tree_projection,
 };
 use crate::tui::terminal::{LoopBackend, RenderScheduler, TerminalGuard};
+use crate::tui::trajectory::{AgentSource, TrajectoryLevel, TrajectoryViewer, now_unix_ms};
 use crate::tui::workspace::{ProjectIntent, TuiLayoutPersistence};
+
+const DAG_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_TRAJECTORY_WORKERS: usize = 64;
+
+/// Mtime/size-cached poller for `.zenpi/dag.json` (`ZPT-010`).
+///
+/// Guarantees zero idle disk reads or spurious redraws when the DAG file is
+/// missing or unchanged, and strictly caps parsing at [`MAX_DAG_SNAPSHOT_BYTES`].
+#[derive(Debug, Default)]
+pub(crate) struct DagPollCache {
+    last_checked: Option<Instant>,
+    fingerprint: Option<(PathBuf, u64, Option<SystemTime>)>,
+}
 
 #[cfg(unix)]
 struct RunningExternalEditor {
@@ -347,6 +367,12 @@ pub(crate) fn drain_runner_event(
                     } else {
                         state.discard_stream();
                     }
+                    if state.trajectory_open()
+                        && let Ok(ag) = owner.try_lock()
+                        && let Ok(turns) = ag.selected_history()
+                    {
+                        state.sync_trajectory_from_turns(&turns);
+                    }
                     state.set_status("Ready");
                 }
                 JobOutcome::Succeeded(TuiJobResult::ResourceControl(res)) => {
@@ -448,6 +474,15 @@ pub(crate) fn drain_tui_effects(
             TuiEffect::RefreshSessions => {
                 if let Ok(ag) = shared.try_lock() {
                     refresh_session_list(state, ag.session());
+                }
+            }
+            TuiEffect::RefreshTrajectory => {
+                if state.trajectory_open()
+                    && let Ok(ag) = shared.try_lock()
+                    && let Ok(turns) = ag.selected_history()
+                {
+                    state.sync_trajectory_from_turns(&turns);
+                    scheduler.request();
                 }
             }
             TuiEffect::AttachFile(path) => {
@@ -586,6 +621,13 @@ where
             action: SessionAction::New,
         })) => {
             let proj = state.active_project().to_owned();
+            if let Err(err) =
+                cancel_pending_inputs_for_new_session(state, shared, &mut jobs.controls, &proj)
+            {
+                state.push_message(MessageRole::Error, err);
+                state.set_status("New session aborted");
+                return SlashDispatchAction::Continue;
+            }
             let fp = format!(
                 "tui-{}",
                 std::time::SystemTime::now()
@@ -800,4 +842,368 @@ pub(crate) fn render_user_shell_result(state: &mut TuiState, result: &serde_json
         output,
     );
     state.set_status(status);
+}
+
+/// Inspect durable pending inputs and pending attachments under `owner.try_lock()`
+/// when `/new` is blocked by pending input.
+pub(crate) fn inspect_pending_for_new_session(
+    owner: &Arc<Mutex<Agent>>,
+) -> (Vec<(String, String)>, usize) {
+    let Ok(ag) = owner.try_lock() else {
+        return (Vec::new(), 0);
+    };
+    let inputs = InputQueue::recover(ag.session(), InputQueueLimits::default())
+        .map(|q| {
+            q.pending_received()
+                .map(|item| (item.id.clone(), item.text.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    (inputs, ag.pending_attachments().len())
+}
+
+/// Synchronously cancel user-confirmed pending inputs (and clear pending attachments
+/// if confirmed) under `owner.try_lock()` before starting `/new`.
+///
+/// Never races asynchronously: returns `Err` on `WouldBlock`, lock poisoning, or
+/// any failed cancel so `/new` aborts cleanly instead of competing with queued inputs.
+pub fn cancel_pending_inputs_for_new_session(
+    state: &mut TuiState,
+    owner: &Arc<Mutex<Agent>>,
+    controls: &mut TuiInputControls,
+    project: &str,
+) -> Result<usize, String> {
+    let (ids, clear_attachments) = state.take_discard_before_new_with_attachments(project);
+    if ids.is_empty() && !clear_attachments {
+        return Ok(0);
+    }
+    let mut ag = match owner.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(
+                "New session aborted: agent owner is busy; pending inputs were not discarded"
+                    .into(),
+            );
+        }
+        Err(_) => return Err("New session aborted: agent owner lock poisoned".into()),
+    };
+    controls.remember_owner(project, &ag);
+    let session_id = ag.session().session_id().to_owned();
+    let mut cancelled = 0usize;
+    for (idx, id) in ids.iter().enumerate() {
+        let req = InputQueueRequest {
+            schema_version: PROTOCOL_VERSION,
+            id: format!("tui-discard-new-{idx}-{id}"),
+            kind: "input_queue".into(),
+            session_id: session_id.clone(),
+            input_queue: InputQueueAction::Cancel {
+                input_id: id.clone(),
+            },
+        };
+        let reply = ag.input_queue_request(req).map_err(|e| {
+            format!("New session aborted: failed to cancel pending input {id}: {e}")
+        })?;
+        state.update_input_queue(&reply);
+        cancelled += 1;
+    }
+    if clear_attachments {
+        ag.clear_pending_attachments();
+    }
+    Ok(cancelled)
+}
+
+impl TuiState {
+    /// Whether the 3-level Trajectory Viewer modal is currently open.
+    pub fn trajectory_open(&self) -> bool {
+        self.trajectory.is_some()
+    }
+
+    /// Active level of the Trajectory Viewer when open.
+    pub fn trajectory_level(&self) -> Option<TrajectoryLevel> {
+        self.trajectory.as_ref().map(TrajectoryViewer::level)
+    }
+
+    /// Close the Trajectory Viewer modal if open.
+    pub fn close_trajectory_viewer(&mut self) {
+        if self.trajectory.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Resolve the active `.zenpi/dag.json` path (honoring `ZENPI_DAG_STORE` if set).
+    pub fn dag_store_path(&self) -> PathBuf {
+        if let Ok(path) = std::env::var(DAG_STORE_ENV) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        self.project_cwd().join(".zenpi").join("dag.json")
+    }
+
+    /// Poll `.zenpi/dag.json` with mtime/size caching and 4 MiB cap into the live Dashboard.
+    ///
+    /// Returns `true` ONLY when the DAG snapshot actually changed (zero idle redraws).
+    pub fn refresh_dag_if_due(&mut self, force: bool) -> bool {
+        let now = Instant::now();
+        if !force
+            && self
+                .dag_cache
+                .last_checked
+                .is_some_and(|t| now.saturating_duration_since(t) < DAG_POLL_INTERVAL)
+        {
+            return false;
+        }
+        self.dag_cache.last_checked = Some(now);
+        let path = self.dag_store_path();
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => {
+                if self.dag_cache.fingerprint.take().is_some() {
+                    self.shell.set_agent_graph(AgentGraphSnapshot {
+                        project_root: self.project_cwd().display().to_string(),
+                        generated_ms: now_unix_ms(),
+                        ..AgentGraphSnapshot::default()
+                    });
+                    self.dirty = true;
+                    return true;
+                }
+                return false;
+            }
+        };
+        let fp = (path.clone(), meta.len(), meta.modified().ok());
+        if !force && self.dag_cache.fingerprint.as_ref() == Some(&fp) {
+            return false;
+        }
+        self.dag_cache.fingerprint = Some(fp);
+        let cwd = self.project_cwd();
+        match DagStore::at(&path).to_agent_graph_snapshot_bounded(
+            &cwd,
+            now_unix_ms(),
+            MAX_DAG_SNAPSHOT_BYTES,
+        ) {
+            Ok(snap) => {
+                self.shell.set_agent_graph(snap);
+                self.dirty = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Supply an explicit turn history for the Trajectory Viewer (used by tests & lazy hydration).
+    pub fn set_trajectory_history(&mut self, turns: Vec<Turn>) {
+        self.trajectory_revision = self.trajectory_revision.saturating_add(1);
+        if self.trajectory.is_some() {
+            self.sync_trajectory_from_turns(&turns);
+        }
+        self.trajectory_history_override = Some(turns);
+    }
+
+    /// Live-refresh the master trajectory while the Trajectory Viewer is open.
+    pub fn sync_trajectory_from_turns(&mut self, turns: &[Turn]) {
+        let root = self
+            .is_busy()
+            .then(|| crate::trajectory::open_root(turns))
+            .flatten();
+        let trajectory = Trajectory::from_turns(turns, root);
+        self.trajectory_revision = self.trajectory_revision.saturating_add(1);
+        let rev = self.trajectory_revision;
+        let waiting = self.approval_waiting();
+        if let Some(viewer) = self.trajectory.as_mut() {
+            viewer.sync_master(rev, trajectory, waiting);
+            self.dirty = true;
+        }
+    }
+
+    /// Open the Trajectory Viewer lazily, jumping straight to L2 (`Records`) when
+    /// only the local master has turns and opening L1 (`Agents`) when workers exist
+    /// or no session turns are present yet.
+    pub fn open_trajectory_viewer(&mut self) {
+        let turns = self.trajectory_history_override.clone().unwrap_or_default();
+        self.open_trajectory_viewer_with_turns(turns);
+    }
+
+    /// Open the Trajectory Viewer with an already-loaded master turn slice.
+    pub fn open_trajectory_viewer_with_turns(&mut self, turns: Vec<Turn>) {
+        let workers = self.collect_worker_sources();
+        let open_records = workers.is_empty() && !turns.is_empty();
+        self.open_trajectory_viewer_inner(&turns, workers, open_records);
+    }
+
+    /// Open the Trajectory Viewer explicitly at L1 (`open_records == false`) or L2.
+    pub fn open_trajectory_viewer_at(&mut self, turns: &[Turn], open_records: bool) {
+        let workers = self.collect_worker_sources();
+        self.open_trajectory_viewer_inner(turns, workers, open_records);
+    }
+
+    fn open_trajectory_viewer_inner(
+        &mut self,
+        turns: &[Turn],
+        workers: Vec<AgentSource>,
+        open_records: bool,
+    ) {
+        let root = self
+            .is_busy()
+            .then(|| crate::trajectory::open_root(turns))
+            .flatten();
+        let master_traj = Trajectory::from_turns(turns, root);
+        let mut sources = Vec::new();
+        if !master_traj.is_empty() || !workers.is_empty() {
+            let master_status = if self.approval_waiting() {
+                AgentStatus::WaitingApproval
+            } else if self.is_busy() || master_traj.in_progress() {
+                AgentStatus::Running
+            } else {
+                AgentStatus::Idle
+            };
+            let (started_ms, updated_ms) = (master_traj.started_ms(), master_traj.ended_ms());
+            sources.push(AgentSource {
+                name: "master".into(),
+                tree: String::new(),
+                status: master_status,
+                session: None,
+                trajectory: Some(master_traj),
+                started_ms,
+                updated_ms,
+            });
+            sources.extend(workers);
+        }
+        let mut viewer = TrajectoryViewer::new(sources, self.trajectory_revision);
+        if open_records {
+            viewer = viewer.open_records();
+        }
+        self.trajectory = Some(viewer);
+        self.dirty = true;
+    }
+
+    fn collect_worker_sources(&self) -> Vec<AgentSource> {
+        let dag_path = self.dag_store_path();
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Ok(snap) = DagStore::at(&dag_path).snapshot(MAX_DAG_SNAPSHOT_BYTES)
+            && !snap.nodes.is_empty()
+        {
+            let by_id: BTreeMap<&str, &DagNode> =
+                snap.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let roots: Vec<&str> = snap
+                .nodes
+                .iter()
+                .filter(|n| n.parent.as_deref().is_none_or(|p| !by_id.contains_key(p)))
+                .map(|n| n.id.as_str())
+                .collect();
+            let mut visited = BTreeSet::new();
+            for (i, root_id) in roots.iter().enumerate() {
+                let last = i + 1 == roots.len();
+                push_dag_dfs(root_id, "", last, &by_id, &dag_path, &mut visited, &mut out);
+            }
+            for s in &out {
+                seen.insert(s.name.clone());
+            }
+        }
+        for ag in &self.shell.dashboard.snapshot().agents {
+            if out.len() >= MAX_TRAJECTORY_WORKERS {
+                break;
+            }
+            if ag.id == "master" || !seen.insert(ag.id.clone()) {
+                continue;
+            }
+            let session = worker_journal_path(&dag_path, &ag.id).or_else(|| {
+                ag.session_ref
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            });
+            out.push(AgentSource {
+                name: ag.id.clone(),
+                tree: String::new(),
+                status: ag.status,
+                session,
+                trajectory: None,
+                started_ms: None,
+                updated_ms: (ag.heartbeat_ms > 0).then_some(ag.heartbeat_ms),
+            });
+        }
+        out
+    }
+}
+
+fn push_dag_dfs(
+    id: &str,
+    prefix: &str,
+    is_last: bool,
+    by_id: &BTreeMap<&str, &DagNode>,
+    dag_path: &Path,
+    visited: &mut BTreeSet<String>,
+    out: &mut Vec<AgentSource>,
+) {
+    if out.len() >= MAX_TRAJECTORY_WORKERS || !visited.insert(id.to_owned()) {
+        return;
+    }
+    let Some(node) = by_id.get(id) else {
+        return;
+    };
+    let branch = if prefix.is_empty()
+        && !node
+            .parent
+            .as_deref()
+            .is_some_and(|p| by_id.contains_key(p))
+    {
+        String::new()
+    } else if is_last {
+        format!("{prefix}└─ ")
+    } else {
+        format!("{prefix}├─ ")
+    };
+    let status = match node.status.as_str() {
+        "green" => AgentStatus::Green,
+        "red" => AgentStatus::Red,
+        _ if node.worker_heartbeat_ms > 0 || node.worker.is_some() => AgentStatus::Running,
+        _ => AgentStatus::Idle,
+    };
+    let updated_ms = [node.updated_ms, node.worker_heartbeat_ms]
+        .into_iter()
+        .filter(|&v| v > 0)
+        .max();
+    out.push(AgentSource {
+        name: node.id.clone(),
+        tree: branch,
+        status,
+        session: worker_journal_path(dag_path, &node.id),
+        trajectory: None,
+        started_ms: (node.updated_ms > 0).then_some(node.updated_ms),
+        updated_ms,
+    });
+    let next_prefix = if prefix.is_empty() && node.parent.is_none() {
+        "  ".to_owned()
+    } else if is_last {
+        format!("{prefix}   ")
+    } else {
+        format!("{prefix}│  ")
+    };
+    let children: Vec<&str> = node
+        .children
+        .iter()
+        .map(String::as_str)
+        .filter(|c| by_id.contains_key(c))
+        .collect();
+    for (idx, child) in children.iter().enumerate() {
+        push_dag_dfs(
+            child,
+            &next_prefix,
+            idx + 1 == children.len(),
+            by_id,
+            dag_path,
+            visited,
+            out,
+        );
+    }
+}
+
+fn worker_journal_path(dag_path: &Path, node_id: &str) -> Option<PathBuf> {
+    let path = dag_path
+        .parent()?
+        .join("workers")
+        .join(format!("{node_id}.jsonl"));
+    path.is_file().then_some(path)
 }

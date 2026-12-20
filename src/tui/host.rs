@@ -1153,9 +1153,27 @@ impl NewSessionControl {
                         state.set_status("New session ready");
                     }
                     (Some(Err(err)), _) => {
-                        state.set_rejected_input(act.text);
-                        state.push_message(MessageRole::Error, err.to_string());
-                        state.set_status("Request failed");
+                        let msg = err.to_string();
+                        if msg.contains("pending input") {
+                            let (pending, attachments) =
+                                crate::tui::loop_ops::inspect_pending_for_new_session(&act.owner);
+                            if !pending.is_empty() || attachments > 0 {
+                                state.offer_new_session_choice_with_attachments(
+                                    act.project.clone(),
+                                    pending,
+                                    attachments,
+                                );
+                                state.set_status("New session needs a decision");
+                            } else {
+                                state.set_rejected_input(act.text);
+                                state.push_message(MessageRole::Error, msg);
+                                state.set_status("Request failed");
+                            }
+                        } else {
+                            state.set_rejected_input(act.text);
+                            state.push_message(MessageRole::Error, msg);
+                            state.set_status("Request failed");
+                        }
                     }
                     _ => {
                         state.set_rejected_input(act.text);

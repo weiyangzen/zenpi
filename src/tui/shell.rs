@@ -30,7 +30,9 @@ use crate::tui::navigator::{NavigatorHitMap, render_navigator};
 use crate::tui::overlay::{InteractionMode, PlacedToast, render_mode_bar};
 use crate::tui::panes::{LivePaneKind, LivePaneStates, render_live_pane};
 use crate::tui::rail::{RailHitMap, render_rail};
+use crate::tui::sessions::render_new_session_choice;
 use crate::tui::theme::{BadgeKind, TuiTheme};
+use crate::tui::trajectory::now_unix_ms;
 use crate::view_model::SynergyViewProjection;
 
 /// Unified hit-test surfaces written during one shell render pass.
@@ -43,6 +45,8 @@ pub struct ShellHitState {
     pub body_area: Rect,
     pub mode_bar_area: Option<Rect>,
     pub approval_modal_area: Option<Rect>,
+    pub new_session_modal_area: Option<Rect>,
+    pub trajectory_modal_area: Option<Rect>,
     pub chrome_hits: ChromeHitMap,
     pub rail_hits: RailHitMap,
     pub navigator_hits: NavigatorHitMap,
@@ -58,6 +62,8 @@ impl ShellHitState {
         self.body_area = Rect::default();
         self.mode_bar_area = None;
         self.approval_modal_area = None;
+        self.new_session_modal_area = None;
+        self.trajectory_modal_area = None;
         self.chrome_hits.clear();
         self.rail_hits.clear();
         self.navigator_hits.clear();
@@ -628,18 +634,22 @@ pub fn render_live_shell_to_buffer(
         overlay_cursor = None;
     }
 
+    if let Some(choice) = state.new_session_choice() {
+        let modal_rect =
+            render_new_session_choice(choice, area, &theme, state.shell.unicode(), buf);
+        state.hits.new_session_modal_area = modal_rect;
+        overlay_cursor = None;
+    }
+
+    if let Some(viewer) = state.trajectory.as_mut() {
+        let now_ms = now_unix_ms();
+        let modal_rect = viewer.render(area, &theme, state.shell.unicode(), now_ms, buf);
+        state.hits.trajectory_modal_area = modal_rect;
+        overlay_cursor = None;
+    }
+
     if !state.toasts.is_empty() {
-        let toast_surface = if mode_bar_rows > 0 {
-            Rect::new(
-                main_area.x,
-                main_area.y,
-                main_area.width,
-                main_area.height.saturating_sub(1),
-            )
-        } else {
-            main_area
-        };
-        outcome.placed_toasts = state.toasts.render(toast_surface, &theme, buf);
+        outcome.placed_toasts = state.toasts.render(body_area, &theme, buf);
     }
 
     if mode_bar_rows > 0 {

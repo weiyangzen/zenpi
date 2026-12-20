@@ -33,7 +33,7 @@ use crate::tui::chrome::ChromeHitTarget;
 use crate::tui::composer::{BusyState, ComposerState};
 use crate::tui::dashboard::DashboardEffect;
 use crate::tui::files::FilesPaneState;
-use crate::tui::navigator::{NavigatorEntry, NavigatorEntryKind, NavigatorMode, NavigatorState};
+use crate::tui::navigator::NavigatorState;
 use crate::tui::overlay::{InteractionMode, ToastStack};
 use crate::tui::palette::PaletteState;
 use crate::tui::panes::{
@@ -44,9 +44,9 @@ use crate::tui::probe::{
 };
 use crate::tui::pty::PtyPaneState;
 use crate::tui::rail::{RailMode, RailState};
-use crate::tui::sessions::{SessionRow, SessionRowMeta, SessionsPaneState};
+use crate::tui::sessions::{NewSessionChoice, SessionRow, SessionRowMeta, SessionsPaneState};
 use crate::tui::shell::{ShellHitState, SynergyTuiShell, render_live_shell};
-use crate::tui::theme::Attention;
+use crate::tui::trajectory::TrajectoryViewer;
 use crate::tui::transcript::{ToolCard, ToolCardStatus, TranscriptRole, TranscriptState};
 use crate::tui::workspace::{
     ProjectIntent, SessionPaneSnapshot, WorkspaceStore, inline_token, truncate_bytes,
@@ -218,6 +218,7 @@ pub enum TuiEffect {
     NewSession,
     ForkSession(String),
     RefreshSessions,
+    RefreshTrajectory,
     CopyText(String),
     SaveLayout,
     SaveCheckpoint,
@@ -334,6 +335,13 @@ pub struct TuiState {
     pub(crate) next_edit_token: u64,
     pub(crate) active_edit_token: Option<ExternalEditToken>,
     pub(crate) terminal_snapshot: String,
+    pub(crate) trajectory: Option<TrajectoryViewer>,
+    pub(crate) trajectory_history_override: Option<Vec<crate::core::Turn>>,
+    pub(crate) trajectory_revision: u64,
+    pub(crate) new_session_choice: Option<NewSessionChoice>,
+    pub(crate) discard_before_new: Option<(String, Vec<String>, bool)>,
+    pub(crate) status_toast_expires: Option<Instant>,
+    pub(crate) dag_cache: crate::tui::loop_ops::DagPollCache,
 }
 
 impl Default for TuiState {
@@ -433,6 +441,13 @@ impl TuiState {
             next_edit_token: 1,
             active_edit_token: None,
             terminal_snapshot: String::new(),
+            trajectory: None,
+            trajectory_history_override: None,
+            trajectory_revision: 0,
+            new_session_choice: None,
+            discard_before_new: None,
+            status_toast_expires: None,
+            dag_cache: crate::tui::loop_ops::DagPollCache::default(),
         }
     }
 
@@ -452,6 +467,9 @@ impl TuiState {
             Event::Key(key) => crate::tui::keys::handle_key(self, key),
             Event::Mouse(mouse) => crate::tui::mouse::handle_mouse(self, mouse),
             Event::Paste(text) => {
+                if self.trajectory.is_some() || self.new_session_choice_open() {
+                    return TuiAction::None;
+                }
                 if self.navigator.is_some() {
                     if let Some(nav) = self.navigator.as_mut() {
                         for ch in crate::tui::composer::sanitize_composer_text(&text)
@@ -668,68 +686,6 @@ impl TuiState {
         }
     }
 
-    pub fn open_navigator(&mut self, mode: NavigatorMode) {
-        let base_dir = self.workspace.project_cwd();
-        let mut entries = Vec::new();
-        for (idx, ws_id) in self.workspace.project_tabs.iter().enumerate() {
-            let cwd = self
-                .workspace
-                .project_metadata
-                .get(ws_id)
-                .map(|m| m.cwd.clone())
-                .unwrap_or_default();
-            let att = if self.project_approval_count(idx) > 0 {
-                Attention::Blocked
-            } else {
-                Attention::IdleSeen
-            };
-            entries.push(NavigatorEntry {
-                kind: NavigatorEntryKind::Workspace {
-                    workspace_id: ws_id.clone(),
-                    is_worktree: false,
-                },
-                title: self.workspace.project_label(idx),
-                subtitle: cwd,
-                attention: Some(att),
-            });
-            for (sidx, sub) in self
-                .workspace
-                .subtabs_for(ws_id)
-                .into_iter()
-                .enumerate()
-                .skip(1)
-            {
-                entries.push(NavigatorEntry {
-                    kind: NavigatorEntryKind::Page {
-                        workspace_id: ws_id.clone(),
-                        page_id: format!("subtab-{sidx}"),
-                    },
-                    title: sub.name,
-                    subtitle: sub.root,
-                    attention: Some(Attention::IdleSeen),
-                });
-            }
-        }
-        for ag in &self.shell.dashboard.snapshot().agents {
-            entries.push(NavigatorEntry {
-                kind: NavigatorEntryKind::Agent {
-                    agent_id: ag.id.clone(),
-                    headless: matches!(
-                        ag.runtime_mode,
-                        crate::synergy::agent_graph::AgentRuntimeMode::Headless
-                    ),
-                },
-                title: ag.label.clone(),
-                subtitle: format!("{} · {}", ag.host, ag.summary),
-                attention: Some(self.shell.dashboard.agent_attention(&ag.id)),
-            });
-        }
-        let mut nav = NavigatorState::new(entries, base_dir);
-        nav.set_mode(mode);
-        self.navigator = Some(nav);
-        self.dirty = true;
-    }
-
     pub fn apply_dashboard_effect(&mut self, effect: DashboardEffect) {
         if let DashboardEffect::OpenApprovalInspector { ref agent_id, .. } = effect {
             let prompt = self
@@ -909,12 +865,17 @@ impl TuiState {
                 input_tokens,
                 output_tokens,
                 total_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
             } => {
                 self.usage = Some(Usage {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
                     total_tokens: *total_tokens,
-                    ..Usage::default()
+                    cache_read_tokens: *cache_read_tokens,
+                    cache_write_tokens: *cache_write_tokens,
+                    reasoning_tokens: *reasoning_tokens,
                 });
                 self.dirty = true;
             }
@@ -1093,6 +1054,7 @@ impl TuiState {
     }
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = inline_token(&status.into(), 160);
+        self.sync_status_toast();
         self.dirty = true;
     }
     pub fn is_busy(&self) -> bool {
@@ -1101,27 +1063,20 @@ impl TuiState {
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         if busy {
-            let secs = self
-                .busy_since
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_secs();
-            self.composer.set_busy(Some(BusyState::thinking(secs)));
+            let _ = self.busy_since.get_or_insert_with(Instant::now);
         } else {
             self.busy_since = None;
-            self.composer.set_busy(None);
         }
+        self.sync_composer_busy();
         self.dirty = true;
     }
     pub fn tick(&mut self) {
         if self.busy {
-            let secs = self
-                .busy_since
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                .as_secs();
-            self.composer.set_busy(Some(BusyState::thinking(secs)));
-            self.dirty = true;
+            let was_waiting = self.composer.busy() == Some(&BusyState::waiting_approval());
+            self.sync_composer_busy();
+            if !(was_waiting && self.approval_waiting()) {
+                self.dirty = true;
+            }
         }
     }
     pub fn take_dirty(&mut self) -> bool {
@@ -1138,7 +1093,11 @@ impl TuiState {
         self.dirty = true;
     }
     pub fn modal_active(&self) -> bool {
-        self.approval_modal_open || self.navigator.is_some() || self.shell.chrome.rename.is_some()
+        self.trajectory.is_some()
+            || self.new_session_choice_open()
+            || self.approval_modal_open
+            || self.navigator.is_some()
+            || self.shell.chrome.rename.is_some()
     }
     pub fn route_catalog_input(&self, input: &str) -> Result<InputRoute, SlashError> {
         slash::route_input(input)
@@ -1291,6 +1250,7 @@ impl TuiState {
             }
         }
         self.refresh_background_approval_count();
+        self.sync_composer_busy();
         self.dirty = true;
     }
 
@@ -1303,6 +1263,7 @@ impl TuiState {
             self.approval_modal_open = false;
         }
         self.refresh_background_approval_count();
+        self.sync_composer_busy();
         self.dirty = true;
     }
 
@@ -1317,6 +1278,7 @@ impl TuiState {
             self.approval_modal_open = false;
         }
         self.refresh_background_approval_count();
+        self.sync_composer_busy();
         self.dirty = true;
     }
 
@@ -1343,49 +1305,6 @@ impl TuiState {
             .map(|(_, v)| v.len())
             .sum();
         self.approvals.set_background_pending_count(bg);
-    }
-
-    // --- External Editor Token ---
-
-    pub fn begin_external_edit(&mut self) -> Result<ExternalEditToken, String> {
-        if self.active_edit_token.is_some() {
-            return Err("External editor is already active".into());
-        }
-        let id = self.next_edit_token;
-        self.next_edit_token = self.next_edit_token.saturating_add(1);
-        let token = ExternalEditToken {
-            id,
-            project: self.active_project().to_owned(),
-            epoch: self.draft_epoch,
-        };
-        self.active_edit_token = Some(token.clone());
-        Ok(token)
-    }
-
-    pub fn finish_external_edit(
-        &mut self,
-        token: ExternalEditToken,
-        result: Result<String, String>,
-    ) -> Result<bool, String> {
-        let active = self
-            .active_edit_token
-            .take()
-            .ok_or_else(|| "No active external editor session".to_owned())?;
-        if active != token {
-            return Err("External editor token mismatch".into());
-        }
-        let text = result?;
-        if text.len() > MAX_MESSAGE_BYTES {
-            return Err("Editor result exceeds 256 KiB".into());
-        }
-        if self.active_project() != token.project || self.draft_epoch != token.epoch {
-            return Err("External edit not applied: draft changed; current draft retained".into());
-        }
-        let changed = self.input() != text;
-        if changed {
-            self.set_input(text);
-        }
-        Ok(changed)
     }
 }
 

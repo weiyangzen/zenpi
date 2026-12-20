@@ -298,7 +298,7 @@ pub fn dispatch_slash_command(
         }
         SlashCommand::Help { topic } => {
             let text = if topic.as_deref() == Some("input") {
-                Some("Input: Enter sends; Ctrl-J/Shift-Enter newline; Ctrl-W deletes word; Ctrl-R history search; Ctrl-G external editor; Ctrl-B/F6 Navigate/Resize/Copy mode; Ctrl-T Go-to Folder; Alt-P Go-to Navigator; Alt-A Approvals; Alt-R Reasoning; Ctrl-O Tool logs; Alt-C Copy reply.".into())
+                Some("Input: Enter sends; Ctrl-J/Shift-Enter newline; Ctrl-W deletes word; Ctrl-R history search; Ctrl-G external editor; Ctrl-B/F6 Navigate/Resize/Copy mode; Ctrl-T Go-to Folder; Alt-P Go-to Navigator; Alt-T Trajectory; Alt-A Approvals; Alt-R Reasoning; Ctrl-O Tool logs; Alt-C Copy reply.".into())
             } else {
                 slash::help(topic.as_deref())
             };
@@ -424,16 +424,16 @@ pub fn dispatch_slash_command(
             state.set_status("Ready");
         }
         SlashCommand::Trajectory => match agent.as_deref() {
-            Some(ag) => {
-                let res = ag.selected_history().map(|history| {
-                    crate::trajectory::Trajectory::from_turns(&history, None).summary_json()
-                });
-                push_view_json(state, "trajectory", "trajectory failed", res);
+            Some(ag) => match ag.selected_history() {
+                Ok(history) => state.open_trajectory_viewer_with_turns(history),
+                Err(err) => {
+                    state.push_message(MessageRole::Error, format!("trajectory failed: {err}"))
+                }
+            },
+            None => {
+                state.open_trajectory_viewer();
+                state.push_effect(crate::tui::app::TuiEffect::RefreshTrajectory);
             }
-            None => state.push_message(
-                MessageRole::System,
-                "Trajectory viewer available in ZPT-010 (agent busy)",
-            ),
         },
         SlashCommand::Cancel => {
             state.set_status("Interrupt requested");

@@ -30,6 +30,18 @@ use crate::tui::transcript::TranscriptAction;
 pub fn handle_mouse(state: &mut TuiState, ev: MouseEvent) -> TuiAction {
     let now_ms = state.elapsed_ms();
 
+    // 0a. Blocking Trajectory Viewer modal absorbs pointer events & forwards wheel scroll.
+    if let Some(viewer) = state.trajectory.as_mut() {
+        viewer.handle_mouse(ev);
+        state.dirty = true;
+        return TuiAction::Redraw;
+    }
+
+    // 0b. Blocking /new pending-input discard choice modal absorbs pointer events.
+    if state.new_session_choice_open() {
+        return TuiAction::None;
+    }
+
     // 1. Blocking approval modal absorbs all pointer events.
     if state.approval_modal_open && !state.approvals.queue().is_empty() {
         state.approvals.handle_mouse(ev);

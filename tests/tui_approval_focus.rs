@@ -560,3 +560,162 @@ fn retiring_from_another_tab_clears_the_owning_projects_modal() {
         TuiAction::RespondApproval { .. }
     ));
 }
+
+#[test]
+fn claude_code_choice_list_plain_run_command_diff_summary_and_v_toggle() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let render = |s: &mut TuiState| {
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| s.render_bentobox(f, "test")).unwrap();
+        let b = terminal.backend().buffer();
+        (0..b.area.height)
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut s = TuiState::default();
+    let mut req = request("cc-choices");
+    req.preview = Some(ToolPreview::Diff {
+        path: "src/lib.rs".into(),
+        patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n".into(),
+        changed: true,
+        truncated: false,
+        before_bytes: 10,
+        after_bytes: 20,
+        source_sha256: "b".repeat(64),
+    });
+    s.present_approval(req);
+
+    let screen = render(&mut s);
+    assert!(screen.contains("1. Yes"), "{screen}");
+    assert!(
+        screen.contains("2. Yes, and don't ask again for write_file"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("3. No, and tell zenpi what to do differently"),
+        "{screen}"
+    );
+    assert!(screen.contains("+2 -1 lines"), "{screen}");
+    assert!(s.approvals.is_expanded());
+
+    // `v` collapses and re-expands the preview body cleanly.
+    plain(&mut s, KeyCode::Char('v'));
+    assert!(!s.approvals.is_expanded());
+    plain(&mut s, KeyCode::Char('v'));
+    assert!(s.approvals.is_expanded());
+
+    // Plain `run_command` renders the shell command instead of raw JSON arguments.
+    s.retire_approval("cc-choices");
+    let mut cmd_req = request("cc-cmd");
+    cmd_req.tool = "run_command".into();
+    cmd_req.arguments = serde_json::json!({"command": "cargo test --lib"});
+    cmd_req.preview = None;
+    s.present_approval(cmd_req);
+    let cmd_screen = render(&mut s);
+    assert!(cmd_screen.contains("cargo test --lib"), "{cmd_screen}");
+    assert!(!cmd_screen.contains("\"command\""), "{cmd_screen}");
+    assert!(
+        cmd_screen.contains("2. Yes, and don't ask again for run_command"),
+        "{cmd_screen}"
+    );
+
+    // BlueprintWorker omits option 2 (Remember) and keeps 2 options only.
+    s.retire_approval("cc-cmd");
+    let mut worker_req = request("worker-cc");
+    worker_req.origin = ToolOrigin::BlueprintWorker;
+    worker_req.policy_digest = Some("a".repeat(64));
+    worker_req.lease_id = Some("lease".into());
+    s.present_approval(worker_req);
+    let worker_screen = render(&mut s);
+    assert!(worker_screen.contains("1. Yes"), "{worker_screen}");
+    assert!(
+        worker_screen.contains("2. No, and tell zenpi what to do differently"),
+        "{worker_screen}"
+    );
+    assert!(
+        !worker_screen.contains("don't ask again"),
+        "{worker_screen}"
+    );
+}
+
+#[test]
+fn number_two_enters_two_step_confirm_remember_before_granting() {
+    let mut s = TuiState::default();
+    s.present_approval(request("num2-confirm"));
+
+    // Pressing `2` MUST enter 2-step ConfirmRemember and NOT grant immediately.
+    let step1 = plain(&mut s, KeyCode::Char('2'));
+    assert_eq!(step1, TuiAction::Redraw);
+    assert_eq!(
+        s.approvals.stage(),
+        zenpi::tui::approvals::ApprovalStage::ConfirmRemember
+    );
+
+    // Esc cancels back to Select without granting.
+    assert_eq!(plain(&mut s, KeyCode::Esc), TuiAction::Redraw);
+    assert_eq!(
+        s.approvals.stage(),
+        zenpi::tui::approvals::ApprovalStage::Select
+    );
+
+    // `2` then `Enter` grants allow + remember explicitly.
+    assert_eq!(plain(&mut s, KeyCode::Char('2')), TuiAction::Redraw);
+    assert!(matches!(
+        plain(&mut s, KeyCode::Enter),
+        TuiAction::RespondApproval {
+            allow: true,
+            remember: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn stale_preview_hard_blocks_all_allow_keys_including_1_2_y_a_r_enter() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut s = TuiState::default();
+    s.present_approval(request("stale-guard"));
+    assert!(s.approvals.mark_stale("stale-guard"));
+
+    let mut terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    terminal.draw(|f| s.render_bentobox(f, "test")).unwrap();
+    let b = terminal.backend().buffer();
+    let screen: String = (0..b.area.height)
+        .map(|y| {
+            (0..b.area.width)
+                .map(|x| b[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("1. Refresh stale preview [R]"), "{screen}");
+    assert!(screen.contains("2. No, deny"), "{screen}");
+
+    for ch in ['y', 'a', 'r', '1'] {
+        let act = plain(&mut s, KeyCode::Char(ch));
+        assert!(
+            !matches!(act, TuiAction::RespondApproval { allow: true, .. }),
+            "stale preview allowed via `{ch}`: {act:?}"
+        );
+    }
+
+    // Even moving cursor to option 1 and pressing Enter refreshes rather than approving.
+    plain(&mut s, KeyCode::Up);
+    let act_refresh = plain(&mut s, KeyCode::Enter);
+    assert!(
+        !matches!(act_refresh, TuiAction::RespondApproval { allow: true, .. }),
+        "stale preview allowed on Enter: {act_refresh:?}"
+    );
+
+    // Option `2` denies safely (never approves).
+    assert!(matches!(
+        plain(&mut s, KeyCode::Char('2')),
+        TuiAction::RespondApproval { allow: false, .. }
+    ));
+}
