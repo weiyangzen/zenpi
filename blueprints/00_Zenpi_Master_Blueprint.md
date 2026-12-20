@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) ACCEPTED; v4.1 Linge 4-PR Occam Integration Wave (`0/4` open — total `26/30`) IN PROGRESS**.
+> **Status**: **ALL 30 / 30 ITEMS ACCEPTED (v0.2.0 v3 Synergy 14/14 `[x]` + v0.3.0 v4 Refactor 12/12 `[x]` + v4.1 Linge 4-PR Occam Integration 4/4 `[x]`)**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -132,7 +132,7 @@ flowchart TD
   - estimate_basis: ZENPI_V4_PR_INTEGRATION_SPEC.md (~70) + Docs/learn/linge-prs/LINGE_4PRS_1TO1_LEARN.md & source_manifest.tsv (~340) + gate_zpm_v4_pr_canon.sh (~50)
   - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
 
-- [ ] [ZPM-008] Finalize Linge 4-PR Occam Closure, README Sandbox/Trajectory Docs & Full Release Verification (`README.md`, `verify/gates/gate_zpm_v4_pr_closure.sh`): document atomic-write sibling temp files (`.<filename>.zenpi-<pid>-<counter>`) and `/trajectory` (`Alt-T`) KV-cache inspection in `README.md`; prove full `G-RUST` (fmt + clippy default & `--all-features`), `headless_wal_compaction`, `stage1_tool_output`, `tools`, `tui_trajectory`, `tui_approval_focus`, `tui_agents`, `tui_synergy_golden`, `pi_kernel_parity`, `ssh_disconnect_recovery`, `synergy_interop`, `--features remote`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+- [x] [ZPM-008] Finalize Linge 4-PR Occam Closure, README Sandbox/Trajectory Docs & Full Release Verification (`README.md`, `verify/gates/gate_zpm_v4_pr_closure.sh`): document atomic-write sibling temp files (`.<filename>.zenpi-<pid>-<counter>`) and `/trajectory` (`Alt-T`) KV-cache inspection in `README.md`; prove full `G-RUST` (fmt + clippy default & `--all-features`), `headless_wal_compaction`, `stage1_tool_output`, `tools`, `tui_trajectory`, `tui_approval_focus`, `tui_agents`, `tui_synergy_golden`, `pi_kernel_parity`, `ssh_disconnect_recovery`, `synergy_interop`, `--features remote`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L4
   - depends_on: [ZPM-006, ZPM-007, zpp#ZPP-008, zpt#ZPT-010]
   - owned_paths: README.md, verify/gates/gate_zpm_v4_pr_closure.sh
