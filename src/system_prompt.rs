@@ -2,7 +2,7 @@
 //!
 //! Mirrors pi's `buildSystemPrompt`: a concise role and tool guide, optional
 //! `SYSTEM.md` replacement and `APPEND_SYSTEM.md` suffix, the merged
-//! `AGENTS.md` (or `CLAUDE.md`) context files, and one environment line.
+//! `AGENTS.md` context files, and one environment line.
 //! Every file read is bounded; unreadable files are skipped and reported as
 //! diagnostics instead of being guessed at.
 
@@ -18,7 +18,7 @@ pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 /// Bytes read from one `SYSTEM.md` / `APPEND_SYSTEM.md`.
 pub const MAX_SYSTEM_FILE_BYTES: usize = 64 * 1024;
 /// Context file names probed in each directory, in priority order.
-pub const CONTEXT_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+pub const CONTEXT_FILE_NAMES: [&str; 1] = ["AGENTS.md"];
 /// Project configuration directory holding `SYSTEM.md` overrides.
 pub const PROJECT_CONFIG_DIR: &str = ".zenpi";
 /// Marker appended where context or system text was cut at its byte cap.
@@ -132,8 +132,7 @@ fn read_bounded(path: &Path, cap: usize) -> Bounded {
     }
 }
 
-/// `AGENTS.md`, else `CLAUDE.md`, from one directory (pi's fallback order:
-/// an unreadable `AGENTS.md` also falls through to `CLAUDE.md`).
+/// `AGENTS.md` from one directory (Claude Code `CLAUDE.md` is not loaded).
 fn context_file_in(dir: &Path, cap: usize, diagnostics: &mut Vec<String>) -> Option<ContextFile> {
     for name in CONTEXT_FILE_NAMES {
         let path = dir.join(name);
