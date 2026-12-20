@@ -373,4 +373,4 @@ Stage 1 已关闭并由 v2 蓝图取代；清单归档在
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+**MIT + No Claude (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**. See [LICENSE](LICENSE). Excludes Anthropic, Claude, and Claude Code.
