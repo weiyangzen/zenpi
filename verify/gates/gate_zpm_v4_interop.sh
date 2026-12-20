@@ -49,7 +49,7 @@ cargo test --test synergy_interop
 echo "ok: tests/synergy_interop (all v1+v4 interop & CLI tests)"
 
 # 4. b3ehive stack + boundary validation.
-VALIDATOR="${B3_VALIDATOR:-$HOME/.claude/skills/execution-cron-builder/scripts/validate_blueprint_stack.py}"
+VALIDATOR="${B3_VALIDATOR:-$HOME/.codex/skills/execution-cron-builder/scripts/validate_blueprint_stack.py}"
 python3 "${VALIDATOR}" stack "${REPO_ROOT}/blueprints/blueprint_stack.json" --repo-root "${REPO_ROOT}" --strict-budget
 python3 "${VALIDATOR}" boundaries "${REPO_ROOT}/blueprints/blueprint_stack.json" --repo-root "${REPO_ROOT}" --strict-budget
 echo "ok: gate_zpm_v4_interop PASSED"
