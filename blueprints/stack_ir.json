@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "2e0484c112c5f9ceebfbf573be5ec5988855c3f93d74d124a7bfbb56ea670a92"
+      "sha256": "969e0041b1c77dfe2dde15bd6da243196ae5fdb23decc5986a6a204b2f290583"
     },
     {
       "blueprint_id": "zpo",
@@ -16,13 +16,13 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "f6577b45e0d08c8a3db52df779b54067113af5c67c544757876165d3ec06691a"
+      "sha256": "f43d9eef3732c2322d4d570986f4413ad8086cbbef5b5ee27e7f1e171799c399"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "0a1aa863c3be0dc5ecc60ac905548a425544a8a8be47ddc9b80f496937e44772"
+      "sha256": "b0d36e11b837b8c60e91988205537808df6afc661ed9aa78ef7a2b85af6aa7e7"
     }
   ],
   "budget_enforcement": "empirical",
@@ -85,6 +85,11 @@
     },
     {
       "from": "zpm#ZPM-004",
+      "kind": "local",
+      "to": "zpm#ZPM-007"
+    },
+    {
+      "from": "zpm#ZPM-004",
       "kind": "cross",
       "to": "zpo#ZPO-004"
     },
@@ -107,6 +112,31 @@
       "from": "zpm#ZPM-005",
       "kind": "local",
       "to": "zpm#ZPM-006"
+    },
+    {
+      "from": "zpm#ZPM-005",
+      "kind": "cross",
+      "to": "zpp#ZPP-008"
+    },
+    {
+      "from": "zpm#ZPM-006",
+      "kind": "local",
+      "to": "zpm#ZPM-008"
+    },
+    {
+      "from": "zpm#ZPM-007",
+      "kind": "local",
+      "to": "zpm#ZPM-008"
+    },
+    {
+      "from": "zpm#ZPM-007",
+      "kind": "cross",
+      "to": "zpp#ZPP-008"
+    },
+    {
+      "from": "zpm#ZPM-007",
+      "kind": "cross",
+      "to": "zpt#ZPT-010"
     },
     {
       "from": "zpo#ZPO-001",
@@ -254,6 +284,11 @@
       "to": "zpp#ZPP-007"
     },
     {
+      "from": "zpp#ZPP-005",
+      "kind": "local",
+      "to": "zpp#ZPP-008"
+    },
+    {
       "from": "zpp#ZPP-006",
       "kind": "local",
       "to": "zpp#ZPP-007"
@@ -285,6 +320,11 @@
     },
     {
       "from": "zpp#ZPP-007",
+      "kind": "local",
+      "to": "zpp#ZPP-008"
+    },
+    {
+      "from": "zpp#ZPP-007",
       "kind": "cross",
       "to": "zpt#ZPT-007"
     },
@@ -297,6 +337,16 @@
       "from": "zpp#ZPP-007",
       "kind": "cross",
       "to": "zpt#ZPT-009"
+    },
+    {
+      "from": "zpp#ZPP-008",
+      "kind": "cross",
+      "to": "zpm#ZPM-008"
+    },
+    {
+      "from": "zpp#ZPP-008",
+      "kind": "cross",
+      "to": "zpt#ZPT-010"
     },
     {
       "from": "zpt#ZPT-001",
@@ -367,6 +417,16 @@
       "from": "zpt#ZPT-009",
       "kind": "cross",
       "to": "zpm#ZPM-005"
+    },
+    {
+      "from": "zpt#ZPT-009",
+      "kind": "local",
+      "to": "zpt#ZPT-010"
+    },
+    {
+      "from": "zpt#ZPT-010",
+      "kind": "cross",
+      "to": "zpm#ZPM-008"
     }
   ],
   "layers": [
@@ -578,6 +638,64 @@
       "role": "master",
       "source_files": null,
       "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 1000,
+      "capabilities": [],
+      "est_loc": 460,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-007",
+      "layer": "L0",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V4_PR_INTEGRATION_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "Docs",
+          "learn",
+          "linge-prs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v4_pr_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "open"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 160,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-008",
+      "layer": "L4",
+      "owned_paths": [
+        [
+          "README.md"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v4_pr_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "open"
     },
     {
       "blueprint_id": "zpo",
@@ -1090,6 +1208,82 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 2200,
+      "capabilities": [
+        "trajectory-kv-cache",
+        "pi-core-parity"
+      ],
+      "est_loc": 1450,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-008",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "lib.rs"
+        ],
+        [
+          "src",
+          "tool_output.rs"
+        ],
+        [
+          "src",
+          "tools.rs"
+        ],
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "protocols"
+        ],
+        [
+          "src",
+          "trajectory.rs"
+        ],
+        [
+          "src",
+          "core.rs"
+        ],
+        [
+          "src",
+          "context.rs"
+        ],
+        [
+          "src",
+          "slash.rs"
+        ],
+        [
+          "src",
+          "headless.rs"
+        ],
+        [
+          "src",
+          "dag.rs"
+        ],
+        [
+          "tests",
+          "stage1_tool_output.rs"
+        ],
+        [
+          "tests",
+          "tools.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v4_pr_core.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "open"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -1499,6 +1693,106 @@
       "role": "leaf",
       "source_files": null,
       "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 3000,
+      "capabilities": [
+        "trajectory-kv-cache",
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 2150,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-010",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "view_model.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "trajectory.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "approvals.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "composer.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "app.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "keys.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "mouse.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "shell.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "slash.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "host.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "loop_ops.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "terminal.rs"
+        ],
+        [
+          "tests",
+          "tui_trajectory.rs"
+        ],
+        [
+          "tests",
+          "tui_approval_focus.rs"
+        ],
+        [
+          "tests",
+          "tui_agents.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v4_pr_tui.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "open"
     }
   ],
   "owned_paths_policy": "dag_ordered",
@@ -1510,6 +1804,7 @@
     "occam-pruned-platform",
     "pi-core-parity",
     "synergy-bento-tokens",
+    "trajectory-kv-cache",
     "unified-bento-engine"
   ],
   "require_empirical_budget": true,
@@ -1520,6 +1815,7 @@
     "zpm#ZPM-004",
     "zpp#ZPP-001",
     "zpp#ZPP-003",
+    "zpm#ZPM-007",
     "zpp#ZPP-002",
     "zpt#ZPT-001",
     "zpp#ZPP-004",
@@ -1541,6 +1837,9 @@
     "zpt#ZPT-008",
     "zpt#ZPT-009",
     "zpm#ZPM-005",
-    "zpm#ZPM-006"
+    "zpm#ZPM-006",
+    "zpp#ZPP-008",
+    "zpt#ZPT-010",
+    "zpm#ZPM-008"
   ]
 }

@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **ALL 26 / 26 ITEMS ACCEPTED (`v0.2.0` v3 Synergy `14 / 14 [x]` + `v0.3.0` v4 Refactor & Occam's Razor `12 / 12 [x]`)**.
+> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) ACCEPTED; v4.1 Linge 4-PR Occam Integration Wave (`0/4` open — total `26/30`) IN PROGRESS**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -49,6 +49,8 @@ flowchart TD
 | C-PI-MONO-REF | `../pi-mono` | bbb61e34a | V | ZPM-001, ZPP-003 |
 | C-ZPI-V4-REFACTOR-SPEC | `blueprints/ZENPI_V4_REFACTOR_SPEC.md` | 2026-12-19 | V | ZPM-004..006, ZPP-005..007, ZPT-005..009, ZPO-004 |
 | C-HERDR-TUI-LEARN | `Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md` | fc0f99a5c | V | ZPM-004, ZPP-006, ZPP-007, ZPT-005..009 |
+| C-ZPI-V4-PR-SPEC | `blueprints/ZENPI_V4_PR_INTEGRATION_SPEC.md` | 2026-12-20 | V | ZPM-007, ZPP-008, ZPT-010, ZPM-008 |
+| C-LINGE-4PRS-LEARN | `Docs/learn/linge-prs/LINGE_4PRS_1TO1_LEARN.md` | 3808c713a | V | ZPM-007, ZPP-008, ZPT-010, ZPM-008 |
 
 ## Checklist
 
@@ -117,6 +119,29 @@ flowchart TD
   - est_loc: 320
   - estimate_basis: Cargo.toml v0.3.0 bump (~20) + README.md v0.3.0 update (~140) + verify/gates/gate_zpm_v4_release.sh running G-RUST/G-LOAD(2000)/LOC/dual-repo gates (~160)
   - canon: [C-ZPI-V4-REFACTOR-SPEC, C-ZENPI-V2-BASELINE]
+
+- [x] [ZPM-007] Freeze Linge 4-PR (`#14/#16/#17/#19`) 1:1 Learn & Occam Deduplication Canon (`blueprints/ZENPI_V4_PR_INTEGRATION_SPEC.md`, `Docs/learn/linge-prs/LINGE_4PRS_1TO1_LEARN.md`, `Docs/learn/linge-prs/source_manifest.tsv`): record 1:1 audit of all 71 commit-file rows (`18 KEEP_VERBATIM`, `20 PORT_ADAPT`, `33 DEDUPLICATE_DROP`) after merging all 4 PR tips onto `feat/merge-linge-4prs`; lock anti-regression guards (`ZE-201` 24 h timeout ceiling, hidden `dd22b8b1` `estimate_tokens` compaction invariance, `stale_preview` + `ConfirmRemember` approval safety, zero ANSI literals) and validate the 30-item stack via `verify/gates/gate_zpm_v4_pr_canon.sh`
+  - layer: L0
+  - learn_shard: false
+  - depends_on: [ZPM-004]
+  - owned_paths: blueprints/ZENPI_V4_PR_INTEGRATION_SPEC.md, blueprints/blueprint_stack.json, Docs/learn/linge-prs/, verify/gates/gate_zpm_v4_pr_canon.sh
+  - oracle: verify/gates/gate_zpm_v4_pr_canon.sh
+  - tier: T0
+  - budget: loc<1000
+  - est_loc: 460
+  - estimate_basis: ZENPI_V4_PR_INTEGRATION_SPEC.md (~70) + Docs/learn/linge-prs/LINGE_4PRS_1TO1_LEARN.md & source_manifest.tsv (~340) + gate_zpm_v4_pr_canon.sh (~50)
+  - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
+
+- [ ] [ZPM-008] Finalize Linge 4-PR Occam Closure, README Sandbox/Trajectory Docs & Full Release Verification (`README.md`, `verify/gates/gate_zpm_v4_pr_closure.sh`): document atomic-write sibling temp files (`.<filename>.zenpi-<pid>-<counter>`) and `/trajectory` (`Alt-T`) KV-cache inspection in `README.md`; prove full `G-RUST` (fmt + clippy default & `--all-features`), `headless_wal_compaction`, `stage1_tool_output`, `tools`, `tui_trajectory`, `tui_approval_focus`, `tui_agents`, `tui_synergy_golden`, `pi_kernel_parity`, `ssh_disconnect_recovery`, `synergy_interop`, `--features remote`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L4
+  - depends_on: [ZPM-006, ZPM-007, zpp#ZPP-008, zpt#ZPT-010]
+  - owned_paths: README.md, verify/gates/gate_zpm_v4_pr_closure.sh
+  - oracle: verify/gates/gate_zpm_v4_pr_closure.sh
+  - tier: T2
+  - budget: loc<400
+  - est_loc: 160
+  - estimate_basis: README.md sandbox & trajectory addendum (~35) + verify/gates/gate_zpm_v4_pr_closure.sh (~125)
+  - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
 
 ## Decisions
 

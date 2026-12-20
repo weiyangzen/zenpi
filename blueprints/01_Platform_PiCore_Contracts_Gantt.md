@@ -1,9 +1,9 @@
 # 01_Platform_PiCore_Contracts — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `blueprints/01_Platform_PiCore_Contracts_Blueprint.md` (`blueprint_id: zpp`, `sha256: f6577b45e0d08c8a`).
+> **READ-ONLY PROJECTION** generated from `blueprints/01_Platform_PiCore_Contracts_Blueprint.md` (`blueprint_id: zpp`, `sha256: f43d9eef3732c232`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **7** | Accepted `[x]`: **7** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **11,910**
+- Items: **8** | Accepted `[x]`: **7** | Submitted `[_]`: **0** | Open `[ ]`: **1** | Total Est LOC: **13,360**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -14,6 +14,7 @@
 | `L2` | `[x]` | `ZPP-005` | Execute Business Occam's Razor Prune (`teardown`): hard-delete 9 disposable/domain modules (`src/diagnostics.rs`, `src/persona.rs`, `src/exploration.rs`, `src/goal_daemon.rs`, `src/domain_execution.rs`, `src/domain_store.rs`, `src/domains.rs`, `src/runtime_intent.rs`, `src/sync.rs`) and their obsolete tests while moving `"domains.jsonl"` exclusion into `src/session.rs` (`src/remote/sessions.rs`), preserving historical `persona_selected`/runtime-intent session decode & headless `request_fingerprint` normalization, and returning deterministic retired-command errors in `src/slash.rs`/`src/headless.rs`; slim `src/resources.rs` (drop port-lease & resource-bus UI projections while keeping headless `/resources`), `src/b3.rs` (keep handoffs/digests), `src/governance.rs` (keep budgets/fail-closed controls), and remove `arch_owners`/`arch.jsonl` duplication from `src/project_workspace.rs` & `src/worktree/` plus retired `--goal-*` CLI flags from `src/core.rs` | `2,400 / loc<4200` | `[zpm#ZPM-002, zpm#ZPM-004, ZPP-003, ZPP-004]` | `verify/gates/gate_zpp_v4_occam_prune.sh` |
 | `L2` | `[x]` | `ZPP-006` | Collapse Duplicate Layout Engines (`src/layout.rs` -> `src/synergy/bento/`) & Add `herdr` BSP Ergonomics: fold `TabId`, `PaneId`, responsive breakpoints, `ColumnRatios`, `LayoutPreset`, and legacy `LayoutPreferences` migration from `src/layout.rs` (`1,767` LOC) into a single modular `src/synergy/bento/` engine and delete `src/layout.rs`; fix preset-switch `collapsed` slot normalization so `PresetLayoutSpec::validate` never rejects mode/preset switches; separate v1 wire slot IDs (100% preserved for `zenterm`) from live pane capabilities; add `herdr`-learned insulated `prev_focus` MRU history, predictive `panes_after_split` PTY sizing, overlap-first directional focus (`find_in_direction`), outer-edge fallback keyboard resize, and `topology_signature` for stale-drag safety | `2,800 / loc<3800` | `[zpm#ZPM-004, ZPP-001, ZPP-005]` | `verify/gates/gate_zpp_v4_layout_unify.sh` |
 | `L2` | `[x]` | `ZPP-007` | Build `HeadlessAgentBridge` v1, 2,000-Agent Registry Index, Durable Cursor Separation & PTY Alt-Screen/Job-Control Polish (`src/synergy/{mod.rs,bridge.rs,agent_graph.rs,durable.rs}`, `src/dag.rs`, `src/pty_shell.rs`): implement real `HeadlessAgentBridge` v1 (`peek`, `attach`, `steer`, `approve`, `cancel`, `resume` over LF-JSONL) and host-side `AgentRegistry` indexing `2,000+` agents with bounded filter/sort AST (`depth <= 8`, `nodes <= 64`) and bounded `AgentGraphSnapshot` window projection; separate PTY byte offsets, headless event sequences, and historical `goal_daemons` decode in `src/synergy/durable.rs` (never resuming retired `goal:<target>` keys); remove unconditional `--auto` child spawn in `src/dag.rs` (inherit explicit policy + separate stderr); add `?1049h/l` alt-screen tracking, combining-mark preservation, and `herdr`-learned `(pid, start_token)` background job-control tracking in `src/pty_shell.rs` | `1,620 / loc<2600` | `[ZPP-002, ZPP-004, ZPP-005, ZPP-006]` | `verify/gates/gate_zpp_v4_bridge_durable.sh` |
+| `L2` | `[ ]` | `ZPP-008` | Integrate Deduplicated Core, Protocol, Tooling & Trajectory KV-Cache Engine from PRs #16/#17/#19 (`teardown`): verify PR #16 control-char sanitization in `src/tool_output.rs` (`tests/stage1_tool_output.rs`); fix `BlueprintGate::compile` `src/tools.rs:201` hardcoded `120_000` cap to `MAX_COMMAND_TIMEOUT_MS` (`86_400_000`) without regressing `ZE-201` optional no-default semantics (`tests/tools.rs`); add `Usage.reasoning_tokens`/`new`/`reports_cache` in `src/backend.rs` and DeepSeek/Anthropic-proxy/OpenAI/Gemini breakdowns in `src/protocols/{mod,anthropic,google}.rs`; add UI-independent `src/trajectory.rs` (hardening `wire_metadata` for `content_refs`/`annotations`/`native_history`), `src/core.rs` per-request `RequestFingerprint` + TTFT (clearing `pending_request_metadata` on entry), mandatory hidden `dd22b8b1` `src/context.rs` `estimate_tokens` `"request"` exclusion, `/trajectory` in `src/slash.rs` + `src/headless.rs`, `pub mod trajectory;` in `src/lib.rs`, and 4 MiB-bounded `DagStore::snapshot` / `to_agent_graph_snapshot_bounded` in `src/dag.rs` | `1,450 / loc<2200` | `[zpm#ZPM-005, zpm#ZPM-007, ZPP-005, ZPP-007]` | `verify/gates/gate_zpp_v4_pr_core.sh` |
 
 ```mermaid
 flowchart LR
@@ -24,6 +25,7 @@ flowchart LR
     ZPP_005["ZPP-005 [x]"]
     ZPP_006["ZPP-006 [x]"]
     ZPP_007["ZPP-007 [x]"]
+    ZPP_008["ZPP-008 [ ]"]
     ZPP_001 --> ZPP_002
     ZPP_002 --> ZPP_004
     ZPP_003 --> ZPP_004
@@ -35,4 +37,6 @@ flowchart LR
     ZPP_004 --> ZPP_007
     ZPP_005 --> ZPP_007
     ZPP_006 --> ZPP_007
+    ZPP_005 --> ZPP_008
+    ZPP_007 --> ZPP_008
 ```

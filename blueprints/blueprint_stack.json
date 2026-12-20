@@ -55,7 +55,8 @@
     "occam-pruned-platform",
     "unified-bento-engine",
     "headless-agent-bridge-v1",
-    "herdr-adaptive-tui"
+    "herdr-adaptive-tui",
+    "trajectory-kv-cache"
   ],
   "boundaries": {
     "platform_root": "src/synergy",
