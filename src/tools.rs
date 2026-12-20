@@ -198,7 +198,7 @@ impl BlueprintGate {
         }
         if policy.max_actions == 0
             || policy.max_actions > 1_000_000
-            || !(1..=120_000).contains(&policy.max_command_timeout_ms)
+            || !(1..=MAX_COMMAND_TIMEOUT_MS).contains(&policy.max_command_timeout_ms)
             || !(1..=MAX_COMMAND_OUTPUT_BYTES).contains(&policy.max_command_output_bytes)
         {
             return Err(invalid(
@@ -3565,7 +3565,12 @@ impl Tool for RunCommandTool {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "maxLength": MAX_COMMAND_BYTES },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 86400000 }
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_COMMAND_TIMEOUT_MS,
+                        "description": "Optional timeout in milliseconds (no default; capped at the 24h host ceiling). Tighter worker budgets still apply."
+                    }
                 },
                 "required": ["command"],
                 "additionalProperties": false

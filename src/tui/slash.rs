@@ -423,6 +423,18 @@ pub fn dispatch_slash_command(
             state.clear_messages();
             state.set_status("Ready");
         }
+        SlashCommand::Trajectory => match agent.as_deref() {
+            Some(ag) => {
+                let res = ag.selected_history().map(|history| {
+                    crate::trajectory::Trajectory::from_turns(&history, None).summary_json()
+                });
+                push_view_json(state, "trajectory", "trajectory failed", res);
+            }
+            None => state.push_message(
+                MessageRole::System,
+                "Trajectory viewer available in ZPT-010 (agent busy)",
+            ),
+        },
         SlashCommand::Cancel => {
             state.set_status("Interrupt requested");
             return SlashDispatchAction::Interrupt;

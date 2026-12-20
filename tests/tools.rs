@@ -661,6 +661,57 @@ fn worker_context(
     (context.with_blueprint_gate(gate).unwrap(), revoke)
 }
 
+#[cfg(unix)]
+#[test]
+fn longer_host_ceiling_does_not_override_worker_timeout_budget() {
+    let root = tempdir().unwrap();
+    let host_context = ToolContext::new(root.path()).unwrap();
+    let tool = tools::RunCommandTool;
+    let schema = tool.definition().input_schema;
+    assert_eq!(
+        schema["properties"]["timeout_ms"]["maximum"],
+        tools::MAX_COMMAND_TIMEOUT_MS
+    );
+    let max_ok = tool
+        .invoke(
+            &host_context,
+            json!({"command": "printf ok", "timeout_ms": tools::MAX_COMMAND_TIMEOUT_MS})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(max_ok["stdout"], "ok");
+    for invalid_timeout in [0, tools::MAX_COMMAND_TIMEOUT_MS + 1] {
+        let err = tool
+            .invoke(
+                &host_context,
+                json!({"command": "touch must-not-run", "timeout_ms": invalid_timeout})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), ToolErrorCode::InvalidArguments);
+    }
+    assert!(!root.path().join("must-not-run").exists());
+
+    for budget in [1_000, 600_000] {
+        let mut spec = worker_policy();
+        spec.max_command_timeout_ms = budget;
+        let (context, _) = worker_context(root.path(), spec);
+        let result = tool.invoke(
+            &context,
+            json!({"command": "echo safe", "timeout_ms": 600_000})
+                .as_object()
+                .unwrap(),
+        );
+        if budget == 1_000 {
+            assert_eq!(result.unwrap_err().code(), ToolErrorCode::PolicyDenied);
+        } else {
+            assert_eq!(result.unwrap()["stdout"], "safe\n");
+        }
+    }
+}
+
 #[test]
 fn worker_gate_is_immutable_digest_bound_and_deny_over_allow() {
     let root = tempdir().unwrap();
@@ -767,6 +818,17 @@ fn worker_preflight_rejects_unknown_effects_network_and_general_shell() {
     for spec in [unknown, network] {
         assert!(tools::BlueprintGate::compile(&context, spec, lease.clone(), now).is_err());
     }
+    for timeout_ms in [0, tools::MAX_COMMAND_TIMEOUT_MS + 1] {
+        let mut spec = worker_policy();
+        spec.max_command_timeout_ms = timeout_ms;
+        assert!(tools::BlueprintGate::compile(&context, spec, lease.clone(), now).is_err());
+    }
+    let mut max_timeout_spec = worker_policy();
+    max_timeout_spec.max_command_timeout_ms = tools::MAX_COMMAND_TIMEOUT_MS;
+    assert!(
+        tools::BlueprintGate::compile(&context, max_timeout_spec, lease.clone(), now).is_ok(),
+        "BlueprintGate::compile must accept budgets up to MAX_COMMAND_TIMEOUT_MS"
+    );
     for command in [
         "rm -rf src",
         "curl example.com",
