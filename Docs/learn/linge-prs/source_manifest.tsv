@@ -1,0 +1,72 @@
+pr_num	commit_sha	file_path	status	added	deleted	verdict	notes
+PR#14	56e8da2c	Docs/Zenpi_TUI_Manual_Test_Checklist.md	M	26	2	DEDUPLICATE_DROP	Legacy src/tui.rs Round 6 manual tmux notes (180x50 slash escape & why 1-owner turns cannot queue 2 approvals); 28 other PR#14 commits already in main
+PR#16	88d72ea3	src/tool_output.rs	M	5	0	KEEP_VERBATIM	Sanitize control chars (is_control && !\n\r\t -> ?) in OutputProgress::canonical_kind; raw snapshot/artifacts stay bit-exact; missing in main:344-347
+PR#16	88d72ea3	tests/stage1_tool_output.rs	M	58	6	KEEP_VERBATIM	Adds canonical_progress_sanitizes_controls_without_changing_raw_output and ViewEvent::validate() assertions on live JSONL progress
+PR#17	d8d13d75	README.md	M	17	0	PORT_ADAPT	Drop 30s default/600s cap text (main ZE-201 already has 24h cap & no default); keep atomic-write sibling temp file sandbox note (.<filename>.zenpi-<pid>-<counter>)
+PR#17	d8d13d75	src/tools.rs	M	7	3	PORT_ADAPT	DO NOT downgrade MAX_COMMAND_TIMEOUT_MS (already 86_400_000 in main) or restore 30s default; DO fix leftover hardcoded 120_000 in BlueprintGate::compile (src/tools.rs:201) & literal 86400000 (:3568)
+PR#17	d8d13d75	tests/stage1_tool_output.rs	M	2	1	DEDUPLICATE_DROP	Obsolete test assertion expecting JSON envelope in tool message content (changed to plain text by ZE-213)
+PR#17	d8d13d75	tests/tools.rs	M	84	2	PORT_ADAPT	Drop 30s default/600s cap assertions; port worker-budget precedence & BlueprintGate::compile upper-bound tests adapted to MAX_COMMAND_TIMEOUT_MS (86_400_000)
+PR#19	f34b2c66	BLUEPRINT.md	A	172	0	DEDUPLICATE_DROP	Repo-root feature blueprint conflicts with canonical blueprints/ directory and lists stale TypeScript/blessed Phase 4-9 tasks
+PR#19	f34b2c66	Docs/learn/ui-trajectory/DESIGN_FINALIZED.md	A	434	0	DEDUPLICATE_DROP	Early design notes targeting blessed/legacy Gantt TUI; superseded by v4 modular TUI architecture
+PR#19	f34b2c66	Docs/learn/ui-trajectory/INTERACTION_DESIGN.md	A	451	0	DEDUPLICATE_DROP	Early interaction spec targeting legacy BentoBox/Gantt; superseded by v4 TUI
+PR#19	f34b2c66	Docs/learn/ui-trajectory/LEARNING_REPORT.md	A	291	0	DEDUPLICATE_DROP	External deepseek-harness ui-trajectory learning report; design already extracted into src/trajectory.rs
+PR#19	f34b2c66	Docs/learn/ui-trajectory/architecture_overview.md	A	270	0	DEDUPLICATE_DROP	TypeScript ui-trajectory architecture notes (what depth); not needed in repo root docs
+PR#19	f34b2c66	Docs/learn/ui-trajectory/core_design_extraction.md	A	364	0	DEDUPLICATE_DROP	TypeScript data model extraction; Rust realization lives in src/trajectory.rs
+PR#19	f34b2c66	Docs/learn/ui-trajectory/source_files.txt	A	31	0	DEDUPLICATE_DROP	External deepseek-harness file list scratch artifact
+PR#19	f34b2c66	Docs/learn/ui-trajectory/source_manifest.tsv	A	32	0	DEDUPLICATE_DROP	External deepseek-harness manifest scratch artifact
+PR#19	b7b1fba5	BLUEPRINT.md	M	46	19	DEDUPLICATE_DROP	Updates stale root BLUEPRINT.md with blessed Phase 4-9 timeline
+PR#19	b7b1fba5	Docs/learn/ui-trajectory/PHASE_1-3_COMPLETE.md	A	318	0	DEDUPLICATE_DROP	Phase 1-3 milestone summary referencing blessed/TypeScript stack
+PR#19	68c672b9	BLUEPRINT.md	M	10	7	DEDUPLICATE_DROP	Updates stale root BLUEPRINT.md Phase 4 status
+PR#19	68c672b9	Docs/learn/ui-trajectory/IMPLEMENTATION.md	A	72	0	DEDUPLICATE_DROP	Documents legacy src/tui.rs/Gantt/Arch wiring; superseded by v4 blueprint
+PR#19	68c672b9	src/backend.rs	M	35	0	KEEP_VERBATIM	Use dd22b8b1 reconciled form (+25): main already has cache_read/cache_write (ZE-225); add reasoning_tokens, Usage::new, Usage::reports_cache
+PR#19	68c672b9	src/core.rs	M	65	6	KEEP_VERBATIM	Use dd22b8b1 reconciled form (+68/-12): RequestFingerprint, TTFT, request metadata persistence, reasoning_tokens in compaction sum; clear pending_request_metadata on entry
+PR#19	68c672b9	src/headless.rs	M	16	0	KEEP_VERBATIM	Adds headless /trajectory slash execution returning Trajectory::summary_json() (or agent_busy when locked)
+PR#19	68c672b9	src/lib.rs	M	1	0	KEEP_VERBATIM	Exports pub mod trajectory;
+PR#19	68c672b9	src/protocols/anthropic.rs	M	3	3	KEEP_VERBATIM	Use dd22b8b1 reconciled form (+1): set reasoning_tokens: 0 alongside main's existing cache_read/cache_write
+PR#19	68c672b9	src/protocols/google.rs	M	3	3	KEEP_VERBATIM	Use dd22b8b1 reconciled form (+1): populate reasoning_tokens: thoughts alongside main's existing cache_read
+PR#19	68c672b9	src/protocols/mod.rs	M	69	3	KEEP_VERBATIM	Use dd22b8b1 reconciled form (+69/-12): add DeepSeek prompt_cache_hit_tokens, Anthropic-proxy cache spellings, reasoning_tokens, and usage_tests
+PR#19	68c672b9	src/slash.rs	M	11	0	KEEP_VERBATIM	Adds SlashCommand::Trajectory, COMMAND_SPECS entry, and parse("trajectory")
+PR#19	68c672b9	src/trajectory.rs	A	904	0	KEEP_VERBATIM	Pure UI-independent Trajectory projection, RequestFingerprint, KV-cache verdict engine (Ok/Info/Warn/Miss), search, summary_json; harden wire_metadata for content_refs/native_history
+PR#19	68c672b9	src/tui.rs	M	167	3	PORT_ADAPT	Legacy monolith deleted in v4; port Alt-T, /trajectory, TrajectoryViewer modal, and Usage cache/reasoning tracking into src/tui/{app,keys,mouse,shell,slash,host}.rs (lazy history load)
+PR#19	68c672b9	src/tui/trajectory.rs	A	1339	0	PORT_ADAPT	Refactor 3-level TrajectoryViewer onto v4 TuiTheme (remove ~35 hardcoded Color::* & Modifier::REVERSED), overlay.rs, cells.rs; decouple from agents.rs; cap/lazy-load worker journals (<=4 MiB)
+PR#19	68c672b9	src/view_model.rs	M	13	0	KEEP_VERBATIM	Adds zero-omitted cache_read_tokens, cache_write_tokens, reasoning_tokens to ViewEventKind::Usage and ProviderEvent::Usage mapping
+PR#19	68c672b9	tests/governance.rs	M	1	5	DEDUPLICATE_DROP	Unnecessary in main: tests/governance.rs:39 already uses ..Default::default()
+PR#19	68c672b9	tests/resume_compact_owner.rs	M	1	5	DEDUPLICATE_DROP	Unnecessary in main: tests/resume_compact_owner.rs:42 already uses ..Default::default()
+PR#19	68c672b9	tests/stage1_context_checkpoint.rs	M	1	1	DEDUPLICATE_DROP	Unnecessary in main: tests/stage1_context_checkpoint.rs:42 already uses ..Default::default()
+PR#19	68c672b9	tests/stage1_input_host.rs	M	1	5	DEDUPLICATE_DROP	Unnecessary in main: tests/stage1_input_host.rs:787 already uses ..Default::default()
+PR#19	68c672b9	tests/tui_trajectory.rs	A	399	0	PORT_ADAPT	Keep core trajectory/KV/estimate_tokens tests verbatim (from dd22b8b1); adapt TUI render/key tests to v4 render_live_shell_to_buffer
+PR#19	68c672b9	tests/tui_transcript_ux.rs	M	2	10	DEDUPLICATE_DROP	Unnecessary in main: tests/tui_transcript_ux.rs:310-328 already use ..Default::default()
+PR#19	dd22b8b1	src/backend.rs	M	25	0	KEEP_VERBATIM	Reconciled merge delta over ZE-225 (reasoning_tokens + Usage::new/reports_cache)
+PR#19	dd22b8b1	src/context.rs	M	14	1	KEEP_VERBATIM	CRITICAL HIDDEN MERGE FIX: subtract local "request" metadata bytes in estimate_tokens() so trajectory bookkeeping never shifts compaction thresholds (headless_wal_compaction)
+PR#19	dd22b8b1	src/core.rs	M	68	12	KEEP_VERBATIM	Reconciled merge delta over ZE-232 (preserves tool-call usage anchor, adds reasoning_tokens sum + request metadata)
+PR#19	dd22b8b1	src/protocols/anthropic.rs	M	1	0	KEEP_VERBATIM	Reconciled merge delta (+reasoning_tokens: 0)
+PR#19	dd22b8b1	src/protocols/google.rs	M	1	0	KEEP_VERBATIM	Reconciled merge delta (+reasoning_tokens: thoughts)
+PR#19	dd22b8b1	src/protocols/mod.rs	M	69	12	KEEP_VERBATIM	Reconciled merge delta over ZE-225 parse_usage (adds DeepSeek/Anthropic-proxy/reasoning counters + usage_tests)
+PR#19	dd22b8b1	tests/tui_trajectory.rs	A	412	0	PORT_ADAPT	Adds critical estimate_tokens(&history) == estimate_tokens(&stripped) compaction-invariance test inside merge commit
+PR#19	94173a60	Docs/learn/ui-trajectory/IMPLEMENTATION.md	M	22	4	DEDUPLICATE_DROP	Documents legacy Gantt Agents section & approval fixes
+PR#19	94173a60	src/dag.rs	M	51	0	PORT_ADAPT	Adds DagSnapshot, MailboxCounts, and 4 MiB-bounded DagStore::snapshot(max_bytes); pair with to_agent_graph_snapshot_bounded for v4 Dashboard + Trajectory L1
+PR#19	94173a60	src/tui.rs	M	290	54	PORT_ADAPT	Drop Gantt pane hunks (superseded by v4 Dashboard/DAG); port approval_waiting() spinner fix, bare y/n composer intercept, and clean transcript notice into v4 tui/{app,composer,keys,terminal}.rs
+PR#19	94173a60	src/tui/agents.rs	A	591	0	DEDUPLICATE_DROP	Legacy Gantt pane Agents projection; superseded by v4 src/tui/{dashboard,dag,drawer,rail}.rs
+PR#19	94173a60	src/tui/trajectory.rs	M	47	37	PORT_ADAPT	Adds inset zoom geometry, select_agent(), coordination-node empty-journal handling, and record_line padding fix; port into v4 tui/trajectory.rs
+PR#19	94173a60	tests/tui_agents.rs	A	189	0	PORT_ADAPT	Drop legacy Gantt pane tests; port bare y/n composer approval tests & waiting-state assertions adapted to v4 TuiState
+PR#19	94173a60	tests/tui_trajectory.rs	M	1	1	PORT_ADAPT	Updates empty-trajectory assertion text ("No records yet")
+PR#19	00984ff1	src/layout.rs	M	5	3	DEDUPLICATE_DROP	Legacy LayoutPreset left-column pane reorder (Arch/Resources/ProjectConversation); deleted/superseded by v4 bento.rs
+PR#19	00984ff1	src/tui/agents.rs	M	59	4	PORT_ADAPT	Drop agents.rs overall, but carry over the 5-line idle timeline horizon gem (horizon = max(updated_ms) when all idle) into v4 tui/trajectory.rs timeline_bar
+PR#19	00984ff1	tests/layout.rs	M	15	15	DEDUPLICATE_DROP	Updates legacy LayoutPreset focus order assertions
+PR#19	00984ff1	tests/tui_bentobox.rs	M	6	4	DEDUPLICATE_DROP	Updates legacy BentoBox pane focus order assertions
+PR#19	00984ff1	tests/tui_interaction.rs	M	2	1	DEDUPLICATE_DROP	Updates legacy top-left pane split drag target to Arch
+PR#19	fe501273	Docs/learn/ui-trajectory/IMPLEMENTATION.md	M	9	3	DEDUPLICATE_DROP	Documents legacy inline approval in Arch/Discussion prompt
+PR#19	fe501273	src/tui.rs	M	334	71	PORT_ADAPT	Drop ApprovalLane::Arch (deleted in v4); selectively port compact diff stats (+N -M lines, before->after bytes) & v-expand UX into v4 src/tui/approvals.rs
+PR#19	fe501273	tests/approval_cap.rs	M	18	3	PORT_ADAPT	Review/adapt only if inline compact preview becomes default; keep truncation warning visibility invariant
+PR#19	fe501273	tests/tui_agents.rs	M	94	1	DEDUPLICATE_DROP	Tests legacy Arch lane & legacy inline prompt coordinates; replace with v4 ApprovalInspectorState tests
+PR#19	fe501273	tests/tui_approval_focus.rs	M	2	0	DEDUPLICATE_DROP	Legacy `v` expand step for deleted src/tui.rs overlay
+PR#19	fe501273	tests/tui_transcript_ux.rs	M	2	1	DEDUPLICATE_DROP	Legacy prompt form title string check
+PR#19	fe501273	tools/tui_composer_smoke.py	M	4	4	DEDUPLICATE_DROP	Legacy PTY smoke title check (`Approval required 1/`)
+PR#19	fe501273	tools/tui_project_workspace_smoke.py	M	2	2	DEDUPLICATE_DROP	Legacy PTY smoke title check (`Approvalrequired1/`)
+PR#19	6011341e	Docs/learn/ui-trajectory/IMPLEMENTATION.md	M	8	1	DEDUPLICATE_DROP	Documents legacy Claude Code choice list in src/tui.rs
+PR#19	6011341e	src/tui.rs	M	235	148	PORT_ADAPT	Port Claude Code 1/2/3 choice list, plain run_command display, compact_choice_lines into v4 src/tui/approvals.rs — MUST FIX missing stale_preview guard & preserve 2-step ConfirmRemember (ZPT-007)!
+PR#19	6011341e	tests/tui_agents.rs	M	4	4	PORT_ADAPT	Adapt `❯ 1. Yes` / `❯ 3. No` assertions to v4 approvals tests
+PR#19	6011341e	tests/tui_approval_focus.rs	M	35	12	PORT_ADAPT	Adapt choice list assertions while KEEPING ConfirmRemember & stale_preview hard-disable tests
+PR#19	6a63959b	src/tui.rs	M	12	3	DEDUPLICATE_DROP	Obsolete in v4: periodic 5-second active_resource_job was deleted in v4 Occam's Razor (src/tui/host.rs:4)
+PR#19	3808c713	src/tui.rs	M	232	14	PORT_ADAPT	Port /new pending-input discard choice into v4 src/tui/{app,host,keys,loop_ops,shell}.rs using TuiTheme/overlay.rs; fix WouldBlock async cancel race & attachment handling
+PR#19	3808c713	tests/tui_agents.rs	M	45	0	PORT_ADAPT	Port new_session_choice_discards_pending_inputs_or_keeps_them to v4 test harness

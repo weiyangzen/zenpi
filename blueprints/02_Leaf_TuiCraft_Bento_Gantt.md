@@ -1,9 +1,9 @@
 # 02_Leaf_TuiCraft_Bento — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md` (`blueprint_id: zpt`, `sha256: 0a1aa863c3be0dc5`).
+> **READ-ONLY PROJECTION** generated from `blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md` (`blueprint_id: zpt`, `sha256: b0d36e11b837b8c6`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **9** | Accepted `[x]`: **9** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **19,670**
+- Items: **10** | Accepted `[x]`: **9** | Submitted `[_]`: **0** | Open `[ ]`: **1** | Total Est LOC: **21,820**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -16,6 +16,7 @@
 | `L3` | `[x]` | `ZPT-007` | Slim Dual BentoBox Interaction & Build Modular Live Coding Panes (`teardown`, `src/tui/{bento,panes,transcript,composer,palette,approvals,files,sessions,pty}.rs`): slim `src/tui/bento.rs` (`2,691` -> `~800` LOC) to consume `src/synergy/bento/` pure geometry + `src/tui/cells.rs` shared borders/scrollbars with `33ms` throttled topology-guarded drags, `grab_offset`, and zero render-time layout mutation; extract and modernize all live coding panes into focused modules (`< 1,500` LOC each): typed pane registry (`panes.rs`), incremental `src/render.rs`-backed streaming conversation (`transcript.rs`), multiline IME/paste/history-search composer docked inside active Chat (`composer.rs`), unified slash + `@` file palette (`palette.rs`), single authoritative approval review component enforcing `stale_preview` (`approvals.rs`), live files/diff viewer (`files.rs`), session picker/replay (`sessions.rs`), and per-pane `?1049h`-aware live PTY presentation (`pty.rs`) | `4,650 / loc<5000` | `[ZPT-005, ZPT-006, zpp#ZPP-006, zpp#ZPP-007]` | `verify/gates/gate_zpt_v4_live_panes.sh` |
 | `L3` | `[x]` | `ZPT-008` | Refactor Headless Agent Dashboard + Viewport-Bounded 2k-Agent Sugiyama DAG + Real Action Drawer (`src/tui/{dashboard.rs,dag.rs,drawer.rs}`): split and slim `src/tui/dashboard.rs` (`3,182` -> `~1,650` LOC across 3 files); replace full-cluster DAG canvas allocation with `O(nodes + edges + vw * vh)` viewport-clipped `dag.rs` + structural topology cache (heartbeats never re-run Sugiyama); add virtualized scrollable Independent Bento Cards reaching all `2,000+` agents from `AgentRegistry` using unified 5-state `Attention` (`Dots`/`Symbols`) and bounded filter AST; wire `drawer.rs` (`Peek / Attach / Approve / Deny / Steer / Cancel`) to emit typed `Effect`s routed to `HeadlessAgentBridge` and the single approval inspector (zero boolean swallowing!) | `1,740 / loc<2400` | `[ZPT-005, ZPT-007, zpp#ZPP-007]` | `verify/gates/gate_zpt_v4_dashboard.sh` |
 | `L3` | `[x]` | `ZPT-009` | Complete Default TUI Cutover, Teardown 24.9k `src/tui.rs` Monolith & Visual Anti-Slop Golden Verification (`teardown`): delete the 24,973-LOC `src/tui.rs` monolith, `synergy_mode_active` dual flag, `/synergy` command, 5-row legacy header, permanent footer, `Arch` console, `GoalConversation` duplicate lane, `Gantt`, `ResourcesZoom`, concurrency `[↑][↓]` spinners, and all 8 stub `"-"` renderers; assemble clean modular `src/tui/{mod,app,host,terminal,keys,mouse,shell,workspace,remote}.rs` (`<= 1,200` LOC each) with contextual keyboard routing (`Composer / PTY / Navigate / Resize / Copy / Approval / Dashboard / Modal`) resolving all `Alt-*` conflicts and guarding `Ctrl-W`; launch directly into the calm `herdr x zenterm` live TUI by default; replace `include_str!("../src/tui.rs")` in `tests/tui_task.rs` with behavioral coverage and lock live default/multi-pane/dashboard goldens in `tests/tui_synergy_golden.rs` | `4,300 / loc<4800` | `[ZPT-007, ZPT-008, zpp#ZPP-007]` | `verify/gates/gate_zpt_v4_default_cutover.sh` |
+| `L3` | `[ ]` | `ZPT-010` | Integrate v4-Adapted Trajectory Viewer, Hardened Claude-Code Approvals, `/new` Pending-Input Choice & Status/DAG Wiring (`teardown`): propagate cache/reasoning counters on `ViewEventKind::Usage` (`src/view_model.rs`, `src/tui/app.rs`); port 3-level `src/tui/trajectory.rs` (`Alt-T` / `/trajectory`, `<= 1,150` LOC) 100% onto `TuiTheme` + `overlay.rs` + `cells.rs` (zero hardcoded ANSI `Color::*` or `Modifier::REVERSED`, lazy open, `<= 4 MiB` bounded worker journal load, `00984ff1` idle timeline horizon fix); add `BusyState::waiting_approval()`, safe bare `y`/`n` composer intercept, and Claude Code numbered `1/2/3` approval choice list + plain `run_command` / `+N -M` diff summary in `src/tui/approvals.rs` while strictly preserving `stale_preview` hard-disable and 2-step `ConfirmRemember`; port `/new` pending-input discard modal with fail-closed default and synchronous locked cancel-or-abort; surface `state.set_status(...)` via ephemeral `ToastStack` and wire mtime-cached 4 MiB-bounded `.zenpi/dag.json` refresh into Dashboard & Trajectory L1; lock coverage in `tests/tui_trajectory.rs`, `tests/tui_approval_focus.rs`, and `tests/tui_agents.rs` | `2,150 / loc<3000` | `[zpm#ZPM-007, zpp#ZPP-008, ZPT-009]` | `verify/gates/gate_zpt_v4_pr_tui.sh` |
 
 ```mermaid
 flowchart LR
@@ -28,6 +29,7 @@ flowchart LR
     ZPT_007["ZPT-007 [x]"]
     ZPT_008["ZPT-008 [x]"]
     ZPT_009["ZPT-009 [x]"]
+    ZPT_010["ZPT-010 [ ]"]
     ZPT_001 --> ZPT_002
     ZPT_001 --> ZPT_003
     ZPT_002 --> ZPT_004
@@ -40,4 +42,5 @@ flowchart LR
     ZPT_007 --> ZPT_008
     ZPT_007 --> ZPT_009
     ZPT_008 --> ZPT_009
+    ZPT_009 --> ZPT_010
 ```

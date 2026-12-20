@@ -106,6 +106,19 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [agent-relation-dag, durable-session-recovery, headless-agent-bridge-v1]
   - canon: [C-ZPI-V4-REFACTOR-SPEC, C-HERDR-TUI-LEARN]
 
+- [ ] [ZPP-008] Integrate Deduplicated Core, Protocol, Tooling & Trajectory KV-Cache Engine from PRs #16/#17/#19 (`teardown`): verify PR #16 control-char sanitization in `src/tool_output.rs` (`tests/stage1_tool_output.rs`); fix `BlueprintGate::compile` `src/tools.rs:201` hardcoded `120_000` cap to `MAX_COMMAND_TIMEOUT_MS` (`86_400_000`) without regressing `ZE-201` optional no-default semantics (`tests/tools.rs`); add `Usage.reasoning_tokens`/`new`/`reports_cache` in `src/backend.rs` and DeepSeek/Anthropic-proxy/OpenAI/Gemini breakdowns in `src/protocols/{mod,anthropic,google}.rs`; add UI-independent `src/trajectory.rs` (hardening `wire_metadata` for `content_refs`/`annotations`/`native_history`), `src/core.rs` per-request `RequestFingerprint` + TTFT (clearing `pending_request_metadata` on entry), mandatory hidden `dd22b8b1` `src/context.rs` `estimate_tokens` `"request"` exclusion, `/trajectory` in `src/slash.rs` + `src/headless.rs`, `pub mod trajectory;` in `src/lib.rs`, and 4 MiB-bounded `DagStore::snapshot` / `to_agent_graph_snapshot_bounded` in `src/dag.rs`
+  - layer: L2
+  - teardown: true
+  - depends_on: [zpm#ZPM-005, zpm#ZPM-007, ZPP-005, ZPP-007]
+  - owned_paths: src/lib.rs, src/tool_output.rs, src/tools.rs, src/backend.rs, src/protocols/, src/trajectory.rs, src/core.rs, src/context.rs, src/slash.rs, src/headless.rs, src/dag.rs, tests/stage1_tool_output.rs, tests/tools.rs, verify/gates/gate_zpp_v4_pr_core.sh
+  - oracle: verify/gates/gate_zpp_v4_pr_core.sh
+  - tier: T2
+  - budget: loc<2200
+  - est_loc: 1450
+  - estimate_basis: PR #16 (+63) + PR #17 adapted BlueprintGate/tests (+60) + Usage/protocols (+105) + src/trajectory.rs (+920) + core/context/slash/headless/dag/lib (+220) + gate (~82)
+  - capability: [trajectory-kv-cache, pi-core-parity]
+  - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.
