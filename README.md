@@ -68,6 +68,15 @@ approval was pending. Plain stdin EOF drains an accepted model turn; when EOF
 leaves nobody able to answer a side-effect approval, that approval is denied
 rather than hanging or silently executing.
 
+Atomic workspace writes (`write_file` / `edit_file`) stage content in a
+same-directory temporary sibling named `.<filename>.zenpi-<pid>-<counter>` and
+atomically rename into place; per-file OS sandboxes that restrict writes by
+exact filename must permit this sibling pattern in the target directory.
+`run_command` accepts an optional explicit `timeout_ms` up to
+`MAX_COMMAND_TIMEOUT_MS` (24 hours; tighter worker policy budgets still apply),
+while separate provider HTTP and outer-driver timeouts remain enforced
+independently.
+
 Session startup reads have a hard 256 MiB journal-byte cap: an oversized
 existing journal is rejected before parsing or permission changes. Each
 backend keeps one pooled HTTP agent (keep-alive), and cancellation reaches
@@ -96,6 +105,9 @@ New in `v0.3.0`:
 - **Hardened SSH Live Recovery & Occam's Razor Pruning (`src/ssh/`, `src/synergy/durable.rs`)**: retired 11 disposable/domain/LAN-scanner modules (`diagnostics`, `persona`, `net_probe`, `cluster`, `exploration`, `goal_daemon`, `domain_execution`, `domain_store`, `domains`, `runtime_intent`, `sync`); fixed SSH headless resume to emit standard LF-JSONL `{"type":"resume","from_sequence":N}` frames, strict contiguous `SeenSequenceTracker` gap protection, unified `ProxyJump` host-key checks, and per-host isolated non-blocking reconnects.
 - **Synergy CLI & Interop**: `zenpi layout export [preset|freeform|dashboard]`, `zenpi layout import <file> [--out <dest>]`, `zenpi dag snapshot [--project <dir>] [--json] [--logical-only]`, `zenpi ssh attach <target> [--config <path>] [--dry-run|--exec]`, `zenpi ssh recover <checkpoint.json>`.
 - **Owned Rust `pi` Kernel Parity**: pinned 1:1 learn-back parity tests against `../pi-mono` (`bbb61e34a`) via `tests/pi_kernel_parity.rs`.
+- **v4.1 PR #14/#16/#17/#19 Integration (`blueprints/ZENPI_V4_PR_INTEGRATION_SPEC.md`)**:
+  - **Trajectory & KV-Cache Diagnostics (`Alt-T` / `/trajectory`)**: UI-independent per-request `RequestFingerprint` + TTFT + KV-cache verdict engine (`src/trajectory.rs`), multi-provider cache/reasoning usage parsing (OpenAI/DeepSeek/Anthropic/Gemini), headless `/trajectory` JSON summary, and 3-level v4-themed TUI viewer (`src/tui/trajectory.rs`, lazy open, `<= 4 MiB` worker cap) with zero compaction-threshold drift (`src/context.rs`).
+  - **Hardened Approvals, `/new` Choice & Headless Control Sanitization**: Claude-Code numbered `1/2/3` approval choice list strictly preserving `stale_preview` hard-disable & 2-step `ConfirmRemember`, `BusyState::waiting_approval()`, safe bare `y`/`n` composer intercept, fail-closed `/new` pending-input discard modal with synchronous locked cancel, sanitized canonical `ToolProgress` control chars (PR #16), `BlueprintGate` 24 h ceiling alignment (PR #17), ephemeral status toast surfacing (PR #14), and 4 MiB-bounded `.zenpi/dag.json` Dashboard sync.
 
 Quality gates: `G-RUST` (fmt, clippy `-D warnings` for default and `--all-features`, `cargo test`), `tests/tui_synergy_golden.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, and `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`). `python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless
 agents against a scripted provider; the measured report is

@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "969e0041b1c77dfe2dde15bd6da243196ae5fdb23decc5986a6a204b2f290583"
+      "sha256": "44eec2af043737f1f4123726bd373b3a1afa3897aa2a18efb979b5959bca4b73"
     },
     {
       "blueprint_id": "zpo",
@@ -16,13 +16,13 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "f43d9eef3732c2322d4d570986f4413ad8086cbbef5b5ee27e7f1e171799c399"
+      "sha256": "5dd776aa92c95499024f26fa7d3cde38d979ddc47c0fbd4ff63c7f8c2a663911"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "b0d36e11b837b8c60e91988205537808df6afc661ed9aa78ef7a2b85af6aa7e7"
+      "sha256": "f342cd1b191114488fc4bcfc97e7f90d198d593726ba2797e0d87bd43025b6c9"
     }
   ],
   "budget_enforcement": "empirical",
@@ -671,7 +671,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpm",
@@ -695,7 +695,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpo",
@@ -1281,7 +1281,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",
@@ -1725,6 +1725,11 @@
         [
           "src",
           "tui",
+          "trajectory_view.rs"
+        ],
+        [
+          "src",
+          "tui",
           "approvals.rs"
         ],
         [
@@ -1740,12 +1745,27 @@
         [
           "src",
           "tui",
+          "app_workspace.rs"
+        ],
+        [
+          "src",
+          "tui",
           "keys.rs"
         ],
         [
           "src",
           "tui",
           "mouse.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "overlay.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "sessions.rs"
         ],
         [
           "src",
@@ -1792,7 +1812,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     }
   ],
   "owned_paths_policy": "dag_ordered",
