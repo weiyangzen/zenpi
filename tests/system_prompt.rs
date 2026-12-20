@@ -150,7 +150,7 @@ fn context_files_merge_global_then_root_then_cwd_with_headers() {
 }
 
 #[test]
-fn claude_md_is_a_per_directory_fallback() {
+fn claude_md_is_ignored_and_only_agents_md_loads() {
     let f = fixture();
     std::fs::write(f.root.join("CLAUDE.md"), "ROOT_CLAUDE\n").unwrap();
     std::fs::write(f.sub.join("AGENTS.md"), "SUB_AGENTS\n").unwrap();
@@ -158,8 +158,7 @@ fn claude_md_is_a_per_directory_fallback() {
 
     let (instructions, _) = run(&f.sub, None);
 
-    assert!(instructions.contains(&header(&f.root.join("CLAUDE.md"))));
-    assert!(instructions.contains("ROOT_CLAUDE"));
+    assert!(!instructions.contains("ROOT_CLAUDE"));
     assert!(instructions.contains("SUB_AGENTS"));
     assert!(!instructions.contains("SUB_CLAUDE"));
 }
@@ -202,7 +201,7 @@ fn unreadable_context_file_is_skipped_with_a_warning() {
 
     assert!(!instructions.contains(&header(&f.root.join("AGENTS.md"))));
     assert!(!instructions.contains(&header(&f.sub.join("AGENTS.md"))));
-    assert!(instructions.contains("ROOT_FALLBACK"));
+    assert!(!instructions.contains("ROOT_FALLBACK"));
     let warnings = warnings(&events);
     for path in [f.root.join("AGENTS.md"), f.sub.join("AGENTS.md")] {
         let expected = format!("skipped context file {}", path.display());

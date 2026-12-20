@@ -2287,7 +2287,7 @@ impl Agent {
         });
     }
 
-    /// Select the global directory whose `AGENTS.md`/`CLAUDE.md`,
+    /// Select the global directory whose `AGENTS.md`,
     /// `SYSTEM.md` and `APPEND_SYSTEM.md` join the base system prompt.
     pub fn set_system_prompt_home(&mut self, home: Option<PathBuf>) {
         self.system_prompt_home = home;

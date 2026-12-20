@@ -8,7 +8,7 @@ export ZPI_ROOT
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/sbin:$PATH"
 export CARGO_TERM_COLOR=never
 
-B3_SCRIPTS="$HOME/.claude/skills/execution-cron-builder/scripts"
+B3_SCRIPTS="$HOME/.codex/skills/execution-cron-builder/scripts"
 export B3_SCRIPTS
 
 cd "$ZPI_ROOT"
