@@ -38,7 +38,21 @@ pub struct PreparedContext {
 pub fn estimate_tokens(turns: &[Turn]) -> TokenEstimate {
     let bytes = turns.iter().fold(0_u64, |total, turn| {
         let metadata = turn.metadata.as_ref().map_or(0, |value| {
-            serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64)
+            let size = |value: &serde_json::Value| {
+                serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64)
+            };
+            // The trajectory request record is local bookkeeping that is never
+            // sent to a provider, so it must not move compaction thresholds.
+            match value.get(crate::trajectory::REQUEST_METADATA_KEY) {
+                Some(_) if value.as_object().is_some_and(|map| map.len() == 1) => 0,
+                Some(request) => {
+                    let key = crate::trajectory::REQUEST_METADATA_KEY.len() as u64;
+                    // `"request":` plus the separating comma.
+                    let bookkeeping = size(request).saturating_add(key + 4);
+                    size(value).saturating_sub(bookkeeping)
+                }
+                None => size(value),
+            }
         });
         total
             .saturating_add(turn.content.len() as u64)
@@ -760,5 +774,46 @@ mod tests {
         assert!(text.starts_with("[User]: go\n\n[Assistant tool calls]: read_file(path=\"a.rs\")"));
         assert!(text.ends_with("\n\n[... 5 more characters truncated]"));
         assert!(!text.contains("opaque"));
+    }
+
+    #[test]
+    fn estimate_tokens_excludes_local_request_bookkeeping_metadata() {
+        let bare = Turn::new("a1", TurnRole::Assistant, "hello world");
+        let mut with_only_request = bare.clone();
+        with_only_request.metadata = Some(serde_json::json!({
+            crate::trajectory::REQUEST_METADATA_KEY: {
+                "started_ms": 1000,
+                "first_token_ms": 1150,
+                "completed_ms": 1800,
+                "instructions_digest": "0123456789ab",
+                "tools_digest": "fedcba987654",
+                "context_digest": "0123456789abcdef",
+                "context_turns": 12,
+                "shared_turns": 10,
+                "previous_context_turns": 10
+            }
+        }));
+        assert_eq!(
+            estimate_tokens(std::slice::from_ref(&bare)),
+            estimate_tokens(&[with_only_request])
+        );
+
+        let mut with_usage = bare.clone();
+        with_usage.metadata = Some(serde_json::json!({
+            "usage": {"input_tokens": 500, "output_tokens": 40, "total_tokens": 540}
+        }));
+        let mut with_usage_and_request = with_usage.clone();
+        with_usage_and_request.metadata.as_mut().unwrap()
+            [crate::trajectory::REQUEST_METADATA_KEY] = serde_json::json!({
+            "started_ms": 2000,
+            "completed_ms": 2900,
+            "instructions_digest": "abcdef012345",
+            "tools_digest": "543210fedcba",
+            "context_turns": 4
+        });
+        assert_eq!(
+            estimate_tokens(&[with_usage]),
+            estimate_tokens(&[with_usage_and_request])
+        );
     }
 }

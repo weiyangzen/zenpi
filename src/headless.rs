@@ -5947,6 +5947,22 @@ fn execute_headless_slash(
             "cleared": true,
             "durable_session": true,
         }))),
+        SlashCommand::Trajectory => {
+            let Some(agent) = agent else {
+                return Err(SlashDispatchError {
+                    code: "agent_busy",
+                    message: "trajectory is temporarily unavailable while the agent is busy".into(),
+                });
+            };
+            let history = agent
+                .selected_history()
+                .map_err(|error| SlashDispatchError {
+                    code: "session_error",
+                    message: error.to_string(),
+                })?;
+            let trajectory = crate::trajectory::Trajectory::from_turns(&history, None);
+            Ok(SlashExecution::Response(trajectory.summary_json()))
+        }
         SlashCommand::Cancel => Ok(SlashExecution::Cancel),
         SlashCommand::Exit => Ok(SlashExecution::Exit),
         SlashCommand::Session { action } => match action {

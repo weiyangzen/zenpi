@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -102,6 +102,8 @@ pub const MAX_DAG_SPAWN_DEPTH: usize = 3;
 /// Maximum direct children per node. There is no per-node lease concept, so
 /// fan-out is a fixed constant.
 pub const MAX_DAG_FANOUT: usize = 8;
+/// Default interactive UI-thread cap (4 MiB) when polling `.zenpi/dag.json`.
+pub const MAX_DAG_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Whether this process should advertise the `dag_*` tools: it is a
 /// DAG-spawned worker (`ZENPI_DAG_NODE` set) or `ZENPI_DAG_TOOLS` is truthy.
@@ -243,6 +245,21 @@ struct DagFile {
     next_message_id: u64,
 }
 
+/// Observer view of the store: nodes and mailbox activity per node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DagSnapshot {
+    pub nodes: Vec<DagNode>,
+    pub mailbox: BTreeMap<String, MailboxCounts>,
+}
+
+/// Mailbox counters for one node. `last_ms` covers messages sent or received.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailboxCounts {
+    pub unread: usize,
+    pub claimed: usize,
+    pub last_ms: u64,
+}
+
 /// File-locked view of the shared DAG store.
 #[derive(Debug, Clone)]
 pub struct DagStore {
@@ -305,6 +322,46 @@ impl DagStore {
         serde_json::from_str(&text).map_err(|error| format!("dag store parse: {error}"))
     }
 
+    /// Bounded lock-free read for UI observers: refuses stores above `max_bytes`
+    /// before reading or parsing JSON.
+    fn read_bounded(&self, max_bytes: u64) -> Result<DagFile, String> {
+        match fs::metadata(&self.path) {
+            Ok(metadata) if metadata.len() > max_bytes => {
+                return Err(format!(
+                    "dag store is {} bytes (limit {max_bytes})",
+                    metadata.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DagFile::default());
+            }
+            Err(error) => return Err(format!("dag store read: {error}")),
+        }
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DagFile::default());
+            }
+            Err(error) => return Err(format!("dag store read: {error}")),
+        };
+        let mut bytes = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("dag store read: {error}"))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(format!(
+                "dag store is {} bytes (limit {max_bytes})",
+                bytes.len()
+            ));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| format!("dag store utf8: {error}"))?;
+        if text.trim().is_empty() {
+            return Ok(DagFile::default());
+        }
+        serde_json::from_str(&text).map_err(|error| format!("dag store parse: {error}"))
+    }
+
     /// Locked read-modify-write with an atomic replace. The closure must keep
     /// the store bounded; an over-limit result is an error, never a silent
     /// drop.
@@ -361,6 +418,29 @@ impl DagStore {
 
     pub fn nodes(&self) -> Result<Vec<DagNode>, String> {
         Ok(self.read_locked()?.nodes.into_values().collect())
+    }
+
+    /// One lock-free read for observers such as the TUI Dashboard / Trajectory:
+    /// every node plus per-node mailbox counters. Larger stores are refused
+    /// rather than parsed on an interactive thread.
+    pub fn snapshot(&self, max_bytes: u64) -> Result<DagSnapshot, String> {
+        let state = self.read_bounded(max_bytes)?;
+        let mut mailbox: BTreeMap<String, MailboxCounts> = BTreeMap::new();
+        for message in &state.messages {
+            let inbox = mailbox.entry(message.to.clone()).or_default();
+            if message.claimed_by.is_some() {
+                inbox.claimed += 1;
+            } else {
+                inbox.unread += 1;
+            }
+            inbox.last_ms = inbox.last_ms.max(message.ts_ms);
+            let outbox = mailbox.entry(message.from.clone()).or_default();
+            outbox.last_ms = outbox.last_ms.max(message.ts_ms);
+        }
+        Ok(DagSnapshot {
+            nodes: state.nodes.into_values().collect(),
+            mailbox,
+        })
     }
 
     pub fn node(&self, id: &str) -> Result<Option<DagNode>, String> {
@@ -701,6 +781,25 @@ impl DagStore {
             &state.messages,
             &root_str,
             now_ms(),
+        ))
+    }
+
+    /// Bounded variant of [`Self::to_agent_graph_snapshot`] for interactive UI
+    /// polling: refuses stores larger than `max_bytes` before reading/parsing.
+    pub fn to_agent_graph_snapshot_bounded(
+        &self,
+        project_root: &Path,
+        generated_ms: u64,
+        max_bytes: u64,
+    ) -> Result<crate::synergy::agent_graph::AgentGraphSnapshot, String> {
+        let state = self.read_bounded(max_bytes)?;
+        let nodes: Vec<DagNode> = state.nodes.into_values().collect();
+        let root_str = project_root.display().to_string();
+        Ok(crate::synergy::agent_graph::from_dag_store(
+            &nodes,
+            &state.messages,
+            &root_str,
+            generated_ms,
         ))
     }
 }
@@ -1258,5 +1357,59 @@ printf '%s\n' "$line"
         assert_eq!(auto_argv["policy"].as_str(), Some("authorized_auto"));
 
         let _ = reap_workers();
+    }
+
+    #[test]
+    fn snapshot_and_bounded_graph_respect_max_bytes_and_count_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DagStore::at(dir.path().join("dag.json"));
+
+        // Missing file returns empty snapshots cleanly.
+        assert_eq!(
+            store.snapshot(MAX_DAG_SNAPSHOT_BYTES).unwrap(),
+            DagSnapshot::default()
+        );
+        let empty_graph = store
+            .to_agent_graph_snapshot_bounded(dir.path(), 1234, MAX_DAG_SNAPSHOT_BYTES)
+            .unwrap();
+        assert_eq!(empty_graph.generated_ms, 1234);
+        assert!(empty_graph.agents.is_empty());
+        assert!(empty_graph.edges.is_empty());
+
+        store.upsert("root", None).unwrap();
+        store.upsert("child-a", Some("root")).unwrap();
+        store.send("root", "child-a", "task 1").unwrap();
+        let claimed = store.claim_inbox("child-a").unwrap();
+        assert_eq!(claimed.len(), 1);
+        store.send("root", "child-a", "task 2").unwrap();
+
+        let snap = store.snapshot(MAX_DAG_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(snap.nodes.len(), 2);
+        let child_box = snap.mailbox.get("child-a").copied().unwrap();
+        assert_eq!((child_box.unread, child_box.claimed), (1, 1));
+        assert!(child_box.last_ms > 0);
+        assert!(snap.mailbox.get("root").unwrap().last_ms > 0);
+
+        let graph = store
+            .to_agent_graph_snapshot_bounded(dir.path(), 9999, MAX_DAG_SNAPSHOT_BYTES)
+            .unwrap();
+        assert_eq!(graph.generated_ms, 9999);
+        assert_eq!(graph.agents.len(), 2);
+        assert!(!graph.edges.is_empty());
+
+        // Enforce strict byte cap before parsing oversized files.
+        let tiny_limit = 16;
+        let snap_err = store.snapshot(tiny_limit).unwrap_err();
+        assert!(
+            snap_err.contains("limit 16"),
+            "unexpected error: {snap_err}"
+        );
+        let graph_err = store
+            .to_agent_graph_snapshot_bounded(dir.path(), 9999, tiny_limit)
+            .unwrap_err();
+        assert!(
+            graph_err.contains("limit 16"),
+            "unexpected error: {graph_err}"
+        );
     }
 }
