@@ -9,15 +9,23 @@ use crate::pty_shell::PtyShell;
 use crate::synergy::bento::{LayoutModel, PageViewMode, PaneCapabilities, PaneId, TabId};
 use crate::tui::approvals::{ApprovalInspectorState, ApprovalItem};
 use crate::tui::bento::BentoSlotRecord;
+use crate::tui::composer::BusyState;
+use crate::tui::navigator::{NavigatorEntry, NavigatorEntryKind, NavigatorMode, NavigatorState};
+use crate::tui::overlay::{ToastAnchor, ToastItem, ToastTone};
 use crate::tui::panes::{live_filter_for_preset, preset_live_panes};
+use crate::tui::theme::Attention;
 use crate::tui::workspace::{
     ProjectIntent, ProjectSavedDraft, ProjectSessionCursor, ProjectTabMetadata, SubTab,
     inline_token,
 };
 
-use crate::tui::app::{TuiEffect, TuiScheduledInput, TuiState};
+use crate::tui::app::{MAX_MESSAGE_BYTES, TuiEffect, TuiScheduledInput, TuiState};
 
 pub(crate) const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+/// Dedicated notification ID for ephemeral `set_status` toasts (never stacks duplicates).
+pub const STATUS_TOAST_ID: u64 = u64::MAX;
+/// Auto-expiry TTL for ephemeral status toasts (`ZPT-010`, zero permanent footer).
+pub const STATUS_TOAST_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalEditToken {
@@ -183,6 +191,199 @@ pub fn terminal_clipboard_sequence(text: &str) -> Result<String, String> {
 }
 
 impl TuiState {
+    /// Whether the active project currently has an approval awaiting user decision.
+    pub fn approval_waiting(&self) -> bool {
+        !self.approvals.queue().is_empty()
+    }
+
+    /// Keep the composer busy indicator aligned with `self.busy` and pending approvals:
+    /// when waiting on an approval, replace the `thinking` spinner with a calm waiting indicator.
+    pub(crate) fn sync_composer_busy(&mut self) {
+        if !self.approvals.queue().is_empty() {
+            self.composer.set_busy(Some(BusyState::waiting_approval()));
+        } else if self.busy {
+            let secs = self
+                .busy_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_secs();
+            self.composer.set_busy(Some(BusyState::thinking(secs)));
+        } else {
+            self.composer.set_busy(None);
+        }
+    }
+
+    /// Surface non-empty/non-`"Ready"` status messages via an ephemeral `ToastStack` entry
+    /// (ZERO permanent bottom footer row).
+    pub(crate) fn sync_status_toast(&mut self) {
+        let trimmed = self.status.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ready") {
+            self.toasts.remove_notification(STATUS_TOAST_ID);
+            self.status_toast_expires = None;
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let tone = if lower.contains("fail")
+            || lower.contains("error")
+            || lower.contains("abort")
+            || lower.contains("reject")
+            || lower.contains("unavailable")
+            || lower.contains("exceeds")
+            || lower.contains("refused")
+            || lower.contains("blocked")
+        {
+            ToastTone::Error
+        } else if lower.contains("approval")
+            || lower.contains("interrupt")
+            || lower.contains("warn")
+            || lower.contains("stale")
+            || lower.contains("decision")
+            || lower.contains("wait")
+            || lower.contains("reconnect")
+            || lower.contains("busy")
+        {
+            ToastTone::Warn
+        } else if lower.contains("ready")
+            || lower.contains("copied")
+            || lower.contains("applied")
+            || lower.contains("attached")
+            || lower.contains("saved")
+        {
+            ToastTone::Success
+        } else {
+            ToastTone::Info
+        };
+        self.toasts.upsert_notification(ToastItem {
+            id: STATUS_TOAST_ID,
+            message: trimmed.to_owned(),
+            tone,
+            anchor: ToastAnchor::TopRight,
+            bordered: false,
+        });
+        self.status_toast_expires = Some(Instant::now() + STATUS_TOAST_TTL);
+    }
+
+    /// Expire ephemeral status toasts once their TTL elapses without forcing idle redraws.
+    pub fn poll_ephemeral_toasts(&mut self, now: Instant) -> bool {
+        let Some(expires) = self.status_toast_expires else {
+            return false;
+        };
+        if now < expires {
+            return false;
+        }
+        self.status_toast_expires = None;
+        let removed = self.toasts.remove_notification(STATUS_TOAST_ID);
+        if removed {
+            self.dirty = true;
+        }
+        removed
+    }
+
+    pub fn open_navigator(&mut self, mode: NavigatorMode) {
+        let base_dir = self.workspace.project_cwd();
+        let mut entries = Vec::new();
+        for (idx, ws_id) in self.workspace.project_tabs.iter().enumerate() {
+            let cwd = self
+                .workspace
+                .project_metadata
+                .get(ws_id)
+                .map(|m| m.cwd.clone())
+                .unwrap_or_default();
+            let att = if self.project_approval_count(idx) > 0 {
+                Attention::Blocked
+            } else {
+                Attention::IdleSeen
+            };
+            entries.push(NavigatorEntry {
+                kind: NavigatorEntryKind::Workspace {
+                    workspace_id: ws_id.clone(),
+                    is_worktree: false,
+                },
+                title: self.workspace.project_label(idx),
+                subtitle: cwd,
+                attention: Some(att),
+            });
+            for (sidx, sub) in self
+                .workspace
+                .subtabs_for(ws_id)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+            {
+                entries.push(NavigatorEntry {
+                    kind: NavigatorEntryKind::Page {
+                        workspace_id: ws_id.clone(),
+                        page_id: format!("subtab-{sidx}"),
+                    },
+                    title: sub.name,
+                    subtitle: sub.root,
+                    attention: Some(Attention::IdleSeen),
+                });
+            }
+        }
+        for ag in &self.shell.dashboard.snapshot().agents {
+            entries.push(NavigatorEntry {
+                kind: NavigatorEntryKind::Agent {
+                    agent_id: ag.id.clone(),
+                    headless: matches!(
+                        ag.runtime_mode,
+                        crate::synergy::agent_graph::AgentRuntimeMode::Headless
+                    ),
+                },
+                title: ag.label.clone(),
+                subtitle: format!("{} · {}", ag.host, ag.summary),
+                attention: Some(self.shell.dashboard.agent_attention(&ag.id)),
+            });
+        }
+        let mut nav = NavigatorState::new(entries, base_dir);
+        nav.set_mode(mode);
+        self.navigator = Some(nav);
+        self.dirty = true;
+    }
+
+    // --- External Editor Token ---
+
+    pub fn begin_external_edit(&mut self) -> Result<ExternalEditToken, String> {
+        if self.active_edit_token.is_some() {
+            return Err("External editor is already active".into());
+        }
+        let id = self.next_edit_token;
+        self.next_edit_token = self.next_edit_token.saturating_add(1);
+        let token = ExternalEditToken {
+            id,
+            project: self.active_project().to_owned(),
+            epoch: self.draft_epoch,
+        };
+        self.active_edit_token = Some(token.clone());
+        Ok(token)
+    }
+
+    pub fn finish_external_edit(
+        &mut self,
+        token: ExternalEditToken,
+        result: Result<String, String>,
+    ) -> Result<bool, String> {
+        let active = self
+            .active_edit_token
+            .take()
+            .ok_or_else(|| "No active external editor session".to_owned())?;
+        if active != token {
+            return Err("External editor token mismatch".into());
+        }
+        let text = result?;
+        if text.len() > MAX_MESSAGE_BYTES {
+            return Err("Editor result exceeds 256 KiB".into());
+        }
+        if self.active_project() != token.project || self.draft_epoch != token.epoch {
+            return Err("External edit not applied: draft changed; current draft retained".into());
+        }
+        let changed = self.input() != text;
+        if changed {
+            self.set_input(text);
+        }
+        Ok(changed)
+    }
+
     /// Forward a single key event through the contextual router.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> crate::tui::app::TuiAction {
         self.handle_event(crossterm::event::Event::Key(key))
@@ -471,6 +672,7 @@ impl TuiState {
                 | "clear"
                 | "dashboard"
                 | "dag"
+                | "trajectory"
                 | "exit"
                 | "quit"
                 | "resources"
@@ -873,5 +1075,7 @@ impl TuiState {
             }
         }
         self.refresh_background_approval_count();
+        self.sync_composer_busy();
+        self.sync_status_toast();
     }
 }

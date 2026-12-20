@@ -4,17 +4,23 @@
 //! turn/event counts, branch/replay metadata, recovery warning counters, slim
 //! scrollbar, and typed [`SessionUiAction`] mutations.
 
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use crate::session::SessionSummary;
+use crate::tui::app::TuiState;
 use crate::tui::cells::{
-    ScrollbarMetrics, render_slim_scrollbar, scrollbar_gutter_width, truncate_end,
+    PaneBorderItem, PaneBorderStyle, PaneBordersConfig, ScrollbarMetrics, render_pane_borders,
+    render_slim_scrollbar, scrollbar_gutter_width, truncate_end,
+};
+use crate::tui::overlay::{
+    ModalStackSpec, OverlayKind, apply_backdrop_dim, centered_popup_rect, modal_stack_areas,
 };
 use crate::tui::theme::{BadgeKind, TuiTheme};
+use crate::tui::workspace::inline_token;
 
 /// Optional tree / replay presentation metadata attached to a [`SessionSummary`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -342,6 +348,303 @@ impl SessionsPaneState {
                 );
             }
         }
+    }
+}
+
+/// Choice offered when `/new` is blocked by pending queued inputs or attachments.
+///
+/// Defaults fail-closed to `discard == false` (`Keep`) so pressing bare `Enter`
+/// or `Esc` never destroys unsent user work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSessionChoice {
+    pub project: String,
+    pub inputs: Vec<(String, String)>,
+    pub pending_attachments: usize,
+    pub discard: bool,
+}
+
+/// Outcome of handling one key event while [`NewSessionChoice`] is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewSessionChoiceAction {
+    None,
+    Discard,
+    Keep,
+}
+
+impl NewSessionChoice {
+    pub fn new(project: String, inputs: Vec<(String, String)>, pending_attachments: usize) -> Self {
+        Self {
+            project,
+            inputs,
+            pending_attachments,
+            discard: false,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> NewSessionChoiceAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            return NewSessionChoiceAction::Keep;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('2') => NewSessionChoiceAction::Keep,
+            KeyCode::Char('1') => {
+                self.discard = true;
+                NewSessionChoiceAction::Discard
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.discard = true;
+                NewSessionChoiceAction::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.discard = false;
+                NewSessionChoiceAction::None
+            }
+            KeyCode::Enter => {
+                if self.discard {
+                    NewSessionChoiceAction::Discard
+                } else {
+                    NewSessionChoiceAction::Keep
+                }
+            }
+            _ => NewSessionChoiceAction::None,
+        }
+    }
+}
+
+/// Render the centered `BlockingModal` asking whether to discard pending inputs
+/// before starting `/new`. Uses strictly [`TuiTheme`] semantic styles.
+pub fn render_new_session_choice(
+    choice: &NewSessionChoice,
+    area: Rect,
+    theme: &TuiTheme,
+    unicode: bool,
+    buf: &mut Buffer,
+) -> Option<Rect> {
+    let preview_rows = choice.inputs.len().min(4)
+        + usize::from(choice.inputs.len() > 4)
+        + usize::from(choice.pending_attachments > 0);
+    let desired_h = (10 + preview_rows).min(18) as u16;
+    let desired_w = area.width.saturating_sub(8).clamp(44, 74);
+    let outer = centered_popup_rect(area, desired_w, desired_h)?;
+    if outer.width < 12 || outer.height < 8 {
+        return None;
+    }
+
+    apply_backdrop_dim(OverlayKind::BlockingModal, area, buf);
+    let bg = theme.elevated_style();
+    let clipped = outer.intersection(*buf.area());
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
+            buf[(x, y)].set_symbol(" ").set_style(bg);
+        }
+    }
+
+    let n = choice.inputs.len();
+    let header_title = match (n, choice.pending_attachments) {
+        (0, a) => format!(
+            "New session · {a} pending attachment{}",
+            if a == 1 { "" } else { "s" }
+        ),
+        (i, 0) => format!(
+            "New session · {i} pending input{}",
+            if i == 1 { "" } else { "s" }
+        ),
+        (i, a) => format!("New session · {i} pending input(s) · {a} attachment(s)"),
+    };
+    render_pane_borders(
+        outer,
+        &[PaneBorderItem {
+            rect: outer,
+            title: Some(header_title.clone()),
+            focused: true,
+        }],
+        PaneBorderStyle {
+            config: PaneBordersConfig::Always,
+            outer_borders: true,
+            pane_gaps: false,
+            unicode,
+        },
+        theme,
+        buf,
+    );
+
+    let inner = Rect::new(
+        outer.x + 1,
+        outer.y + 1,
+        outer.width.saturating_sub(2),
+        outer.height.saturating_sub(2),
+    );
+    let stack = modal_stack_areas(
+        inner,
+        ModalStackSpec {
+            header_height: 1,
+            footer_height: 1,
+            actions_height: 0,
+            gap: 0,
+        },
+    );
+    buf.set_stringn(
+        stack.header_text.x,
+        stack.header_text.y,
+        truncate_end(&header_title, usize::from(stack.header_text.width)),
+        usize::from(stack.header_text.width),
+        theme.warn_style().add_modifier(Modifier::BOLD),
+    );
+
+    let mut y = stack.content.y;
+    let max_y = stack.content.bottom();
+    let content_x = stack.content.x.saturating_add(1);
+    let content_w = usize::from(stack.content.width.saturating_sub(2));
+    let bullet = if unicode { "•" } else { "*" };
+    for (id, text) in choice.inputs.iter().take(4) {
+        if y >= max_y {
+            break;
+        }
+        let line = format!(" {bullet} {} ({id})", inline_token(text, 72));
+        buf.set_stringn(
+            content_x,
+            y,
+            truncate_end(&line, content_w),
+            content_w,
+            theme.dim_style(),
+        );
+        y += 1;
+    }
+    if choice.inputs.len() > 4 && y < max_y {
+        let more = format!(" ... and {} more", choice.inputs.len() - 4);
+        buf.set_stringn(
+            content_x,
+            y,
+            truncate_end(&more, content_w),
+            content_w,
+            theme.dim_style(),
+        );
+        y += 1;
+    }
+    if choice.pending_attachments > 0 && y < max_y {
+        let att = format!(
+            " {bullet} {} pending attachment(s) will also be cleared if discarded",
+            choice.pending_attachments
+        );
+        buf.set_stringn(
+            content_x,
+            y,
+            truncate_end(&att, content_w),
+            content_w,
+            theme.warn_style(),
+        );
+        y += 1;
+    }
+    if y < max_y {
+        y += 1;
+    }
+    if y < max_y {
+        buf.set_stringn(
+            content_x,
+            y,
+            truncate_end("Start a new session?", content_w),
+            content_w,
+            bg.add_modifier(Modifier::BOLD),
+        );
+        y += 1;
+    }
+    let pointer = if unicode { "❯" } else { ">" };
+    let options = [
+        (true, "1. Discard them and start a new session"),
+        (false, "2. Keep them and cancel /new"),
+    ];
+    for (is_discard, label) in options {
+        if y >= max_y {
+            break;
+        }
+        let selected = choice.discard == is_discard;
+        let style = if selected {
+            theme.active_row_style().add_modifier(Modifier::BOLD)
+        } else {
+            bg
+        };
+        for x in stack.content.x..stack.content.right() {
+            buf[(x, y)].set_symbol(" ").set_style(style);
+        }
+        let prefix = if selected { pointer } else { " " };
+        let row = format!("{prefix} {label}");
+        buf.set_stringn(
+            content_x,
+            y,
+            truncate_end(&row, content_w),
+            content_w,
+            style,
+        );
+        y += 1;
+    }
+
+    if let Some(footer) = stack.footer {
+        let hint = if unicode {
+            " ↑↓ select · Enter confirm · 1-2 choose · Esc keep"
+        } else {
+            " Up/Dn select | Enter confirm | 1-2 choose | Esc keep"
+        };
+        buf.set_stringn(
+            footer.x,
+            footer.y,
+            truncate_end(hint, usize::from(footer.width)),
+            usize::from(footer.width),
+            theme.dim_style(),
+        );
+    }
+    Some(outer)
+}
+
+impl TuiState {
+    /// Open the fail-closed `/new` pending-input discard choice modal.
+    pub fn offer_new_session_choice(&mut self, project: String, inputs: Vec<(String, String)>) {
+        self.offer_new_session_choice_with_attachments(project, inputs, 0);
+    }
+
+    /// Open the fail-closed `/new` choice modal with optional pending attachment count.
+    pub fn offer_new_session_choice_with_attachments(
+        &mut self,
+        project: String,
+        inputs: Vec<(String, String)>,
+        pending_attachments: usize,
+    ) {
+        self.new_session_choice = Some(NewSessionChoice::new(project, inputs, pending_attachments));
+        self.dirty = true;
+    }
+
+    /// Whether the `/new` discard choice modal is currently open for the active project.
+    pub fn new_session_choice_open(&self) -> bool {
+        self.new_session_choice
+            .as_ref()
+            .is_some_and(|c| c.project == self.active_project())
+    }
+
+    pub fn new_session_choice(&self) -> Option<&NewSessionChoice> {
+        self.new_session_choice
+            .as_ref()
+            .filter(|c| c.project == self.active_project())
+    }
+
+    /// Take pending input IDs the user confirmed discarding before retrying `/new`.
+    pub fn take_discard_before_new(&mut self, project: &str) -> Vec<String> {
+        self.take_discard_before_new_with_attachments(project).0
+    }
+
+    /// Take pending input IDs and whether pending attachments should be cleared before `/new`.
+    pub fn take_discard_before_new_with_attachments(
+        &mut self,
+        project: &str,
+    ) -> (Vec<String>, bool) {
+        if self
+            .discard_before_new
+            .as_ref()
+            .is_some_and(|(p, _, _)| p == project)
+            && let Some((_, ids, clear_att)) = self.discard_before_new.take()
+        {
+            return (ids, clear_att);
+        }
+        (Vec::new(), false)
     }
 }
 

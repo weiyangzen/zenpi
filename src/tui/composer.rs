@@ -89,21 +89,38 @@ pub fn classify_submission(raw: &str) -> Option<ComposerSubmission> {
 pub struct BusyState {
     pub elapsed_secs: u64,
     pub label: String,
+    pub waiting_approval: bool,
 }
 impl BusyState {
     pub fn thinking(elapsed_secs: u64) -> Self {
         Self {
             elapsed_secs,
             label: "thinking".into(),
+            waiting_approval: false,
+        }
+    }
+    pub fn waiting_approval() -> Self {
+        Self {
+            elapsed_secs: 0,
+            label: "waiting for approval".into(),
+            waiting_approval: true,
         }
     }
     pub fn formatted(&self, unicode: bool) -> String {
-        format!(
-            "{} {} {}s · Ctrl-C",
-            if unicode { "◐" } else { "~" },
-            self.label,
-            self.elapsed_secs
-        )
+        if self.waiting_approval {
+            format!(
+                "{} {} · Alt-A review · y/n",
+                if unicode { "⏸" } else { "||" },
+                self.label
+            )
+        } else {
+            format!(
+                "{} {} {}s · Ctrl-C",
+                if unicode { "◐" } else { "~" },
+                self.label,
+                self.elapsed_secs
+            )
+        }
     }
 }
 

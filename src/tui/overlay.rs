@@ -603,6 +603,24 @@ impl ToastStack {
         self.notifications.push(item);
     }
 
+    pub fn upsert_notification(&mut self, item: ToastItem) {
+        if let Some(slot) = self.notifications.iter_mut().find(|n| n.id == item.id) {
+            *slot = item;
+        } else {
+            self.notifications.push(item);
+        }
+    }
+
+    pub fn remove_notification(&mut self, id: u64) -> bool {
+        let before = self.notifications.len();
+        self.notifications.retain(|n| n.id != id);
+        self.notifications.len() != before
+    }
+
+    pub fn notifications(&self) -> &[ToastItem] {
+        &self.notifications
+    }
+
     pub fn set_copy_feedback(&mut self, item: Option<ToastItem>) {
         self.copy_feedback = item;
     }

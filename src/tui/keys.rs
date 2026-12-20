@@ -23,7 +23,8 @@ use crate::tui::palette::PaletteAction;
 use crate::tui::panes::LivePaneKind;
 use crate::tui::pty::pty_key_to_bytes;
 use crate::tui::rail::RailMode;
-use crate::tui::sessions::SessionUiAction;
+use crate::tui::sessions::{NewSessionChoiceAction, SessionUiAction};
+use crate::tui::trajectory::ViewerKey;
 use crate::tui::transcript::TranscriptAction;
 
 const INTERRUPT_ESCALATION_WINDOW: Duration = Duration::from_millis(1200);
@@ -31,6 +32,8 @@ const INTERRUPT_ESCALATION_WINDOW: Duration = Duration::from_millis(1200);
 /// Active keyboard ownership target inside [`TuiState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FocusContext {
+    TrajectoryModal,
+    NewSessionChoice,
     ApprovalModal,
     Navigator,
     ChromeRename,
@@ -45,6 +48,12 @@ pub enum FocusContext {
 
 /// Determine the current keyboard ownership context from authoritative state.
 pub fn active_focus_context(state: &TuiState) -> FocusContext {
+    if state.trajectory.is_some() {
+        return FocusContext::TrajectoryModal;
+    }
+    if state.new_session_choice_open() {
+        return FocusContext::NewSessionChoice;
+    }
     if state.navigator.is_some() {
         return FocusContext::Navigator;
     }
@@ -75,6 +84,12 @@ pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+    if state.trajectory.is_some() {
+        return handle_trajectory_key(state, key);
+    }
+    if state.new_session_choice_open() {
+        return handle_new_session_choice_key(state, key);
+    }
     if state.navigator.is_some() {
         return handle_navigator_key(state, key);
     }
@@ -120,6 +135,10 @@ fn handle_global_shortcut(
 ) -> Option<TuiAction> {
     match key.code {
         KeyCode::Char('t' | 'T') if ctrl => state.open_navigator(NavigatorMode::Directory),
+        KeyCode::Char('t' | 'T') if alt => {
+            state.open_trajectory_viewer();
+            state.push_effect(TuiEffect::RefreshTrajectory);
+        }
         KeyCode::Char('p' | 'P') if alt => state.open_navigator(NavigatorMode::All),
         KeyCode::F(2) => state.open_navigator(NavigatorMode::All),
         KeyCode::F(3) if !ctrl && !alt && key.modifiers == KeyModifiers::NONE => {
@@ -341,6 +360,80 @@ fn handle_copy_mode_key(
         _ => return TuiAction::None,
     }
     TuiAction::Redraw
+}
+
+fn handle_trajectory_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
+    let Some(viewer) = state.trajectory.as_mut() else {
+        return TuiAction::None;
+    };
+    let outcome = viewer.handle_key(key);
+    state.dirty = true;
+    match outcome {
+        ViewerKey::Stay => TuiAction::Redraw,
+        ViewerKey::Close { interrupt_if_busy } => {
+            state.trajectory = None;
+            if interrupt_if_busy && state.is_busy() {
+                state.push_effect(TuiEffect::Cancel);
+                TuiAction::Interrupt
+            } else {
+                TuiAction::Redraw
+            }
+        }
+        ViewerKey::Action(TuiAction::Copy(text)) => {
+            let toast_id = state.next_toast_id();
+            state.toasts.set_copy_feedback(Some(ToastItem {
+                id: toast_id,
+                message: format!("Copied {} bytes", text.len()),
+                tone: ToastTone::Success,
+                anchor: ToastAnchor::BottomRight,
+                bordered: true,
+            }));
+            state.push_effect(TuiEffect::CopyText(text.clone()));
+            TuiAction::Copy(text)
+        }
+        ViewerKey::Action(other) => other,
+    }
+}
+
+fn handle_new_session_choice_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
+    let action = {
+        let Some(choice) = state.new_session_choice.as_mut() else {
+            return TuiAction::None;
+        };
+        choice.handle_key(key)
+    };
+    state.dirty = true;
+    match action {
+        NewSessionChoiceAction::None => TuiAction::Redraw,
+        NewSessionChoiceAction::Discard => {
+            let Some(choice) = state.new_session_choice.take() else {
+                return TuiAction::Redraw;
+            };
+            let ids: Vec<String> = choice.inputs.into_iter().map(|(id, _)| id).collect();
+            let clear_attachments = choice.pending_attachments > 0;
+            state.discard_before_new = Some((choice.project, ids, clear_attachments));
+            state.set_status("Discarding pending inputs for /new");
+            state.push_effect(TuiEffect::NewSession);
+            TuiAction::Submit("/new".into())
+        }
+        NewSessionChoiceAction::Keep => {
+            if let Some(choice) = state.new_session_choice.take() {
+                let n = choice.inputs.len();
+                let a = choice.pending_attachments;
+                let detail = match (n, a) {
+                    (0, att) => format!("{att} pending attachment(s)"),
+                    (inp, 0) => format!("{inp} pending input(s)"),
+                    (inp, att) => format!("{inp} pending input(s) and {att} attachment(s)"),
+                };
+                state.push_message(
+                    MessageRole::System,
+                    format!("Kept {detail}; no new session was started."),
+                );
+            }
+            state.set_status("Ready");
+            TuiAction::Redraw
+        }
+    }
 }
 
 fn handle_approval_key(state: &mut TuiState, key: KeyEvent, is_modal: bool) -> TuiAction {
@@ -579,8 +672,9 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
             }
             PaletteAction::Submit(text) => {
                 apply_palette_completion(state, &text);
+                let had_folds = !state.composer.folds().is_empty();
                 state.composer.submit().map_or(TuiAction::Redraw, |sub| {
-                    finish_composer_submission(state, sub)
+                    finish_composer_submission(state, sub, had_folds)
                 })
             }
         };
@@ -642,6 +736,7 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
 
     let before_text = state.composer.text().to_owned();
     let before_cursor = state.composer.cursor_byte();
+    let had_folds = !state.composer.folds().is_empty();
     let action = state.composer.handle_key(key);
     let text_changed = state.composer.text() != before_text;
     let cursor_changed = state.composer.cursor_byte() != before_cursor;
@@ -674,13 +769,45 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
         }
         ComposerAction::Submit(sub) => {
             state.workspace.checkpoint_dirty = true;
-            finish_composer_submission(state, sub)
+            finish_composer_submission(state, sub, had_folds)
         }
     }
 }
 
-fn finish_composer_submission(state: &mut TuiState, sub: ComposerSubmission) -> TuiAction {
+fn finish_composer_submission(
+    state: &mut TuiState,
+    sub: ComposerSubmission,
+    had_folds: bool,
+) -> TuiAction {
     state.palette.close();
+    if !had_folds
+        && !state.approval_modal_open
+        && !state.approvals.queue().is_empty()
+        && let ComposerSubmission::Prompt(ref text) = sub
+    {
+        let trimmed = text.trim();
+        let shorthand = if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        {
+            Some(true)
+        } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(allow) = shorthand {
+            let stale = state.approvals.preselect_from_shorthand(allow);
+            state.approval_modal_open = true;
+            if stale {
+                state.set_status("Approval preview is stale; press R to refresh or n to deny");
+            } else if allow {
+                state.set_status("Approval review opened (Yes selected; Enter or y to confirm)");
+            } else {
+                state.set_status("Approval review opened (No selected; Enter or n to deny)");
+            }
+            state.dirty = true;
+            return TuiAction::Redraw;
+        }
+    }
     let raw = match sub {
         ComposerSubmission::Prompt(text) | ComposerSubmission::SlashCommand(text) => {
             state.push_effect(TuiEffect::SubmitPrompt(text.clone()));

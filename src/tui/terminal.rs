@@ -615,6 +615,7 @@ pub(crate) fn run_tui_loop(
         );
     }
     shared = project_host.active(&state);
+    let _ = state.refresh_dag_if_due(true);
 
     let config = TuiConfig::default();
     let mut jobs = LoopJobState::new();
@@ -636,6 +637,7 @@ pub(crate) fn run_tui_loop(
     let mut scheduler = RenderScheduler::new(frame_interval);
     let (mut resize_pending, mut last_tick) = (false, Instant::now());
     let mut last_file_query: Option<FileCompletionQuery> = None;
+    let mut last_traj_seq: Option<u64> = None;
     if let Ok(ag) = shared.try_lock() {
         jobs.controls.remember_owner(state.active_project(), &ag);
     }
@@ -787,6 +789,26 @@ pub(crate) fn run_tui_loop(
             let now = Instant::now();
             if state.poll_appearance_hold(now) {
                 scheduler.request();
+            }
+            if state.poll_ephemeral_toasts(now) {
+                scheduler.request();
+            }
+            if state.refresh_dag_if_due(false) {
+                scheduler.request();
+            }
+            if state.trajectory_open() {
+                if let Ok(ag) = shared.try_lock() {
+                    let seq = ag.session().next_sequence();
+                    if last_traj_seq != Some(seq)
+                        && let Ok(turns) = ag.selected_history()
+                    {
+                        state.sync_trajectory_from_turns(&turns);
+                        last_traj_seq = Some(seq);
+                        scheduler.request();
+                    }
+                }
+            } else {
+                last_traj_seq = None;
             }
             if state.is_busy() && now.saturating_duration_since(last_tick) >= poll_interval {
                 state.tick();
