@@ -7,8 +7,6 @@ mod freeform;
 mod legacy;
 mod preset;
 mod spec;
-#[cfg(test)]
-mod tests;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -132,4 +130,23 @@ pub enum BentoError {
     Invalid(String),
     #[error("bento JSON: {0}")]
     Json(String),
+}
+
+#[cfg(test)]
+mod nan_ratio_tests {
+    use super::*;
+
+    #[test]
+    fn raw_nan_ratio_sanitizes_on_resize() {
+        let mut l = FreeformLayout::new();
+        let abc = ["a".into(), "b".into(), "c".into()];
+        l.tile_grid(&abc, 1, 3).unwrap();
+        l.set_focus("c").unwrap();
+        let split = l.parent_split("c").unwrap();
+        for bad in [f32::NAN, f32::INFINITY] {
+            l.set_raw_ratio_for_test(split, bad);
+            assert!(l.resize_focused(Direction::Left, 0.1));
+            l.validate().unwrap();
+        }
+    }
 }

@@ -20,9 +20,9 @@ use std::sync::{
 };
 use std::thread;
 
-const CA: &[u8] = include_bytes!("../../tests/support/explicit_tls/ca.der");
-const CERT: &[u8] = include_bytes!("../../tests/support/explicit_tls/leaf.der");
-const KEY: &[u8] = include_bytes!("../../tests/support/explicit_tls/leaf-key.der");
+const CA: &[u8] = include_bytes!("explicit_tls/ca.der");
+const CERT: &[u8] = include_bytes!("explicit_tls/leaf.der");
+const KEY: &[u8] = include_bytes!("explicit_tls/leaf-key.der");
 const CREDENTIAL: &str = "synthetic-key";
 
 #[derive(Clone)]
