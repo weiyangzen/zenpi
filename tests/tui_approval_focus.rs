@@ -719,3 +719,126 @@ fn stale_preview_hard_blocks_all_allow_keys_including_1_2_y_a_r_enter() {
         TuiAction::RespondApproval { allow: false, .. }
     ));
 }
+
+#[test]
+fn sequential_approval_auto_focus_reopens_modal_for_next_head_after_esc_dismiss() {
+    let mut s = TuiState::default();
+    s.present_approval(request("seq-1"));
+    assert!(s.approval_modal_open);
+    // Dismissing seq-1 with Esc keeps the modal closed while seq-1 stays head.
+    plain(&mut s, KeyCode::Esc);
+    assert!(!s.approval_modal_open);
+    // Adding seq-2 behind dismissed seq-1 does not hijack while seq-1 is still head.
+    s.present_approval(request("seq-2"));
+    assert!(!s.approval_modal_open);
+    // Once seq-1 retires, the new head seq-2 MUST auto-focus immediately!
+    s.retire_approval("seq-1");
+    assert!(
+        s.approval_modal_open,
+        "retiring dismissed head must auto-open modal for next pending request"
+    );
+    assert_eq!(
+        s.approvals.current().map(|i| i.request_id.as_str()),
+        Some("seq-2")
+    );
+    // Retiring the last item closes the modal cleanly.
+    s.retire_approval("seq-2");
+    assert!(!s.approval_modal_open);
+}
+
+#[test]
+fn approval_modal_header_shows_k3_target_and_moves_k1_ids_under_v_toggle() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut s = TuiState::default();
+    s.present_approval(request("k3-audit"));
+    let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    let render_lines = |s: &mut TuiState, t: &mut Terminal<TestBackend>| {
+        t.draw(|f| s.render_bentobox(f, "test")).unwrap();
+        let b = t.backend().buffer();
+        (0..b.area.height)
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Expanded (default): K3 bold header leads with Write · approved.txt; K1 metadata is in details.
+    let expanded = render_lines(&mut s, &mut terminal);
+    let full = expanded.join("\n");
+    assert!(full.contains("Write · approved.txt"), "{full}");
+    let header_line = expanded
+        .iter()
+        .find(|l| l.contains("Write · approved.txt"))
+        .expect("K3 header line");
+    assert!(
+        !header_line.contains("id:") && !header_line.contains("sha:"),
+        "K3 header must never contain raw correlation IDs: {header_line}"
+    );
+    assert!(
+        full.contains("id:k3-audit"),
+        "K1 metadata must be visible when details are expanded:\n{full}"
+    );
+
+    // Press `v` to collapse details: K1 IDs disappear completely while K3 target stays visible.
+    plain(&mut s, KeyCode::Char('v'));
+    let collapsed = render_lines(&mut s, &mut terminal).join("\n");
+    assert!(collapsed.contains("Write · approved.txt"), "{collapsed}");
+    assert!(
+        !collapsed.contains("id:k3-audit") && !collapsed.contains("sha:"),
+        "collapsing details via `v` must hide K1 IDs:\n{collapsed}"
+    );
+}
+
+#[test]
+fn b1_b2_recover_missing_workspace_restores_writable_session_and_builtin_tools() {
+    use std::sync::{Arc, Mutex};
+    use zenpi::core::Agent;
+    use zenpi::session::SessionStore;
+    use zenpi::tui::ProjectRuntimeHost;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let session = SessionStore::open(tmp.path().join("b1-b2.jsonl")).unwrap();
+    let agent = Arc::new(Mutex::new(Agent::with_echo(session)));
+    let mut state = TuiState::default();
+    let mut host = ProjectRuntimeHost::new(&mut state, Arc::clone(&agent)).unwrap();
+
+    // Simulate deleted saved workspace recovery fallback to current live cwd.
+    host.recover_missing_workspace(&mut state, "saved directory missing")
+        .expect("atomic B1/B2 fallback must succeed");
+
+    // Verify visible notice emitted, tools bound (no B1 0-tool degradation), and session writable (no B2 stale writer).
+    assert!(
+        state
+            .messages()
+            .any(|m| m.text.contains("Saved workspace unavailable")
+                && m.text.contains("started cleanly")),
+        "missing visible fallback notice"
+    );
+    let active = host.active(&state);
+    let mut ag = active.lock().unwrap();
+    assert!(
+        ag.attachment_workspace_root().is_some(),
+        "B1: fallback agent must have live tool workspace bound"
+    );
+    let res = ag
+        .process(zenpi::core::TurnInputRequest::new("post-recovery turn"))
+        .expect("B2: fallback session must remain writable with zero stale writer error");
+    assert!(
+        res.assistant
+            .expect("assistant turn")
+            .content
+            .contains("post-recovery turn")
+    );
+}
+
+#[test]
+fn double_esc_on_empty_idle_composer_emits_rewind() {
+    let mut s = TuiState::default();
+    assert_eq!(plain(&mut s, KeyCode::Esc), TuiAction::None);
+    assert_eq!(
+        plain(&mut s, KeyCode::Esc),
+        TuiAction::Submit("/rewind".into())
+    );
+}

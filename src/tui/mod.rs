@@ -18,6 +18,7 @@ pub mod drawer;
 pub mod files;
 pub mod host;
 pub mod inline_term;
+mod jobs;
 pub mod keys;
 mod loop_ops;
 pub mod mouse;
@@ -43,20 +44,22 @@ pub mod transcript;
 pub mod workspace;
 
 pub use app::{
-    DEFAULT_FRAME_INTERVAL, DEFAULT_MAX_MESSAGES, DEFAULT_POLL_INTERVAL, MAX_INPUT_LINES,
-    MAX_MESSAGE_BYTES, MAX_RENDER_LINES, MAX_TUI_PROVIDER_BYTES, MAX_TUI_PROVIDER_EVENTS,
-    MessageRole, ToolRunStatus, TuiAction, TuiConfig, TuiEffect, TuiError, TuiMessage, TuiState,
-};
-pub use app_workspace::{
-    ExternalEditToken, FileCompletion, FileCompletionQuery, FileCompletionResult,
-    FileCompletionScan, complete_file_query, terminal_clipboard_sequence,
+    DEFAULT_FRAME_INTERVAL, DEFAULT_MAX_MESSAGES, DEFAULT_POLL_INTERVAL, ExternalEditToken,
+    MAX_INPUT_LINES, MAX_MESSAGE_BYTES, MAX_RENDER_LINES, MAX_TUI_PROVIDER_BYTES,
+    MAX_TUI_PROVIDER_EVENTS, MessageRole, ToolRunStatus, TuiAction, TuiConfig, TuiEffect, TuiError,
+    TuiMessage, TuiState,
 };
 pub use host::{ProjectRuntimeHost, TuiInputControls, TuiPendingInputs};
 pub use inline_term::{
     CrosstermInlineBackend, InlineBackend, InlineTerminal, TestInlineBackend,
     wrap_line_preserving_urls,
 };
+pub use keys::terminal_clipboard_sequence;
 pub use loop_ops::cancel_pending_inputs_for_new_session;
+pub use palette::{
+    FileCompletion, FileCompletionQuery, FileCompletionResult, FileCompletionScan,
+    complete_file_query,
+};
 #[cfg(feature = "remote")]
 pub use remote::run_async_with_remote;
 pub use sessions::NewSessionChoice;

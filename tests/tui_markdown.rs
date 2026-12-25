@@ -24,7 +24,7 @@ fn tui_transcript_renders_basic_markdown_blocks() {
     assert!(text.contains("Plan"));
     assert!(text.contains("small"));
     assert!(text.contains("let ready = true;"));
-    assert!(text.contains("- ship it"));
+    assert!(text.contains("- ship it") || text.contains("• ship it"));
     assert!(!text.contains("**"));
 }
 

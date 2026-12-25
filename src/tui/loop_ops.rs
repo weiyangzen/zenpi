@@ -13,13 +13,17 @@ use ratatui::Terminal;
 use crate::core::{Agent, AgentError, Turn, TurnInputRequest};
 use crate::dag::{DAG_STORE_ENV, DagNode, DagStore, MAX_DAG_SNAPSHOT_BYTES};
 use crate::input_queue::{InputQueue, InputQueueLimits};
-use crate::protocol::{InputQueueAction, InputQueueRequest, PROTOCOL_VERSION, TurnMode};
+use crate::protocol::{
+    InputQueueAction, InputQueueRequest, PROTOCOL_VERSION, TreeAction, TreeRequest, TurnMode,
+};
 use crate::pty_shell::PtyShell;
 use crate::runtime::{BackgroundRunner, CancellationToken, JobId, JobOutcome, RuntimeEvent};
 use crate::session::SessionStore;
-use crate::slash::{self, InputRoute, ProjectAction, SessionAction, SlashCommand};
+use crate::slash::{
+    self, InputRoute, ProjectAction, RewindControlAction, SessionAction, SlashCommand,
+};
 use crate::synergy::agent_graph::{AgentGraphSnapshot, AgentStatus};
-use crate::synergy::bridge::AgentBridge;
+use crate::synergy::bridge::{AgentBridge, BridgeError, BridgeTransport, HeadlessAgentBridge};
 use crate::trajectory::Trajectory;
 use crate::tui::app::{
     ExternalEditToken, MessageRole, ToolRunStatus, TuiEffect, TuiError, TuiState, bound_text,
@@ -498,7 +502,10 @@ pub(crate) fn drain_tui_effects(
                     }
                 }
             }
-            TuiEffect::Dashboard(d) => execute_dashboard_effect(state, &d, None),
+            TuiEffect::Dashboard(d) => {
+                let mut bridge = build_live_dashboard_bridge(state);
+                execute_dashboard_effect(state, &d, Some(&mut bridge));
+            }
             TuiEffect::OpenDirectory(p) => {
                 apply_project_intent(state, project_host, shared, ProjectIntent::Open(p))
             }
@@ -581,6 +588,47 @@ where
                     .unwrap_or_else(|| "output control requires an idle project".into()),
             );
             state.set_rejected_input(text);
+        }
+        return SlashDispatchAction::Continue;
+    }
+    if let Some(rewind) = slash::rewind_control(&text) {
+        state.push_message(MessageRole::User, &text);
+        let mut guard = shared.try_lock().ok();
+        dispatch_rewind_control(state, guard.as_deref_mut(), rewind);
+        return SlashDispatchAction::Continue;
+    }
+    if slash::cost_control(&text).is_some() {
+        state.push_message(MessageRole::User, &text);
+        if let Ok(ag) = shared.try_lock() {
+            let u = state.tracked_usage().unwrap_or_default();
+            let model = ag.model().map(str::to_owned);
+            let cost = state
+                .model_catalog
+                .active
+                .as_ref()
+                .and_then(|d| d.estimate_cost_micro_usd(&u))
+                .or_else(|| {
+                    let m = model.as_deref()?;
+                    let reg = crate::providers::registry::ModelRegistry::default_static();
+                    ["openai", "openai-codex", "anthropic", "google"]
+                        .into_iter()
+                        .find_map(|p| reg.resolve(p, m).ok())
+                        .and_then(|d| d.estimate_cost_micro_usd(&u))
+                })
+                .map_or(0.0, |micro| micro as f64 / 1e6);
+            let val = serde_json::json!({
+                "model": model,
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+                "cached_tokens": u.cache_read_tokens,
+                "cost_usd": cost,
+            });
+            state.push_message(
+                MessageRole::System,
+                crate::slash::format::format_cost_card(&val),
+            );
+        } else {
+            state.push_message(MessageRole::Error, "cost requires an idle project");
         }
         return SlashDispatchAction::Continue;
     }
@@ -769,6 +817,132 @@ pub(crate) fn refresh_session_list(state: &mut TuiState, session: &SessionStore)
         && let Ok(summaries) = crate::session::list_sessions(dir)
     {
         state.set_session_summaries(summaries, Some(session.session_id()));
+    }
+}
+
+/// Live [`BridgeTransport`] forwarding schema-v2 JSONL commands onto spawned
+/// [`crate::dag`] child worker pipes.
+struct LiveDagBridgeTransport;
+
+impl BridgeTransport for LiveDagBridgeTransport {
+    fn send_jsonl(&mut self, agent_id: &str, line: &str) -> Result<(), BridgeError> {
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(());
+        };
+        let kind = frame.get("type").and_then(serde_json::Value::as_str);
+        match kind {
+            Some("prompt") => {
+                if let Some(text) = frame.get("text").and_then(serde_json::Value::as_str) {
+                    crate::dag::send_to_worker(agent_id, text)
+                        .map(|_| ())
+                        .map_err(BridgeError::Transport)?;
+                }
+            }
+            Some("approve") => {
+                let req_id = frame["request_id"].as_str().unwrap_or_default();
+                let dig = frame["digest"].as_str().unwrap_or_default();
+                let remember = frame["remember"].as_bool().unwrap_or(false);
+                let note = frame["message"].as_str();
+                let dec = if frame["decision"].as_str() == Some("allow") {
+                    crate::approval::ApprovalDecision::Allow
+                } else {
+                    crate::approval::ApprovalDecision::Deny
+                };
+                crate::dag::approve_worker(agent_id, req_id, dec, remember, dig, note)
+                    .map(|_| ())
+                    .map_err(BridgeError::Transport)?;
+            }
+            Some("cancel") => {
+                let tgt = frame["target_id"].as_str().unwrap_or(agent_id);
+                let reason = frame["reason"].as_str();
+                crate::dag::cancel_worker(agent_id, tgt, reason)
+                    .map(|_| ())
+                    .map_err(BridgeError::Transport)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Construct a live [`HeadlessAgentBridge`] hydrated from both dashboard nodes
+/// and active [`crate::dag::worker_snapshots`] child processes.
+pub(crate) fn build_live_dashboard_bridge(state: &TuiState) -> HeadlessAgentBridge {
+    let mut bridge = HeadlessAgentBridge::with_transport(Box::new(LiveDagBridgeTransport));
+    let now = now_unix_ms();
+    for node in &state.shell.dashboard.snapshot().agents {
+        bridge.register_agent(
+            node.id.clone(),
+            node.status,
+            node.session_ref.clone(),
+            node.heartbeat_ms.max(now),
+        );
+        let _ = bridge.attach(&node.id);
+    }
+    for worker in crate::dag::worker_snapshots() {
+        bridge.register_agent(
+            worker.preview.agent_id.clone(),
+            worker.preview.status,
+            None,
+            worker.preview.updated_ms.max(now),
+        );
+        let _ = bridge.attach(&worker.preview.agent_id);
+    }
+    bridge
+}
+
+fn dispatch_rewind_control(
+    state: &mut TuiState,
+    agent: Option<&mut Agent>,
+    action: Result<RewindControlAction, String>,
+) {
+    let Ok(act) = action else {
+        state.push_message(MessageRole::Error, action.unwrap_err());
+        return;
+    };
+    let Some(ag) = agent else {
+        state.push_message(MessageRole::Error, "rewind requires an idle project");
+        return;
+    };
+    let sid = ag.session().session_id().to_owned();
+    let mk = |tag: &str, tree: TreeAction| TreeRequest {
+        schema_version: PROTOCOL_VERSION,
+        id: format!("tui-rewind-{tag}-{}", now_unix_ms()),
+        kind: "tree".into(),
+        session_id: sid.clone(),
+        tree,
+    };
+    match act {
+        RewindControlAction::Picker => {
+            let turns = ag.selected_history().unwrap_or_default();
+            let user_turns: Vec<_> = turns
+                .iter()
+                .filter(|t| t.role == crate::core::TurnRole::User)
+                .collect();
+            if user_turns.is_empty() {
+                state.push_message(MessageRole::System, "rewind: no prior user turns");
+                return;
+            }
+            let mut lines = vec!["rewind — run /rewind <id> or /rewind root:".to_owned()];
+            for t in user_turns.iter().rev().take(8) {
+                let snippet = crate::tui::workspace::inline_token(&t.content, 72);
+                lines.push(format!("  {}  {snippet}", t.id));
+            }
+            state.push_message(MessageRole::System, lines.join("\n"));
+        }
+        RewindControlAction::Select { entry_id } => {
+            let _ = ag.tree_request(mk("en", TreeAction::Enable {}), &|| false);
+            let leaf = (entry_id != "root").then(|| entry_id.clone());
+            match ag.tree_request(mk("sel", TreeAction::Select { leaf }), &|| false) {
+                Ok(_) => {
+                    reload_state_from_agent(state, ag);
+                    state.refresh_session_snapshot(ag.session());
+                    state.refresh_transcript_status(ag);
+                    state.push_message(MessageRole::System, format!("rewound to {entry_id}"));
+                }
+                Err(err) => state.push_message(MessageRole::Error, format!("rewind failed: {err}")),
+            }
+        }
     }
 }
 

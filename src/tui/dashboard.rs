@@ -546,7 +546,7 @@ fn render_header(s: &DashboardState, shown: usize, (a, t, buf, hits): DrawCtx<'_
     let (sum, r, uni) = (s.summary(), a.right(), !s.ascii_only);
     let (att, tel) = (sum.attention, s.telemetry.unwrap_or_default());
     fill_row(buf, a.x, a.y, a.width, t.rail_style());
-    let mut x = write_span(buf, a.x, a.y, r, " AGENTS ", t.badge_style(B::Mode)) + 1;
+    let mut x = write_span(buf, a.x, a.y, r, " Agents ", t.pane_title_style(true)) + 1;
     let mut p = Vec::new();
     let trunc = att.total > 0 && (shown < att.total || sum.filtered < att.total);
     let (sh, tot) = (fmt_num(shown), fmt_num(att.total));

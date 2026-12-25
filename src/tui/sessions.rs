@@ -254,11 +254,12 @@ impl SessionsPaneState {
                 "   ".to_owned()
             };
 
-            let counts = format!(
-                "{}t · {}ev",
-                row.summary.turn_count, row.summary.event_count
-            );
-            let mut right_meta = counts;
+            let age = relative_age(row.summary.created_at_ms, now_unix_ms());
+            let mut right_meta = if row.summary.turn_count > 0 {
+                format!("{age} · {}t", row.summary.turn_count)
+            } else {
+                age
+            };
             if let Some(seq) = row.meta.replay_sequence {
                 right_meta.push_str(&format!(" · #{seq}"));
             }
@@ -330,13 +331,18 @@ impl SessionsPaneState {
             for x in clipped.x..clipped.right() {
                 buf[(x, div_y)].set_symbol(hbar).set_style(hair);
             }
-            let detail = format!(
-                " {} · seq:{} · handoffs:{} · warnings:{} ",
-                sel.summary.session_id,
-                sel.summary.next_seq,
-                sel.summary.handoff_count,
-                sel.summary.recovery_warnings,
+            let mut detail = format!(
+                " {} · {}",
+                sel.display_name(),
+                relative_age(sel.summary.created_at_ms, now_unix_ms())
             );
+            if sel.summary.handoff_count > 0 {
+                detail.push_str(&format!(" · {} handoff(s)", sel.summary.handoff_count));
+            }
+            if sel.summary.recovery_warnings > 0 {
+                detail.push_str(&format!(" · !{} warning(s)", sel.summary.recovery_warnings));
+            }
+            detail.push(' ');
             let fy = div_y + 1;
             if fy < clipped.bottom() {
                 buf.set_stringn(
@@ -648,6 +654,31 @@ impl TuiState {
     }
 }
 
+pub fn relative_age(created_at_ms: u64, now_ms: u64) -> String {
+    if created_at_ms == 0 || now_ms <= created_at_ms {
+        return "just now".into();
+    }
+    let secs = (now_ms - created_at_ms) / 1000;
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3_600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3_600)
+    } else if secs < 86_400 * 14 {
+        format!("{}d ago", secs / 86_400)
+    } else {
+        format!("{}w ago", secs / (86_400 * 7))
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 const fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
     col >= r.x
         && col < r.x.saturating_add(r.width)
@@ -710,7 +741,9 @@ mod tests {
             .join("\n");
         assert!(txt.contains("main-work"));
         assert!(txt.contains("⎇ feat/v4"));
-        assert!(txt.contains("5t · 20ev"));
+        assert!(txt.contains("5t"));
+        assert!(txt.contains("ago") || txt.contains("just now"));
+        assert!(!txt.contains("seq:"));
         assert!(txt.contains("!3"));
         assert!(txt.contains("└─ fork-debug"));
 

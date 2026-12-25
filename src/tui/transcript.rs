@@ -9,15 +9,16 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::render::{
-    MarkdownBlock, parse_markdown, render_markdown_tail_prefixed_with_metadata,
-    render_plain_tail_prefixed_with_metadata, render_plain_window,
+    MAX_MARKDOWN_CELLS, render_markdown_with_theme_limit, render_plain_tail_prefixed_with_metadata,
+    render_plain_window,
 };
+use crate::tui::app::{MessageRole, TuiMessage};
 use crate::tui::cells::{
     ScrollbarMetrics, render_slim_scrollbar, scrollbar_gutter_width, truncate_end,
 };
@@ -70,34 +71,37 @@ pub struct ToolCard {
     pub output: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct CachedRows {
     width: usize,
     revision: u64,
     show_reasoning: bool,
     expand_tools: bool,
     unicode: bool,
+    theme_fg: Color,
+    theme_bg: Color,
     omitted_rows: usize,
     lines: Vec<Line<'static>>,
 }
 
 /// One message or tool card in the incremental conversation transcript.
+/// Single source of truth for both rendering and `TuiState::messages()`.
 #[derive(Clone, Debug)]
 pub struct TranscriptMessage {
     pub id: u64,
     pub role: TranscriptRole,
-    pub body: String,
+    pub msg: TuiMessage,
     pub tool: Option<ToolCard>,
     pub revision: u64,
     cache: Option<CachedRows>,
 }
 
 impl TranscriptMessage {
-    fn new(id: u64, role: TranscriptRole, body: String, tool: Option<ToolCard>) -> Self {
+    fn new(id: u64, role: TranscriptRole, msg: TuiMessage, tool: Option<ToolCard>) -> Self {
         Self {
             id,
             role,
-            body,
+            msg,
             tool,
             revision: 1,
             cache: None,
@@ -110,6 +114,8 @@ impl TranscriptMessage {
         show_reasoning: bool,
         expand_tools: bool,
         unicode: bool,
+        theme_fg: Color,
+        theme_bg: Color,
     ) -> bool {
         self.cache.as_ref().is_some_and(|c| {
             c.width == width
@@ -117,6 +123,8 @@ impl TranscriptMessage {
                 && c.show_reasoning == show_reasoning
                 && c.expand_tools == expand_tools
                 && c.unicode == unicode
+                && c.theme_fg == theme_fg
+                && c.theme_bg == theme_bg
         })
     }
 }
@@ -246,38 +254,128 @@ impl TranscriptState {
 
     /// Push a new message, keeping visual scroll position anchored when scrolled up.
     pub fn push_message(&mut self, role: TranscriptRole, body: impl Into<String>) -> u64 {
+        let msg = TuiMessage::new(MessageRole::from_transcript_role(role), body);
+        self.push_tui_message(msg)
+    }
+
+    /// Push a pre-built [`TuiMessage`] (preserving structured `blocks` and `block_id`).
+    pub fn push_tui_message(&mut self, msg: TuiMessage) -> u64 {
         let id = self.alloc_id();
+        let role = msg.role.to_transcript_role();
         self.messages
-            .push(TranscriptMessage::new(id, role, body.into(), None));
+            .push(TranscriptMessage::new(id, role, msg, None));
         self.enforce_bound();
         id
     }
 
     /// Push a compact tool card entry.
     pub fn push_tool_card(&mut self, card: ToolCard) -> u64 {
+        let tag = match card.status {
+            ToolCardStatus::Running => "[running]",
+            ToolCardStatus::Success => "[ok]",
+            ToolCardStatus::Failed => "[failed]",
+            ToolCardStatus::Denied => "[cancelled]",
+        };
+        let mut msg = TuiMessage::new(MessageRole::Tool, format!("{} {tag}", card.tool_name));
+        msg.block_id = Some(card.call_id.clone());
         let id = self.alloc_id();
         self.messages.push(TranscriptMessage::new(
             id,
             TranscriptRole::Tool,
-            String::new(),
+            msg,
             Some(card),
         ));
         self.enforce_bound();
         id
     }
 
+    /// Insert or update a running tool card matching `call_id` (single entry per `call_id`).
+    pub fn upsert_tool_started(&mut self, call_id: String, tool_name: String) -> u64 {
+        let label = format!("{tool_name} [running]");
+        if let Some(existing) = self.messages.iter_mut().rev().find(|m| {
+            m.role == TranscriptRole::Tool
+                && (m.tool.as_ref().is_some_and(|c| c.call_id == call_id)
+                    || m.msg.block_id.as_deref() == Some(call_id.as_str()))
+        }) {
+            existing.msg.text = label;
+            if let Some(card) = existing.tool.as_mut() {
+                card.tool_name = tool_name;
+                card.status = ToolCardStatus::Running;
+            }
+            existing.revision = existing.revision.saturating_add(1);
+            return existing.id;
+        }
+        self.push_tool_card(ToolCard {
+            call_id,
+            tool_name,
+            target: String::new(),
+            status: ToolCardStatus::Running,
+            output: String::new(),
+        })
+    }
+
     /// Stream an assistant/reasoning text delta onto the last message of `role`
     /// (invalidating ONLY that message's cached lines — never earlier messages).
     pub fn append_delta(&mut self, role: TranscriptRole, delta: &str) -> u64 {
+        self.append_delta_bounded(role, delta, usize::MAX)
+    }
+
+    pub fn append_delta_bounded(
+        &mut self,
+        role: TranscriptRole,
+        delta: &str,
+        max_bytes: usize,
+    ) -> u64 {
         if let Some(last) = self.messages.last_mut()
             && last.role == role
             && last.tool.is_none()
         {
-            last.body.push_str(delta);
-            last.revision = last.revision.saturating_add(1);
+            if last.msg.text.len().saturating_add(delta.len()) <= max_bytes {
+                last.msg.text.push_str(delta);
+                last.revision = last.revision.saturating_add(1);
+            }
             return last.id;
         }
         self.push_message(role, delta)
+    }
+
+    /// Append to the most recent message of `role` (even when interleaved with another role).
+    pub fn append_to_last_of_role(
+        &mut self,
+        role: TranscriptRole,
+        delta: &str,
+        max_bytes: usize,
+    ) -> bool {
+        if let Some(last) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == role && m.tool.is_none())
+        {
+            if last.msg.text.len().saturating_add(delta.len()) <= max_bytes {
+                last.msg.text.push_str(delta);
+                last.revision = last.revision.saturating_add(1);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Replace the most recent message body of `role` in place (searching from tail).
+    pub fn finalize_last_of_role(&mut self, role: TranscriptRole, body: String) -> bool {
+        if let Some(last) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == role && m.tool.is_none())
+        {
+            if last.msg.text != body {
+                last.msg.text = body;
+                last.revision = last.revision.saturating_add(1);
+            }
+            return true;
+        }
+        false
     }
 
     /// Replace the last streamed message body of `role` in place (or push if none).
@@ -286,8 +384,8 @@ impl TranscriptState {
             && last.role == role
             && last.tool.is_none()
         {
-            if last.body != body {
-                last.body = body;
+            if last.msg.text != body {
+                last.msg.text = body;
                 last.revision = last.revision.saturating_add(1);
             }
             return;
@@ -302,6 +400,12 @@ impl TranscriptState {
         status: ToolCardStatus,
         output_append: Option<&str>,
     ) -> bool {
+        let tag = match status {
+            ToolCardStatus::Running => "[running]",
+            ToolCardStatus::Success => "[ok]",
+            ToolCardStatus::Failed => "[failed]",
+            ToolCardStatus::Denied => "[cancelled]",
+        };
         for msg in self.messages.iter_mut().rev() {
             if let Some(card) = msg.tool.as_mut()
                 && card.call_id == call_id
@@ -310,11 +414,35 @@ impl TranscriptState {
                 if let Some(out) = output_append {
                     card.output.push_str(out);
                 }
+                let name = msg
+                    .msg
+                    .text
+                    .split_once(" [")
+                    .map_or(card.tool_name.as_str(), |(n, _)| n)
+                    .to_owned();
+                msg.msg.text = format!("{name} {tag}");
                 msg.revision = msg.revision.saturating_add(1);
                 return true;
             }
         }
         false
+    }
+
+    pub(crate) fn snapshot_messages(&self) -> Vec<TranscriptMessage> {
+        self.messages.clone()
+    }
+
+    pub(crate) fn restore_messages(&mut self, messages: Vec<TranscriptMessage>) {
+        self.clear();
+        let next = messages
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.next_id = self.next_id.max(next);
+        self.messages = messages;
+        self.enforce_bound();
     }
 
     pub fn toggle_reasoning(&mut self) -> bool {
@@ -443,11 +571,13 @@ impl TranscriptState {
         let uni = self.unicode;
 
         let msg_len = self.messages.len();
+        let theme_fg = theme.adaptive().text_fg;
+        let theme_bg = theme.adaptive().canvas_bg;
         let mut total_rows = 0usize;
         let mut rolled_rows = 0usize;
         let mut top_notice_added = 0usize;
         for (idx, msg) in self.messages.iter_mut().enumerate() {
-            if !msg.is_cache_valid(width, show_r, exp_t, uni) {
+            if !msg.is_cache_valid(width, show_r, exp_t, uni, theme_fg, theme_bg) {
                 let prev_omitted = msg
                     .cache
                     .as_ref()
@@ -467,6 +597,8 @@ impl TranscriptState {
                     show_reasoning: show_r,
                     expand_tools: exp_t,
                     unicode: uni,
+                    theme_fg,
+                    theme_bg,
                     omitted_rows,
                     lines,
                 });
@@ -659,111 +791,113 @@ fn build_message_lines(
             0,
         );
     }
+    let body = msg.msg.text.as_str();
     match msg.role {
         TranscriptRole::Reasoning => (
-            build_reasoning_lines(&msg.body, width, show_reasoning, unicode, theme),
+            build_reasoning_lines(body, width, show_reasoning, unicode, theme),
             0,
         ),
         TranscriptRole::User => {
-            let mut out = vec![Line::from(Span::styled(
-                "You",
-                Style::default()
-                    .fg(theme.focus_accent_color())
-                    .add_modifier(Modifier::BOLD),
-            ))];
-            let tail =
-                render_plain_tail_prefixed_with_metadata("  ", &msg.body, width, theme.dim_style());
+            let prefix = if unicode { "› " } else { "> " };
+            let prompt_style = Style::default()
+                .fg(theme.focus_accent_color())
+                .add_modifier(Modifier::BOLD);
+            let tail = render_plain_tail_prefixed_with_metadata(prefix, body, width, prompt_style);
+            let mut out =
+                Vec::with_capacity(tail.lines.len() + usize::from(tail.omitted_visual_lines > 0));
             if tail.omitted_visual_lines > 0 {
                 out.push(Line::from(Span::styled(
                     truncate_end("  … Earlier rows omitted", width),
                     theme.dim_style(),
                 )));
             }
-            for line in tail.lines {
-                out.push(Line::from(retint_spans(
-                    line.spans,
-                    theme.canvas_style(),
-                    theme,
-                )));
-            }
+            out.extend(tail.lines);
             (out, tail.omitted_visual_lines)
         }
-        TranscriptRole::Assistant => {
-            let mut out = vec![Line::from(Span::styled(
-                "Agent",
-                Style::default()
-                    .fg(theme.adaptive().text_fg)
-                    .add_modifier(Modifier::BOLD),
-            ))];
-            let blocks = parse_markdown(&msg.body);
-            if blocks.is_empty() {
-                return (out, 0);
-            }
-            let tail = render_markdown_tail_prefixed_with_metadata(
-                "  ",
-                &msg.body,
-                width,
-                theme.dim_style(),
-            );
-            if tail.omitted_visual_lines > 0 {
-                out.push(Line::from(Span::styled(
-                    truncate_end("  … Earlier rows omitted", width),
-                    theme.dim_style(),
-                )));
-            }
-            for line in tail.lines {
-                out.push(Line::from(retint_spans(
-                    line.spans,
-                    theme.canvas_style(),
-                    theme,
-                )));
-            }
-            let _ = blocks
-                .iter()
-                .any(|b| matches!(b, MarkdownBlock::Code { .. }));
-            (out, tail.omitted_visual_lines)
-        }
+        TranscriptRole::Assistant => build_assistant_lines(body, width, unicode, theme),
         TranscriptRole::System => {
-            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 64);
+            let win = render_plain_window(body, width.saturating_sub(2).max(1), 0, 64);
+            let dim = theme.dim_style();
             let lines = win
                 .lines
                 .into_iter()
-                .map(|l| {
-                    let mut spans = vec![Span::styled("· ", theme.dim_style())];
-                    spans.extend(retint_spans(l.spans, theme.dim_style(), theme));
-                    Line::from(spans)
-                })
+                .map(|l| prefix_styled_line("· ", dim, l, dim))
                 .collect();
             (lines, 0)
         }
         TranscriptRole::Error => {
-            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 256);
+            let win = render_plain_window(body, width.saturating_sub(2).max(1), 0, 256);
             let mark = if unicode { "× " } else { "x " };
+            let err = theme.error_style();
             let lines = win
                 .lines
                 .into_iter()
-                .map(|l| {
-                    let mut spans = vec![Span::styled(mark, theme.error_style())];
-                    spans.extend(retint_spans(l.spans, theme.error_style(), theme));
-                    Line::from(spans)
-                })
+                .map(|l| prefix_styled_line(mark, err, l, err))
                 .collect();
             (lines, 0)
         }
         TranscriptRole::Tool => {
-            let win = render_plain_window(&msg.body, width.saturating_sub(2).max(1), 0, 128);
+            let win = render_plain_window(body, width.saturating_sub(2).max(1), 0, 128);
+            let dim = theme.dim_style();
             let lines = win
                 .lines
                 .into_iter()
-                .map(|l| {
-                    let mut spans = vec![Span::raw("  ")];
-                    spans.extend(retint_spans(l.spans, theme.dim_style(), theme));
-                    Line::from(spans)
-                })
+                .map(|l| prefix_styled_line("  ", dim, l, dim))
                 .collect();
             (lines, 0)
         }
     }
+}
+
+fn build_assistant_lines(
+    body: &str,
+    width: usize,
+    unicode: bool,
+    theme: &TuiTheme,
+) -> (Vec<Line<'static>>, usize) {
+    if body.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let sheet = theme.render_style_sheet(unicode);
+    let indent = if width >= 4 { 2 } else { 0 };
+    let body_width = width.saturating_sub(indent).max(1);
+    let limit = MAX_TRANSCRIPT_WINDOW_ROWS
+        .min(MAX_MARKDOWN_CELLS / width.max(1))
+        .max(1);
+    let mut lines = render_markdown_with_theme_limit(body, body_width, usize::MAX, sheet);
+    let omitted = lines.len().saturating_sub(limit);
+    if omitted > 0 {
+        lines.drain(..omitted);
+    }
+    if indent > 0 {
+        for line in &mut lines {
+            line.spans.insert(0, Span::styled("  ", sheet.text));
+        }
+    }
+    if omitted > 0 {
+        lines.insert(
+            0,
+            Line::from(Span::styled(
+                truncate_end("  … Earlier rows omitted", width),
+                theme.dim_style(),
+            )),
+        );
+    }
+    (lines, omitted)
+}
+
+fn prefix_styled_line(
+    prefix: &'static str,
+    prefix_style: Style,
+    line: Line<'static>,
+    body_style: Style,
+) -> Line<'static> {
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    spans.push(Span::styled(prefix, prefix_style));
+    for s in line.spans {
+        spans.push(Span::styled(s.content, body_style));
+    }
+    Line::from(spans)
 }
 
 fn build_reasoning_lines(
@@ -774,6 +908,7 @@ fn build_reasoning_lines(
     theme: &TuiTheme,
 ) -> Vec<Line<'static>> {
     let line_count = body.lines().count().max(1);
+    let unit = if line_count == 1 { "line" } else { "lines" };
     let chev = match (expanded, unicode) {
         (true, true) => "▾",
         (true, false) => "v",
@@ -781,22 +916,20 @@ fn build_reasoning_lines(
         (false, false) => ">",
     };
     if !expanded {
-        let label = format!("  {chev} reasoning ({line_count} lines · Alt-R)");
+        let label = format!("{chev} Thought ({line_count} {unit})");
         return vec![Line::from(Span::styled(
             truncate_end(&label, width),
             theme.dim_style().add_modifier(Modifier::ITALIC),
         ))];
     }
     let mut out = vec![Line::from(Span::styled(
-        truncate_end(&format!("  {chev} reasoning"), width),
+        truncate_end(&format!("{chev} Thought"), width),
         theme.dim_style().add_modifier(Modifier::BOLD),
     ))];
-    let win = render_plain_window(body, width.saturating_sub(4).max(1), 0, 128);
+    let win = render_plain_window(body, width.saturating_sub(2).max(1), 0, 128);
     let style = theme.dim_style().add_modifier(Modifier::ITALIC);
     for line in win.lines {
-        let mut spans = vec![Span::raw("    ")];
-        spans.extend(retint_spans(line.spans, style, theme));
-        out.push(Line::from(spans));
+        out.push(prefix_styled_line("  ", style, line, style));
     }
     out
 }
@@ -848,36 +981,12 @@ fn build_tool_card_lines(
             MAX_TOOL_OUTPUT_PREVIEW_LINES,
         );
         let pipe = if unicode { "  │ " } else { "  | " };
+        let dim = theme.dim_style();
         for line in win.lines {
-            let mut spans = vec![Span::styled(pipe, theme.dim_style())];
-            spans.extend(retint_spans(line.spans, theme.dim_style(), theme));
-            out.push(Line::from(spans));
+            out.push(prefix_styled_line(pipe, dim, line, dim));
         }
     }
     out
-}
-
-/// Re-tint spans emitted by [`crate::render`] onto [`TuiTheme`] tokens (zero legacy ANSI colors).
-fn retint_spans(spans: Vec<Span<'static>>, base: Style, theme: &TuiTheme) -> Vec<Span<'static>> {
-    spans
-        .into_iter()
-        .map(|s| {
-            let mut st = base;
-            if s.style.add_modifier.contains(Modifier::BOLD) {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            if s.style.add_modifier.contains(Modifier::ITALIC) {
-                st = st.add_modifier(Modifier::ITALIC);
-            }
-            if s.style.add_modifier.contains(Modifier::UNDERLINED) {
-                st = st.add_modifier(Modifier::UNDERLINED);
-            }
-            if s.style.fg.is_some() && !s.style.add_modifier.contains(Modifier::BOLD) {
-                st = st.fg(theme.overlay1_color());
-            }
-            Span::styled(s.content, st)
-        })
-        .collect()
 }
 
 fn draw_line(buf: &mut Buffer, mut x: u16, y: u16, right: u16, line: &Line<'_>, base: Style) {
@@ -972,10 +1081,11 @@ mod tests {
 
         // Default: reasoning collapsed, tool logs folded, fits in 30 rows -> no scrollbar & no ↓ Latest.
         let (buf, txt) = render_str(&mut ts, 80, 30);
-        assert!(txt.contains("You") && txt.contains("Agent"));
+        assert!(txt.contains("› check slash.rs") && txt.contains("Looks good."));
+        assert!(!txt.contains("\nYou\n") && !txt.contains("\nAgent\n"));
         assert!(txt.contains("✓ read") && txt.contains("src/slash.rs"));
         assert!(txt.contains("◐ bash") && txt.contains("cargo test"));
-        assert!(txt.contains("▸ reasoning"));
+        assert!(txt.contains("▸ Thought (2 lines)"));
         assert!(
             !txt.contains("line A"),
             "tool logs should be folded by default"

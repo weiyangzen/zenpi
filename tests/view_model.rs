@@ -8,46 +8,42 @@ use zenpi::{
     tools::ToolCall,
     view_model::{
         MAX_VIEW_LIST_ITEMS, MAX_VIEW_TEXT_BYTES, StreamingBlock, ToolStatus, VIEW_MODEL_VERSION,
-        ViewBlock, ViewEvent, ViewEventKind, ViewMessage, ViewModelError, ViewRejection, ViewRole,
-        ViewTurnMode,
+        ViewBlock, ViewEvent, ViewEventKind, ViewModelError,
     },
 };
 
 #[test]
-fn blocks_and_messages_round_trip_with_bounded_shapes() {
-    let message = ViewMessage::new(
-        ViewRole::Assistant,
-        Some("turn-1".into()),
-        vec![
-            ViewBlock::Paragraph {
-                text: "hello **world**".into(),
-            },
-            ViewBlock::Code {
-                language: Some("rust".into()),
-                text: "fn main() {}".into(),
-            },
-            ViewBlock::Diff {
-                path: Some("src/lib.rs".into()),
-                patch: "@@ -1 +1 @@\n-old\n+new".into(),
-            },
-            ViewBlock::ToolStatus {
-                call_id: "call-1".into(),
-                name: "read_file".into(),
-                status: ToolStatus::Succeeded,
-                output: Some("ok".into()),
-            },
-        ],
-    )
-    .unwrap();
+fn blocks_round_trip_with_bounded_shapes() {
+    let blocks = vec![
+        ViewBlock::Paragraph {
+            text: "hello **world**".into(),
+        },
+        ViewBlock::Code {
+            language: Some("rust".into()),
+            text: "fn main() {}".into(),
+        },
+        ViewBlock::Diff {
+            path: Some("src/lib.rs".into()),
+            patch: "@@ -1 +1 @@\n-old\n+new".into(),
+        },
+        ViewBlock::ToolStatus {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            status: ToolStatus::Succeeded,
+            output: Some("ok".into()),
+        },
+    ];
+    for block in &blocks {
+        block.validate().unwrap();
+    }
 
-    let encoded = serde_json::to_string(&message).unwrap();
-    let decoded: ViewMessage = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(decoded, message);
+    let encoded = serde_json::to_string(&blocks).unwrap();
+    let decoded: Vec<ViewBlock> = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, blocks);
     assert_eq!(
-        decoded.blocks[0].kind(),
+        decoded[0].kind(),
         zenpi::view_model::ViewBlockKind::Paragraph
     );
-    decoded.validate().unwrap();
 }
 
 #[test]
@@ -196,7 +192,7 @@ fn agent_and_provider_adapters_preserve_turn_and_block_correlation() {
     assert!(matches!(
         normalized.event,
         ViewEventKind::RequestAccepted {
-            mode: ViewTurnMode::StartIfIdle
+            mode: TurnMode::StartIfIdle
         }
     ));
 
@@ -245,7 +241,7 @@ fn agent_and_provider_adapters_preserve_turn_and_block_correlation() {
     assert!(matches!(
         normalized.event,
         ViewEventKind::RequestRejected {
-            reason: ViewRejection::NoActiveTurn
+            reason: NotSubmittedReason::NoActiveTurn
         }
     ));
 
