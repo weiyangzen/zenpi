@@ -413,7 +413,6 @@ pub(super) fn attachment_source(attachment: &RequestAttachment) -> Result<String
     ))
 }
 
-#[allow(dead_code)]
 pub(super) fn attachment_raw_base64(
     attachment: &RequestAttachment,
 ) -> Result<String, BackendError> {

@@ -3,6 +3,7 @@
 //! credentials, shell interpolation, or model-name heuristics live here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +33,19 @@ impl ReasoningLevel {
     pub fn parse(value: &str) -> Result<Self, RegistryError> {
         serde_json::from_value(serde_json::Value::String(value.into()))
             .map_err(|_| RegistryError::Invalid("unknown reasoning level".into()))
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+            Self::Ultra => "ultra",
+        }
     }
 }
 
@@ -115,6 +129,66 @@ impl ModelDescriptor {
         Ok(())
     }
 
+    /// Smoothly clamp a requested reasoning effort to the closest supported
+    /// level for this model (e.g. `minimal -> low` on Codex, `xhigh -> high`
+    /// on `gpt-5`/`o3`) when switching models mid-session.
+    pub fn clamp_reasoning_effort(
+        &self,
+        wire: ProviderCapabilities,
+        effort: Option<&str>,
+    ) -> Option<&'static str> {
+        let effort = effort?;
+        if !self.effective_capabilities(wire).reasoning || self.reasoning_levels.is_empty() {
+            return None;
+        }
+        let requested = ReasoningLevel::parse(effort).ok()?;
+        if self.reasoning_levels.contains(&requested) {
+            return Some(requested.as_str());
+        }
+        if requested == ReasoningLevel::None {
+            return None;
+        }
+        // Prefer clamping down to the highest supported level below `requested`
+        // (excluding `None` unless nothing else is available); otherwise clamp
+        // up to the lowest supported non-`None` level (e.g., `minimal -> low`).
+        if let Some(&lower) = self
+            .reasoning_levels
+            .range(..requested)
+            .rev()
+            .find(|level| **level != ReasoningLevel::None)
+        {
+            return Some(lower.as_str());
+        }
+        self.reasoning_levels
+            .iter()
+            .copied()
+            .find(|level| *level != ReasoningLevel::None)
+            .map(ReasoningLevel::as_str)
+    }
+
+    /// Estimate turn cost in integer micro-USD from static or overridden pricing.
+    pub fn estimate_cost_micro_usd(&self, usage: &crate::backend::Usage) -> Option<u64> {
+        let price = self.price.as_ref()?;
+        let cached = usage.cache_read_tokens.min(usage.input_tokens);
+        let uncached_input = usage.input_tokens.saturating_sub(cached);
+        let cached_rate = price
+            .cached_input_micro_usd_per_million
+            .unwrap_or(price.input_micro_usd_per_million);
+        let input_cost = u128::from(uncached_input)
+            .saturating_mul(u128::from(price.input_micro_usd_per_million))
+            / 1_000_000;
+        let cached_cost = u128::from(cached).saturating_mul(u128::from(cached_rate)) / 1_000_000;
+        let output_cost = u128::from(usage.output_tokens)
+            .saturating_mul(u128::from(price.output_micro_usd_per_million))
+            / 1_000_000;
+        u64::try_from(
+            input_cost
+                .saturating_add(cached_cost)
+                .saturating_add(output_cost),
+        )
+        .ok()
+    }
+
     /// Keep explicit user limits, clamp them to the selected model and reserve
     /// the configured output tokens. This is a local estimate, not tokenization.
     pub fn context_budget(
@@ -164,19 +238,68 @@ pub struct ModelRegistry {
     entries: BTreeMap<(String, String), ModelDescriptor>,
 }
 
+static DEFAULT_REGISTRY: OnceLock<ModelRegistry> = OnceLock::new();
+
 impl Default for ModelRegistry {
     fn default() -> Self {
+        Self::default_static().clone()
+    }
+}
+
+impl ModelRegistry {
+    /// Shared static default catalog initialized once per process.
+    pub fn default_static() -> &'static Self {
+        DEFAULT_REGISTRY.get_or_init(Self::build_default)
+    }
+
+    fn build_default() -> Self {
         let mut registry = Self {
             entries: BTreeMap::new(),
         };
         // Small, explicitly verified catalogue; unknown aliases are not guessed.
-        for (id, window, output, reasoning) in [
-            ("gpt-4o-mini", 128_000, 16_384, false),
-            ("gpt-4o-mini-2024-07-18", 128_000, 16_384, false),
-            ("gpt-4.1", 1_047_576, 32_768, false),
-            ("gpt-4.1-2025-04-14", 1_047_576, 32_768, false),
-            ("gpt-5.2", 400_000, 128_000, true),
-            ("gpt-5.2-2025-12-11", 400_000, 128_000, true),
+        for (id, window, output, reasoning, price) in [
+            (
+                "gpt-4o-mini",
+                128_000,
+                16_384,
+                false,
+                (150_000, 600_000, Some(75_000)),
+            ),
+            (
+                "gpt-4o-mini-2024-07-18",
+                128_000,
+                16_384,
+                false,
+                (150_000, 600_000, Some(75_000)),
+            ),
+            (
+                "gpt-4.1",
+                1_047_576,
+                32_768,
+                false,
+                (2_000_000, 8_000_000, Some(500_000)),
+            ),
+            (
+                "gpt-4.1-2025-04-14",
+                1_047_576,
+                32_768,
+                false,
+                (2_000_000, 8_000_000, Some(500_000)),
+            ),
+            (
+                "gpt-5.2",
+                400_000,
+                128_000,
+                true,
+                (1_750_000, 14_000_000, Some(175_000)),
+            ),
+            (
+                "gpt-5.2-2025-12-11",
+                400_000,
+                128_000,
+                true,
+                (1_750_000, 14_000_000, Some(175_000)),
+            ),
         ] {
             let page = if id.starts_with("gpt-4o-mini") {
                 "gpt-4o-mini"
@@ -185,8 +308,9 @@ impl Default for ModelRegistry {
             } else {
                 "gpt-5.2"
             };
+            let reference = format!("https://developers.openai.com/api/docs/models/{page}");
             let source = FieldSource::Builtin {
-                reference: format!("https://developers.openai.com/api/docs/models/{page}"),
+                reference: reference.clone(),
                 version: CATALOG_VERSION.into(),
             };
             let mut model = unknown("openai", id);
@@ -211,6 +335,13 @@ impl Default for ModelRegistry {
                 ]
                 .into();
             }
+            model.price = Some(ModelPrice {
+                input_micro_usd_per_million: price.0,
+                output_micro_usd_per_million: price.1,
+                cached_input_micro_usd_per_million: price.2,
+                source: reference,
+                version: CATALOG_VERSION.into(),
+            });
             for field in [
                 "context_window",
                 "max_output_tokens",
@@ -220,6 +351,7 @@ impl Default for ModelRegistry {
                 "structured_output",
                 "streaming",
                 "reasoning_levels",
+                "price",
             ] {
                 model.sources.insert(field.into(), source.clone());
             }
@@ -245,6 +377,13 @@ impl Default for ModelRegistry {
             ReasoningLevel::Max,
         ]
         .into();
+        model.price = Some(ModelPrice {
+            input_micro_usd_per_million: 3_000_000,
+            output_micro_usd_per_million: 15_000_000,
+            cached_input_micro_usd_per_million: Some(300_000),
+            source: "https://platform.claude.com/docs/en/models/sonnet-4-6/overview".into(),
+            version: "zenpi-anthropic-2026-09-11.1".into(),
+        });
         for field in [
             "context_window",
             "max_output_tokens",
@@ -252,6 +391,7 @@ impl Default for ModelRegistry {
             "images",
             "tools",
             "streaming",
+            "price",
         ] {
             model.sources.insert(
                 field.into(),
@@ -285,6 +425,13 @@ impl Default for ModelRegistry {
             ReasoningLevel::High,
         ]
         .into();
+        model.price = Some(ModelPrice {
+            input_micro_usd_per_million: 300_000,
+            output_micro_usd_per_million: 2_500_000,
+            cached_input_micro_usd_per_million: Some(75_000),
+            source: "https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash".into(),
+            version: "zenpi-google-2026-09-11.1".into(),
+        });
         for field in [
             "context_window",
             "max_output_tokens",
@@ -292,6 +439,7 @@ impl Default for ModelRegistry {
             "images",
             "tools",
             "streaming",
+            "price",
         ] {
             model.sources.insert(
                 field.into(),
@@ -331,6 +479,13 @@ impl Default for ModelRegistry {
                 ReasoningLevel::High,
             ]
             .into();
+            model.price = Some(ModelPrice {
+                input_micro_usd_per_million: 280_000,
+                output_micro_usd_per_million: 420_000,
+                cached_input_micro_usd_per_million: Some(28_000),
+                source: "https://api-docs.deepseek.com/".into(),
+                version: CATALOG_VERSION.into(),
+            });
             for field in [
                 "context_window",
                 "max_output_tokens",
@@ -338,6 +493,7 @@ impl Default for ModelRegistry {
                 "tools",
                 "streaming",
                 "reasoning_levels",
+                "price",
             ] {
                 model.sources.insert(field.into(), source.clone());
             }
@@ -368,6 +524,8 @@ struct Builtin {
     capabilities: ProviderCapabilities,
     levels: &'static [ReasoningLevel],
     reference: &'static str,
+    /// `(input, output, cached_input)` in micro-USD per 1M tokens.
+    price: Option<(u64, u64, Option<u64>)>,
 }
 
 const CODEX_CAPS: ProviderCapabilities = ProviderCapabilities {
@@ -387,6 +545,10 @@ const OPENAI_CAPS: ProviderCapabilities = ProviderCapabilities {
     structured_output: true,
     streaming: true,
     reasoning: true,
+};
+const OPENAI_PLAIN_CAPS: ProviderCapabilities = ProviderCapabilities {
+    reasoning: false,
+    ..OPENAI_CAPS
 };
 const ANTHROPIC_CAPS: ProviderCapabilities = crate::protocols::anthropic::CAPABILITIES;
 const ANTHROPIC_PLAIN_CAPS: ProviderCapabilities = ProviderCapabilities {
@@ -419,7 +581,7 @@ const GEMINI3_PRO_LEVELS: &[ReasoningLevel] = &[Low, High];
 const GEMINI3_FLASH_LEVELS: &[ReasoningLevel] = &[Minimal, Low, Medium, High];
 
 macro_rules! builtin {
-    ($provider:expr, $id:expr, $window:expr, $output:expr, $caps:expr, $levels:expr, $reference:expr) => {
+    ($provider:expr, $id:expr, $window:expr, $output:expr, $caps:expr, $levels:expr, $reference:expr, $price:expr) => {
         Builtin {
             provider: $provider,
             id: $id,
@@ -428,49 +590,57 @@ macro_rules! builtin {
             capabilities: $caps,
             levels: $levels,
             reference: $reference,
+            price: $price,
         }
     };
 }
 
 #[rustfmt::skip]
 const BUILTINS: &[Builtin] = &[
-    builtin!("openai-codex", "gpt-5-codex", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.1", 272_000, 128_000, CODEX_CAPS, GPT51_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.1-codex", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.1-codex-mini", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.1-codex-max", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.2", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.2-codex", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.3-codex", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.4", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF),
-    builtin!("openai-codex", "gpt-5.4-mini", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF),
-    builtin!("openai", "gpt-5", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5-mini", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.1", 400_000, 128_000, OPENAI_CAPS, GPT51_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.1-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.1-codex-max", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.2-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.3-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.4", 272_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF),
-    builtin!("openai", "gpt-5.4-mini", 400_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF),
-    builtin!("openai", "o3", 200_000, 100_000, OPENAI_CAPS, O_LEVELS, OPENAI_REF),
-    builtin!("openai", "o4-mini", 200_000, 100_000, OPENAI_CAPS, O_LEVELS, OPENAI_REF),
-    builtin!("anthropic", "claude-opus-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_ALWAYS_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-opus-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-opus-4-8", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-opus-4-7", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-opus-4-6", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_46_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-sonnet-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_ALWAYS_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-sonnet-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF),
-    builtin!("anthropic", "claude-haiku-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF),
+    builtin!("openai-codex", "gpt-5-codex", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai-codex", "gpt-5.1", 272_000, 128_000, CODEX_CAPS, GPT51_LEVELS, CODEX_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai-codex", "gpt-5.1-codex", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai-codex", "gpt-5.1-codex-mini", 272_000, 128_000, CODEX_CAPS, CODEX_LEVELS, CODEX_REF, Some((250_000, 2_000_000, Some(25_000)))),
+    builtin!("openai-codex", "gpt-5.1-codex-max", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai-codex", "gpt-5.2", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF, Some((1_750_000, 14_000_000, Some(175_000)))),
+    builtin!("openai-codex", "gpt-5.2-codex", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF, Some((1_750_000, 14_000_000, Some(175_000)))),
+    builtin!("openai-codex", "gpt-5.3-codex", 272_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF, Some((1_750_000, 14_000_000, Some(175_000)))),
+    builtin!("openai-codex", "gpt-5.3-codex-spark", 128_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF, Some((0, 0, Some(0)))),
+    builtin!("openai-codex", "gpt-5.4", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai-codex", "gpt-5.4-mini", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF, Some((750_000, 4_500_000, Some(75_000)))),
+    builtin!("openai", "gpt-5", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai", "gpt-5-mini", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((250_000, 2_000_000, Some(25_000)))),
+    builtin!("openai", "gpt-5-nano", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((50_000, 400_000, Some(5_000)))),
+    builtin!("openai", "gpt-5-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai", "gpt-5.1", 400_000, 128_000, OPENAI_CAPS, GPT51_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai", "gpt-5.1-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai", "gpt-5.1-codex-max", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
+    builtin!("openai", "gpt-5.2-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF, Some((1_750_000, 14_000_000, Some(175_000)))),
+    builtin!("openai", "gpt-5.3-codex", 400_000, 128_000, OPENAI_CAPS, CODEX_X_LEVELS, OPENAI_REF, Some((1_750_000, 14_000_000, Some(175_000)))),
+    builtin!("openai", "gpt-5.4", 1_050_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai", "gpt-5.4-mini", 400_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((750_000, 4_500_000, Some(75_000)))),
+    builtin!("openai", "gpt-5.4-nano", 400_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((200_000, 1_250_000, Some(20_000)))),
+    builtin!("openai", "gpt-4.1-mini", 1_047_576, 32_768, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((400_000, 1_600_000, Some(100_000)))),
+    builtin!("openai", "gpt-4.1-nano", 1_047_576, 32_768, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((100_000, 400_000, Some(25_000)))),
+    builtin!("openai", "gpt-4o", 128_000, 16_384, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((2_500_000, 10_000_000, Some(1_250_000)))),
+    builtin!("openai", "o3", 200_000, 100_000, OPENAI_CAPS, O_LEVELS, OPENAI_REF, Some((2_000_000, 8_000_000, Some(500_000)))),
+    builtin!("openai", "o3-mini", 200_000, 100_000, OPENAI_CAPS, O_LEVELS, OPENAI_REF, Some((1_100_000, 4_400_000, Some(550_000)))),
+    builtin!("openai", "o4-mini", 200_000, 100_000, OPENAI_CAPS, O_LEVELS, OPENAI_REF, Some((1_100_000, 4_400_000, Some(275_000)))),
+    builtin!("anthropic", "claude-opus-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_ALWAYS_LEVELS, ANTHROPIC_REF, Some((15_000_000, 75_000_000, Some(1_500_000)))),
+    builtin!("anthropic", "claude-opus-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF, Some((15_000_000, 75_000_000, Some(1_500_000)))),
+    builtin!("anthropic", "claude-opus-4-8", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF, Some((15_000_000, 75_000_000, Some(1_500_000)))),
+    builtin!("anthropic", "claude-opus-4-7", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF, Some((15_000_000, 75_000_000, Some(1_500_000)))),
+    builtin!("anthropic", "claude-opus-4-6", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_46_LEVELS, ANTHROPIC_REF, Some((15_000_000, 75_000_000, Some(1_500_000)))),
+    builtin!("anthropic", "claude-sonnet-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_ALWAYS_LEVELS, ANTHROPIC_REF, Some((3_000_000, 15_000_000, Some(300_000)))),
+    builtin!("anthropic", "claude-sonnet-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF, Some((3_000_000, 15_000_000, Some(300_000)))),
+    builtin!("anthropic", "claude-haiku-5-5", 1_000_000, 128_000, ANTHROPIC_CAPS, CLAUDE_47_LEVELS, ANTHROPIC_REF, Some((1_000_000, 5_000_000, Some(100_000)))),
     // Haiku 4.5 thinks only with `budget_tokens`, which this adapter does not send.
-    builtin!("anthropic", "claude-haiku-4-5", 200_000, 64_000, ANTHROPIC_PLAIN_CAPS, &[], ANTHROPIC_REF),
-    builtin!("google", "gemini-2.5-pro", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI_PRO_LEVELS, GOOGLE_REF),
-    builtin!("google", "gemini-2.5-flash-lite", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI_LITE_LEVELS, GOOGLE_REF),
-    builtin!("google", "gemini-3-pro-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_PRO_LEVELS, GOOGLE_REF),
-    builtin!("google", "gemini-3.1-pro-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_PRO_LEVELS, GOOGLE_REF),
-    builtin!("google", "gemini-3-flash-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_FLASH_LEVELS, GOOGLE_REF),
+    builtin!("anthropic", "claude-haiku-4-5", 200_000, 64_000, ANTHROPIC_PLAIN_CAPS, &[], ANTHROPIC_REF, Some((1_000_000, 5_000_000, Some(100_000)))),
+    builtin!("google", "gemini-2.5-pro", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI_PRO_LEVELS, GOOGLE_REF, Some((1_250_000, 10_000_000, Some(312_500)))),
+    builtin!("google", "gemini-2.5-flash-lite", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI_LITE_LEVELS, GOOGLE_REF, Some((100_000, 400_000, Some(25_000)))),
+    builtin!("google", "gemini-3-pro-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_PRO_LEVELS, GOOGLE_REF, Some((2_000_000, 12_000_000, Some(500_000)))),
+    builtin!("google", "gemini-3.1-pro-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_PRO_LEVELS, GOOGLE_REF, Some((2_000_000, 12_000_000, Some(500_000)))),
+    builtin!("google", "gemini-3-flash-preview", 1_048_576, 65_536, GOOGLE_CAPS, GEMINI3_FLASH_LEVELS, GOOGLE_REF, Some((500_000, 3_000_000, Some(125_000)))),
 ];
 
 impl Builtin {
@@ -497,8 +667,45 @@ impl Builtin {
         ] {
             model.sources.insert(field.into(), source.clone());
         }
+        if let Some((input, output, cached)) = self.price {
+            model.price = Some(ModelPrice {
+                input_micro_usd_per_million: input,
+                output_micro_usd_per_million: output,
+                cached_input_micro_usd_per_million: cached,
+                source: self.reference.into(),
+                version: CATALOG_VERSION.into(),
+            });
+            model.sources.insert("price".into(), source);
+        }
         model
     }
+}
+
+/// Strip an exact `-YYYY-MM-DD` dated snapshot suffix (e.g. `gpt-5.4-2026-03-05` -> `gpt-5.4`).
+/// Arbitrary suffixes such as `-future` or case variants are never matched.
+fn strip_dated_snapshot_suffix(id: &str) -> Option<&str> {
+    let bytes = id.as_bytes();
+    if bytes.len() <= 11 {
+        return None;
+    }
+    let split = bytes.len() - 11;
+    let suffix = &bytes[split..];
+    if suffix[0] != b'-' || suffix[5] != b'-' || suffix[8] != b'-' {
+        return None;
+    }
+    if !suffix[1..5].iter().all(u8::is_ascii_digit)
+        || !suffix[6..8].iter().all(u8::is_ascii_digit)
+        || !suffix[9..11].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year: u16 = std::str::from_utf8(&suffix[1..5]).ok()?.parse().ok()?;
+    let month: u8 = std::str::from_utf8(&suffix[6..8]).ok()?.parse().ok()?;
+    let day: u8 = std::str::from_utf8(&suffix[9..11]).ok()?.parse().ok()?;
+    if !(2020..=2099).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(&id[..split])
 }
 
 /// The model a profile uses when it names none (pi `defaultModelPerProvider`).
@@ -513,13 +720,16 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
 
 /// Reasoning levels the native adapters may encode for a catalogued model.
 pub(crate) fn builtin_reasoning_levels(provider: &str, id: &str) -> BTreeSet<ReasoningLevel> {
-    static DEFAULT: std::sync::OnceLock<ModelRegistry> = std::sync::OnceLock::new();
-    DEFAULT
-        .get_or_init(ModelRegistry::default)
-        .entries
-        .get(&(provider.into(), id.into()))
-        .map(|model| model.reasoning_levels.clone())
-        .unwrap_or_default()
+    let default = ModelRegistry::default_static();
+    if let Some(model) = default.entries.get(&(provider.into(), id.into())) {
+        return model.reasoning_levels.clone();
+    }
+    if let Some(base) = strip_dated_snapshot_suffix(id)
+        && let Some(model) = default.entries.get(&(provider.into(), base.into()))
+    {
+        return model.reasoning_levels.clone();
+    }
+    BTreeSet::new()
 }
 
 impl ModelRegistry {
@@ -600,11 +810,17 @@ impl ModelRegistry {
 
     pub fn resolve(&self, provider: &str, id: &str) -> Result<ModelDescriptor, RegistryError> {
         validate_identity(provider, id)?;
-        Ok(self
-            .entries
-            .get(&(provider.into(), id.into()))
-            .cloned()
-            .unwrap_or_else(|| unknown(provider, id)))
+        if let Some(exact) = self.entries.get(&(provider.into(), id.into())) {
+            return Ok(exact.clone());
+        }
+        if let Some(base) = strip_dated_snapshot_suffix(id)
+            && let Some(inherited) = self.entries.get(&(provider.into(), base.into()))
+        {
+            let mut model = inherited.clone();
+            model.id = id.into();
+            return Ok(model);
+        }
+        Ok(unknown(provider, id))
     }
 
     pub fn list(&self, provider: &str) -> Vec<ModelDescriptor> {

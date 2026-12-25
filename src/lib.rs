@@ -36,7 +36,7 @@ pub mod session;
 pub mod session_tree;
 pub mod skills;
 pub mod slash;
-pub mod slash_actions;
+pub use crate::slash::actions as slash_actions;
 pub mod ssh;
 pub mod synergy;
 pub mod system_prompt;

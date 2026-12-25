@@ -21,7 +21,7 @@ use zenpi::{
 };
 
 const MEDIUM_DELTA_BYTES: usize = 600 * 1024;
-const OVERSIZED_DELTA_BYTES: usize = 2 * 1024 * 1024;
+const OVERSIZED_DELTA_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Default)]
 struct SlowConsumerGate {
@@ -62,7 +62,7 @@ impl Backend for FloodBackend {
             thread::sleep(Duration::from_millis(1));
         }
 
-        for _ in 0..4 {
+        for _ in 0..8 {
             sink(ProviderEvent::TextDelta {
                 delta: "m".repeat(MEDIUM_DELTA_BYTES),
             })?;
@@ -200,21 +200,24 @@ fn slow_consumer_gets_exact_byte_drop_marker_before_terminal_response() {
     let oversized = ProviderEvent::TextDelta {
         delta: "x".repeat(OVERSIZED_DELTA_BYTES),
     };
-    let expected_dropped_bytes = 3 * serde_json::to_vec(&medium).unwrap().len()
+    let expected_dropped_bytes = 2 * serde_json::to_vec(&medium).unwrap().len()
         + serde_json::to_vec(&oversized).unwrap().len();
-    assert_eq!(provider_drop["event"]["count"], 4);
+    assert_eq!(provider_drop["event"]["count"], 3);
     assert_eq!(
         provider_drop["event"]["bytes"],
         u64::try_from(expected_dropped_bytes).unwrap()
     );
     assert_eq!(provider_drop["event"]["truncated"], true);
-    assert_eq!(provider_drop["event"]["limit_bytes"], 1024 * 1024);
+    assert_eq!(provider_drop["event"]["limit_bytes"], 4 * 1024 * 1024);
 
     let emitted_deltas = records
         .iter()
         .filter(|record| record["type"] == "event" && record["event"]["type"] == "text_delta")
         .count();
-    assert_eq!(emitted_deltas, 2, "gate plus one medium delta should fit");
+    assert_eq!(
+        emitted_deltas, 7,
+        "gate plus six 600 KiB deltas should fit inside 4 MiB"
+    );
     let drop_position = records
         .iter()
         .position(|record| record["event"]["type"] == "event_dropped")

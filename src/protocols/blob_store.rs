@@ -412,6 +412,16 @@ pub struct ByteCountWriter {
     pub len: usize,
 }
 
+impl ByteCountWriter {
+    pub const fn new() -> Self {
+        Self { len: 0 }
+    }
+
+    pub const fn bytes(&self) -> usize {
+        self.len
+    }
+}
+
 impl Write for ByteCountWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.len = self.len.saturating_add(buf.len());

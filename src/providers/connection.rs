@@ -1776,4 +1776,12 @@ mod tests {
         assert_eq!(destination.grant.origin, "https://gateway.test");
         assert_eq!(destination.grant.path_prefix, "/v1/responses");
     }
+
+    #[test]
+    fn openai_api_key_destinations_defaults_first_route_to_responses() {
+        let destinations = api_key_destinations("openai", None, None, None).unwrap();
+        assert_eq!(destinations.len(), 2);
+        assert_eq!(destinations[0].protocol, Protocol::Responses);
+        assert_eq!(destinations[1].protocol, Protocol::ChatCompletions);
+    }
 }

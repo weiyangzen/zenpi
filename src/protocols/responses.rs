@@ -10,13 +10,195 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::content::{
-    attachment_source, attachment_turn_matches, attachments_for_context, data_url,
-    strip_internal_turn_ids,
+    attachment_source, attachment_turn_matches, attachments_for_context, strip_internal_turn_ids,
 };
 use super::{
     emit_completion_events, extract_annotations, is_recv_body_poll_timeout, parse_tool_call,
     parse_usage, read_bounded_json_body,
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct ResponsesRouteContext<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub identity_scope: &'a str,
+    pub codex: bool,
+    pub deepseek: bool,
+    pub reasoning_model: bool,
+}
+
+const MAX_RESPONSES_REASONING_ITEMS: usize = 32;
+const MAX_RESPONSES_REASONING_BYTES: usize = 512 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponsesReasoningHistory {
+    #[serde(rename = "type")]
+    kind: String,
+    wire: String,
+    provider: String,
+    model: String,
+    identity_scope: String,
+    reasoning_items: Vec<Value>,
+    signature: String,
+}
+
+fn reasoning_history_digest(
+    provider: &str,
+    model: &str,
+    identity_scope: &str,
+    items: &[Value],
+) -> Result<String, BackendError> {
+    let mut hasher = super::blob_store::HashWriter::new();
+    serde_json::to_writer(
+        &mut hasher,
+        &(
+            "responses_reasoning_v1",
+            provider,
+            "responses",
+            model,
+            identity_scope,
+            items,
+        ),
+    )
+    .map_err(|_| BackendError::InvalidResponse("Responses reasoning encoding failed".into()))?;
+    Ok(hasher.finalize_hex())
+}
+
+fn validate_reasoning_items_bounded(items: &[Value]) -> Result<(), BackendError> {
+    if items.len() > MAX_RESPONSES_REASONING_ITEMS {
+        return Err(BackendError::InvalidResponse(
+            "Responses reasoning history exceeds item bound".into(),
+        ));
+    }
+    let mut counter = super::blob_store::ByteCountWriter::new();
+    serde_json::to_writer(&mut counter, items).map_err(|_| {
+        BackendError::InvalidResponse("Responses reasoning history encoding failed".into())
+    })?;
+    if counter.bytes() > MAX_RESPONSES_REASONING_BYTES {
+        return Err(BackendError::InvalidResponse(
+            "Responses reasoning history exceeds byte bound".into(),
+        ));
+    }
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return Err(BackendError::InvalidResponse(
+                "Responses reasoning history contains non-reasoning item".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reasoning_summary_text(items: &[Value]) -> String {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+            for part in summary {
+                if let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn annotate_reasoning_history(
+    ctx: ResponsesRouteContext<'_>,
+    items: Vec<Value>,
+    annotations: &mut Vec<Value>,
+) -> Result<(), BackendError> {
+    if annotations.iter().any(|a| a["type"] == "native_history") {
+        return Err(BackendError::InvalidResponse(
+            "provider supplied reserved Responses history annotation".into(),
+        ));
+    }
+    if items.is_empty() || ctx.deepseek {
+        return Ok(());
+    }
+    validate_reasoning_items_bounded(&items)?;
+    let summary = reasoning_summary_text(&items);
+    if !summary.is_empty() {
+        annotations.push(json!({"type": "reasoning", "text": summary}));
+    }
+    let has_encrypted = items
+        .iter()
+        .any(|item| item.get("encrypted_content").is_some_and(|v| !v.is_null()));
+    if has_encrypted {
+        let signature =
+            reasoning_history_digest(ctx.provider, ctx.model, ctx.identity_scope, &items)?;
+        annotations.push(json!({
+            "type": "native_history",
+            "wire": "responses",
+            "provider": ctx.provider,
+            "model": ctx.model,
+            "identity_scope": ctx.identity_scope,
+            "reasoning_items": items,
+            "signature": signature,
+        }));
+    }
+    Ok(())
+}
+
+/// Validate any Responses opaque reasoning annotation on `turn` against `ctx`.
+/// Unsigned, unscoped, tampered, DeepSeek, or wrong-scope opaque history fails
+/// closed with `"Responses opaque history requires a verified identity scope"`.
+pub(super) fn validate_and_extract_reasoning_history(
+    turn: &Turn,
+    ctx: ResponsesRouteContext<'_>,
+) -> Result<Vec<Value>, BackendError> {
+    let rejected = || {
+        BackendError::Configuration(
+            "Responses opaque history requires a verified identity scope".into(),
+        )
+    };
+    let Some(metadata) = turn.metadata.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if metadata.get("encrypted_content").is_some() {
+        return Err(rejected());
+    }
+    let Some(annotations) = metadata.get("annotations").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut found: Option<Vec<Value>> = None;
+    for annotation in annotations {
+        let is_opaque =
+            annotation["type"] == "native_history" || annotation.get("encrypted_content").is_some();
+        if !is_opaque {
+            continue;
+        }
+        if ctx.deepseek || turn.role != TurnRole::Assistant || found.is_some() {
+            return Err(rejected());
+        }
+        let saved: ResponsesReasoningHistory =
+            serde_json::from_value(annotation.clone()).map_err(|_| rejected())?;
+        if saved.kind != "native_history"
+            || saved.wire != "responses"
+            || saved.provider != ctx.provider
+            || saved.model != ctx.model
+            || saved.identity_scope != ctx.identity_scope
+        {
+            return Err(rejected());
+        }
+        validate_reasoning_items_bounded(&saved.reasoning_items).map_err(|_| rejected())?;
+        let expected = reasoning_history_digest(
+            ctx.provider,
+            ctx.model,
+            ctx.identity_scope,
+            &saved.reasoning_items,
+        )
+        .map_err(|_| rejected())?;
+        if saved.signature != expected {
+            return Err(rejected());
+        }
+        found = Some(saved.reasoning_items);
+    }
+    Ok(found.unwrap_or_default())
+}
 
 pub(super) fn encode_request(
     request: &CompletionRequest<'_>,
@@ -32,9 +214,9 @@ pub(super) fn encode_request_for_route(
     model: &str,
     reasoning_effort: Option<&str>,
     verbosity: Option<&str>,
-    codex: bool,
+    route_ctx: ResponsesRouteContext<'_>,
 ) -> Result<Value, BackendError> {
-    encode_request_inner(request, model, reasoning_effort, verbosity, Some(codex))
+    encode_request_inner(request, model, reasoning_effort, verbosity, Some(route_ctx))
 }
 
 fn encode_request_inner(
@@ -42,19 +224,29 @@ fn encode_request_inner(
     model: &str,
     reasoning_effort: Option<&str>,
     verbosity: Option<&str>,
-    strict_history: Option<bool>,
+    route_ctx: Option<ResponsesRouteContext<'_>>,
 ) -> Result<Value, BackendError> {
-    let mut input = if let Some(codex) = strict_history {
-        checked_input(request.turns, codex)?
-    } else {
-        request
-            .turns
-            .iter()
-            .flat_map(responses_input_items)
-            .collect()
-    };
     let attachments = attachments_for_context(request.turns, request.attachments);
-    apply_responses_attachments(&mut input, &attachments)?;
+    let mut hoisted_instructions = Vec::new();
+    let mut consumed_tool_attachments = BTreeSet::new();
+    let mut input = if let Some(ctx) = route_ctx {
+        checked_input(
+            request.turns,
+            &attachments,
+            ctx,
+            &mut hoisted_instructions,
+            &mut consumed_tool_attachments,
+        )?
+    } else {
+        legacy_input(request.turns, &attachments, &mut consumed_tool_attachments)?
+    };
+    let user_attachments: Vec<&RequestAttachment> = attachments
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !consumed_tool_attachments.contains(idx))
+        .map(|(_, attachment)| *attachment)
+        .collect();
+    apply_responses_attachments(&mut input, &user_attachments)?;
     strip_internal_turn_ids(&mut input);
     let mut body = json!({
         "model": model,
@@ -62,11 +254,21 @@ fn encode_request_inner(
         "stream": true,
         "store": false,
     });
+    let enable_encrypted_reasoning = route_ctx.is_some_and(|ctx| !ctx.deepseek);
     if let Some(effort) = reasoning_effort {
-        body["reasoning"] = json!({"effort": effort});
+        if enable_encrypted_reasoning && effort != "none" {
+            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        } else {
+            body["reasoning"] = json!({"effort": effort});
+        }
+    } else if route_ctx.is_some_and(|ctx| ctx.codex) {
+        body["include"] = json!(["reasoning.encrypted_content"]);
     }
     if let Some(verbosity) = verbosity {
         body["text"] = json!({"verbosity": verbosity});
+    } else if route_ctx.is_some_and(|ctx| ctx.codex) {
+        body["text"] = json!({"verbosity": "low"});
     }
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(
@@ -77,16 +279,30 @@ fn encode_request_inner(
                     json!({
                         "type": "function",
                         "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.input_schema,
+                        "description": super::sanitize_str(&tool.description),
+                        "parameters": super::sanitize_tool_schema(&tool.input_schema),
                     })
                 })
                 .collect(),
         );
         body["tool_choice"] = json!("auto");
+        if route_ctx.is_some_and(|ctx| !ctx.deepseek) {
+            body["parallel_tool_calls"] = json!(true);
+        }
     }
-    if let Some(instructions) = request.instructions {
-        body["instructions"] = json!(instructions);
+    let mut combined_instructions = request
+        .instructions
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    if !hoisted_instructions.is_empty() {
+        let joined = hoisted_instructions.join("\n\n");
+        combined_instructions = Some(match combined_instructions {
+            Some(existing) => format!("{existing}\n\n{joined}"),
+            None => joined,
+        });
+    }
+    if let Some(instructions) = combined_instructions {
+        body["instructions"] = json!(super::sanitize_str(&instructions));
     }
     if let Some(metadata) = request.metadata {
         body["metadata"] = metadata.clone();
@@ -94,13 +310,88 @@ fn encode_request_inner(
     Ok(body)
 }
 
-fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError> {
+fn tool_output_value(
+    turn: &Turn,
+    attachments: &[&RequestAttachment],
+    consumed: &mut BTreeSet<usize>,
+) -> Result<Value, BackendError> {
+    let (output, _) = super::tool_result_text(turn);
+    let output = super::sanitize_str(&output);
+    let mut parts = Vec::new();
+    for (idx, attachment) in attachments.iter().enumerate() {
+        if attachment.turn_id != turn.id {
+            continue;
+        }
+        attachment.input.validate()?;
+        if attachment.input.kind != AttachmentKind::Image {
+            return Err(BackendError::Configuration(
+                "Responses tool results only support image attachments".into(),
+            ));
+        }
+        consumed.insert(idx);
+        parts.push(json!({
+            "type": "input_image",
+            "image_url": attachment_source(attachment)?,
+            "detail": "auto",
+        }));
+    }
+    if parts.is_empty() {
+        Ok(Value::String(output.into_owned()))
+    } else {
+        let mut all = Vec::with_capacity(parts.len() + 1);
+        if !output.is_empty() {
+            all.push(json!({"type": "input_text", "text": output}));
+        }
+        all.extend(parts);
+        Ok(Value::Array(all))
+    }
+}
+
+fn legacy_input(
+    turns: &[Turn],
+    attachments: &[&RequestAttachment],
+    consumed: &mut BTreeSet<usize>,
+) -> Result<Vec<Value>, BackendError> {
+    let mut input = Vec::new();
+    for turn in turns {
+        if turn.role == TurnRole::Tool {
+            let call_id = turn
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("tool_call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or(&turn.id);
+            let output = tool_output_value(turn, attachments, consumed)?;
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            }));
+        } else {
+            input.extend(responses_input_items(turn, "system"));
+        }
+    }
+    Ok(input)
+}
+
+fn checked_input(
+    turns: &[Turn],
+    attachments: &[&RequestAttachment],
+    ctx: ResponsesRouteContext<'_>,
+    hoisted_instructions: &mut Vec<String>,
+    consumed: &mut BTreeSet<usize>,
+) -> Result<Vec<Value>, BackendError> {
     let invalid =
         || BackendError::Configuration("invalid or unpaired Responses tool history".into());
     let mut input = Vec::new();
     let mut pending = BTreeSet::new();
     let mut ids = BTreeMap::new();
     let mut wire_ids = BTreeMap::new();
+    let system_role = if !ctx.codex && !ctx.deepseek && ctx.reasoning_model {
+        "developer"
+    } else {
+        "system"
+    };
     for turn in turns {
         if turn.role == TurnRole::Tool {
             let id = turn
@@ -111,12 +402,22 @@ fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError
             if !pending.remove(id) {
                 return Err(invalid());
             }
-            let (output, _) = super::tool_result_text(turn);
+            let output = tool_output_value(turn, attachments, consumed)?;
             input.push(json!({"type":"function_call_output", "call_id":ids.get(id).ok_or_else(invalid)?, "output":output}));
             continue;
         }
         if !pending.is_empty() {
             return Err(invalid());
+        }
+        if turn.role == TurnRole::System && ctx.codex {
+            if !turn.content.trim().is_empty() {
+                hoisted_instructions.push(super::sanitize_str(&turn.content).into_owned());
+            }
+            continue;
+        }
+        if turn.role == TurnRole::Assistant {
+            let reasoning_items = validate_and_extract_reasoning_history(turn, ctx)?;
+            input.extend(reasoning_items);
         }
         let calls = turn.metadata.as_ref().and_then(|m| m.get("tool_calls"));
         if calls.is_some() && turn.role != TurnRole::Assistant {
@@ -128,7 +429,9 @@ fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError
                 return Err(invalid());
             }
             if !turn.content.is_empty() {
-                input.push(json!({"role":"assistant", "content":turn.content}));
+                input.push(
+                    json!({"role":"assistant", "content":super::sanitize_str(&turn.content)}),
+                );
             }
             for call in calls {
                 let id = call["id"]
@@ -152,7 +455,7 @@ fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError
                 if ids.contains_key(id) {
                     return Err(invalid());
                 }
-                let wire_id = if codex {
+                let wire_id = if ctx.codex || !is_valid_responses_call_id(id) {
                     codex_call_id(id)
                 } else {
                     id.to_owned()
@@ -167,7 +470,7 @@ fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError
                 input.push(json!({"type":"function_call", "call_id":wire_id, "name":name, "arguments":arguments.to_string()}));
             }
         } else {
-            input.extend(responses_input_items(turn));
+            input.extend(responses_input_items(turn, system_role));
         }
     }
     if !pending.is_empty() {
@@ -176,13 +479,16 @@ fn checked_input(turns: &[Turn], codex: bool) -> Result<Vec<Value>, BackendError
     Ok(input)
 }
 
-fn codex_call_id(id: &str) -> String {
-    if id.len() <= 64
+fn is_valid_responses_call_id(id: &str) -> bool {
+    id.len() <= 64
         && !id.is_empty()
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+}
+
+fn codex_call_id(id: &str) -> String {
+    if is_valid_responses_call_id(id) {
         id.to_owned()
     } else {
         let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
@@ -204,13 +510,14 @@ pub(super) fn read_response(
         emit_completion_events(&completion, sink)?;
         Ok(completion)
     } else {
-        read_responses_stream(body, strict_terminal, false, cancelled, sink)
+        read_responses_stream(body, strict_terminal, false, None, cancelled, sink)
     }
 }
 
 pub(super) fn read_response_for_route(
     body: &mut ureq::Body,
     streaming: bool,
+    route_ctx: ResponsesRouteContext<'_>,
     cancelled: &dyn Fn() -> bool,
     sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
 ) -> Result<Completion, BackendError> {
@@ -221,12 +528,14 @@ pub(super) fn read_response_for_route(
         sink(event)
     };
     if streaming {
-        read_responses_stream(body, true, true, cancelled, sink)
+        read_responses_stream(body, true, true, Some(route_ctx), cancelled, sink)
     } else {
         let mut payload = read_bounded_json_body(body, cancelled)?;
         let truncated = validate_responses_terminal(&mut payload, true)?;
-        validate_strict_output(&mut payload)?;
-        let completion = completion_from_responses_json(&payload, truncated)?;
+        let mut reasoning_items = Vec::new();
+        validate_strict_output(&mut payload, !route_ctx.deepseek, &mut reasoning_items)?;
+        let mut completion = completion_from_responses_json(&payload, truncated)?;
+        annotate_reasoning_history(route_ctx, reasoning_items, &mut completion.annotations)?;
         emit_completion_events(&completion, &mut |event| {
             if cancelled() {
                 return Err(BackendError::Cancelled);
@@ -237,7 +546,23 @@ pub(super) fn read_response_for_route(
     }
 }
 
-fn validate_strict_output(payload: &mut Value) -> Result<(), BackendError> {
+fn push_unique_reasoning_item(items: &mut Vec<Value>, item: Value) {
+    if let Some(id) = item.get("id").and_then(Value::as_str)
+        && let Some(existing) = items
+            .iter_mut()
+            .find(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+    {
+        *existing = item;
+        return;
+    }
+    items.push(item);
+}
+
+fn validate_strict_output(
+    payload: &mut Value,
+    allow_encrypted_reasoning: bool,
+    reasoning_items: &mut Vec<Value>,
+) -> Result<(), BackendError> {
     if payload.get("error").is_some_and(|value| !value.is_null()) {
         return Err(BackendError::InvalidResponse(
             "Responses returned an error".into(),
@@ -269,12 +594,27 @@ fn validate_strict_output(payload: &mut Value) -> Result<(), BackendError> {
                     ));
                 }
             }
-            Some("reasoning") if item.get("encrypted_content").is_none_or(Value::is_null) => (),
+            Some("reasoning") if item.get("encrypted_content").is_none_or(Value::is_null) => {
+                push_unique_reasoning_item(reasoning_items, item.clone());
+            }
+            Some("reasoning") if allow_encrypted_reasoning => {
+                push_unique_reasoning_item(reasoning_items, item.clone());
+            }
             Some("reasoning") => {
                 return Err(BackendError::InvalidResponse(
                     "opaque Responses reasoning requires a verified history scope".into(),
                 ));
             }
+            // Forward-compatible non-tool server-managed items returned by
+            // modern OpenAI Responses / Codex endpoints.
+            Some(
+                "web_search_call"
+                | "compaction"
+                | "item_reference"
+                | "file_search_call"
+                | "code_interpreter_call"
+                | "image_generation_call",
+            ) => (),
             _ => {
                 return Err(BackendError::InvalidResponse(
                     "unsupported Responses output item".into(),
@@ -282,8 +622,8 @@ fn validate_strict_output(payload: &mut Value) -> Result<(), BackendError> {
             }
         }
     }
-    // Reasoning content is not an assistant answer, even when it has text.
-    output.retain(|item| item["type"] != "reasoning");
+    // Reasoning and server-managed items are never assistant answer text.
+    output.retain(|item| matches!(item["type"].as_str(), Some("message" | "function_call")));
     Ok(())
 }
 
@@ -324,13 +664,14 @@ fn apply_responses_attachments(
             AttachmentKind::Image => parts.push(json!({
                 "type": "input_image",
                 "image_url": attachment_source(attachment)?,
+                "detail": "auto",
             })),
             AttachmentKind::File => {
                 let mut part = json!({ "type": "input_file" });
                 if let Some(file_id) = &attachment.input.file_id {
                     part["file_id"] = json!(file_id);
-                } else if let Some(data) = &attachment.data {
-                    part["file_data"] = json!(data_url(&attachment.input.mime_type, data));
+                } else if attachment.data.is_some() || attachment.sha256.is_some() {
+                    part["file_data"] = json!(attachment_source(attachment)?);
                     if let Some(filename) = &attachment.filename {
                         part["filename"] = json!(filename);
                     }
@@ -346,7 +687,7 @@ fn apply_responses_attachments(
     Ok(())
 }
 
-fn responses_input_items(turn: &Turn) -> Vec<Value> {
+fn responses_input_items(turn: &Turn, system_role: &str) -> Vec<Value> {
     if turn.role == TurnRole::Tool {
         let call_id = turn
             .metadata
@@ -358,7 +699,7 @@ fn responses_input_items(turn: &Turn) -> Vec<Value> {
         return vec![json!({
             "type": "function_call_output",
             "call_id": call_id,
-            "output": output,
+            "output": super::sanitize_str(&output),
         })];
     }
     if turn.role == TurnRole::Assistant
@@ -381,7 +722,7 @@ fn responses_input_items(turn: &Turn) -> Vec<Value> {
             .collect();
     }
     let role = match turn.role {
-        TurnRole::System => "system",
+        TurnRole::System => system_role,
         TurnRole::User => "user",
         TurnRole::Assistant => "assistant",
         TurnRole::Tool => unreachable!(),
@@ -393,7 +734,7 @@ fn responses_input_items(turn: &Turn) -> Vec<Value> {
     }
     vec![json!({
         "role": role,
-        "content": turn.content,
+        "content": super::sanitize_str(&turn.content),
         "_zenpi_turn_id": turn.id,
     })]
 }
@@ -460,6 +801,7 @@ fn read_responses_stream(
     body: &mut ureq::Body,
     strict_terminal: bool,
     strict_stream: bool,
+    route_ctx: Option<ResponsesRouteContext<'_>>,
     cancelled: &dyn Fn() -> bool,
     sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
 ) -> Result<Completion, BackendError> {
@@ -479,6 +821,8 @@ fn read_responses_stream(
     let mut response_id: Option<String> = None;
     let mut refusal: Option<String> = None;
     let mut annotations = Vec::new();
+    let mut reasoning_items = Vec::new();
+    let mut saw_any_bytes = false;
     let mut pending = Vec::new();
     let mut frame = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
@@ -488,7 +832,10 @@ fn read_responses_stream(
         }
         let read = match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(read) => read,
+            Ok(read) => {
+                saw_any_bytes = true;
+                read
+            }
             Err(error) if is_recv_body_poll_timeout(&error) => {
                 if cancelled() {
                     return Err(BackendError::Cancelled);
@@ -498,6 +845,9 @@ fn read_responses_stream(
                 // global deadline, so a later chunk can continue the same SSE
                 // frame without opening a second request.
                 continue;
+            }
+            Err(error) if saw_any_bytes => {
+                return Err(BackendError::ResponseStreamError(error.to_string()));
             }
             Err(error) => return Err(BackendError::Transport(error.to_string())),
         };
@@ -515,6 +865,7 @@ fn read_responses_stream(
             process_responses_line(
                 strict_terminal,
                 strict_stream,
+                route_ctx,
                 &line,
                 &mut content,
                 &mut usage,
@@ -524,6 +875,7 @@ fn read_responses_stream(
                 &mut response_id,
                 &mut refusal,
                 &mut annotations,
+                &mut reasoning_items,
                 sink,
             )?;
         }
@@ -537,6 +889,7 @@ fn read_responses_stream(
         process_responses_line(
             strict_terminal,
             strict_stream,
+            route_ctx,
             &pending,
             &mut content,
             &mut usage,
@@ -546,6 +899,7 @@ fn read_responses_stream(
             &mut response_id,
             &mut refusal,
             &mut annotations,
+            &mut reasoning_items,
             sink,
         )?;
     }
@@ -561,6 +915,9 @@ fn read_responses_stream(
         return Err(BackendError::InvalidResponse(
             "Responses stream ended without response.completed".into(),
         ));
+    }
+    if let Some(ctx) = route_ctx {
+        annotate_reasoning_history(ctx, reasoning_items, &mut annotations)?;
     }
     // ZE-210: response.completed with no text is a valid empty answer; the
     // core decides whether an empty answer may end the turn.
@@ -618,6 +975,7 @@ fn response_frame_line(line: &[u8], frame: &mut Vec<u8>) -> Result<Option<Vec<u8
 fn process_responses_line(
     strict_terminal: bool,
     strict_stream: bool,
+    route_ctx: Option<ResponsesRouteContext<'_>>,
     line: &[u8],
     content: &mut String,
     usage: &mut Option<Usage>,
@@ -627,8 +985,10 @@ fn process_responses_line(
     response_id: &mut Option<String>,
     refusal: &mut Option<String>,
     annotations: &mut Vec<Value>,
+    reasoning_items: &mut Vec<Value>,
     sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
 ) -> Result<(), BackendError> {
+    let allow_encrypted_reasoning = route_ctx.is_some_and(|ctx| !ctx.deepseek);
     let line = std::str::from_utf8(line).map_err(|error| {
         BackendError::InvalidResponse(format!("Responses stream is not valid UTF-8: {error}"))
     })?;
@@ -659,7 +1019,7 @@ fn process_responses_line(
     let data =
         data.trim_matches(|character: char| character == '\0' || character.is_ascii_whitespace());
     if data.is_empty() || data == "[DONE]" {
-        if strict_stream && data == "[DONE]" {
+        if strict_stream && data == "[DONE]" && !*saw_completed {
             return Err(BackendError::InvalidResponse(
                 "Responses does not use a DONE terminator".into(),
             ));
@@ -692,15 +1052,16 @@ fn process_responses_line(
                 })?;
             }
         }
-        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta")
-            if strict_stream =>
-        {
-            let delta = event["delta"].as_str().ok_or_else(|| {
-                BackendError::InvalidResponse("invalid Responses reasoning delta".into())
-            })?;
-            sink(ProviderEvent::ReasoningDelta {
-                delta: delta.to_owned(),
-            })?;
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                sink(ProviderEvent::ReasoningDelta {
+                    delta: delta.to_owned(),
+                })?;
+            } else if strict_stream {
+                return Err(BackendError::InvalidResponse(
+                    "invalid Responses reasoning delta".into(),
+                ));
+            }
         }
         Some("response.created") => {
             let response = event.get("response").unwrap_or(&event);
@@ -720,7 +1081,7 @@ fn process_responses_line(
         Some("response.output_item.done") => {
             if strict_stream {
                 let mut output = json!({"output":[event["item"].clone()]});
-                validate_strict_output(&mut output)?;
+                validate_strict_output(&mut output, allow_encrypted_reasoning, reasoning_items)?;
             }
             if let Some(item) = event.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
@@ -781,7 +1142,7 @@ fn process_responses_line(
                 }
             }
         }
-        Some(kind @ ("response.completed" | "response.incomplete")) => {
+        Some(kind @ ("response.completed" | "response.done" | "response.incomplete")) => {
             let mut checked = event.get("response").unwrap_or(&event).clone();
             let incomplete = kind == "response.incomplete";
             *truncated = validate_responses_terminal(&mut checked, strict_terminal || incomplete)?;
@@ -791,7 +1152,7 @@ fn process_responses_line(
                 ));
             }
             if strict_stream {
-                validate_strict_output(&mut checked)?;
+                validate_strict_output(&mut checked, allow_encrypted_reasoning, reasoning_items)?;
                 let calls = extract_responses_tool_calls(&checked)?;
                 for call in tool_calls.iter() {
                     if !calls.contains(call) {
@@ -820,6 +1181,12 @@ fn process_responses_line(
                         *content = text;
                     }
                 }
+            } else if content.is_empty()
+                && let Ok(text) = extract_responses_content(&checked)
+                && !text.is_empty()
+            {
+                sink(ProviderEvent::TextDone { text: text.clone() })?;
+                *content = text;
             }
             let response = &checked;
             *saw_completed = true;

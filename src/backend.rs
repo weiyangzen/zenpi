@@ -720,6 +720,21 @@ pub enum BackendError {
     Configuration(String),
     #[error("backend transport: {0}")]
     Transport(String),
+    #[error("backend header timeout: {0}")]
+    HeaderTimeout(String),
+    #[error("backend response stream error: {0}")]
+    ResponseStreamError(String),
+    #[error("backend transient stream error: {message}")]
+    StreamTransient {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    #[error("backend usage limit: {message}")]
+    UsageLimit {
+        message: String,
+        plan_type: Option<String>,
+        resets_at: Option<u64>,
+    },
     #[error("backend HTTP status: {status}{}", error_suffix(.body.as_deref()))]
     HttpStatus {
         status: u16,
@@ -756,7 +771,7 @@ impl BackendError {
     /// turn may be retried without parsing display text.
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(_) | Self::HeaderTimeout(_) | Self::StreamTransient { .. } => true,
             Self::HttpStatus { status, .. } => {
                 *status == 408
                     || *status == 409
@@ -765,6 +780,8 @@ impl BackendError {
                     || (*status >= 500 && *status <= 599)
             }
             Self::Configuration(_)
+            | Self::ResponseStreamError(_)
+            | Self::UsageLimit { .. }
             | Self::ContextOverflow { .. }
             | Self::CircuitOpen { .. }
             | Self::InvalidResponse(_)
@@ -781,6 +798,10 @@ impl BackendError {
         match self {
             Self::Configuration(_) => "backend_configuration",
             Self::Transport(_) => "backend_transport",
+            Self::HeaderTimeout(_) => "backend_header_timeout",
+            Self::ResponseStreamError(_) => "backend_response_stream_error",
+            Self::StreamTransient { .. } => "backend_stream_transient",
+            Self::UsageLimit { .. } => "provider_usage_limit",
             // Refine the statuses a host must act on differently.  A 401 is
             // the credential being refused, a 403 is the account not being
             // allowed to do this, and a 429 is a quota the operator can wait
@@ -850,6 +871,71 @@ pub(crate) fn is_context_overflow_text(text: &str) -> bool {
         || (text.contains("input token count") && text.contains("exceeds the maximum"))
 }
 
+/// Transient provider-stream error markers that may be retried when zero
+/// visible deltas or tool calls have been emitted (`OC-007`).
+pub(crate) fn is_stream_transient_text(text: &str) -> bool {
+    const MARKERS: [&str; 9] = [
+        "overloaded_error",
+        "overloaded",
+        "server_error",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "service_unavailable",
+        "temporarily unavailable",
+        "internal_error",
+        "529",
+    ];
+    let lower = text.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Parse ChatGPT / Codex `usage_limit_reached` or `usage_not_included` JSON
+/// error bodies into a crisp non-retried [`BackendError::UsageLimit`].
+fn parse_chatgpt_usage_limit(body: &str) -> Option<BackendError> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let err = parsed.get("error").unwrap_or(&parsed);
+    let kind = err
+        .get("type")
+        .or_else(|| err.get("code"))
+        .and_then(Value::as_str)?;
+    if !matches!(kind, "usage_limit_reached" | "usage_not_included") {
+        return None;
+    }
+    let plan_type = err
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resets_at = err.get("resets_at").and_then(Value::as_u64);
+    let resets_in_secs = err.get("resets_in_seconds").and_then(Value::as_u64);
+    let mut parts = Vec::new();
+    if kind == "usage_not_included" {
+        parts.push("ChatGPT usage not included in current plan".to_owned());
+    } else {
+        parts.push("ChatGPT usage limit reached".to_owned());
+    }
+    if let Some(plan) = &plan_type {
+        parts.push(format!("plan={plan}"));
+    }
+    if let Some(secs) = resets_in_secs {
+        let mins = secs.div_ceil(60);
+        parts.push(format!("resets in {mins}m"));
+    } else if let Some(ts) = resets_at {
+        parts.push(format!("resets_at={ts}"));
+    }
+    if let Some(detail) = err
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(bounded_error_text(detail));
+    }
+    Some(BackendError::UsageLimit {
+        message: parts.join(" · "),
+        plan_type,
+        resets_at,
+    })
+}
+
 impl BackendError {
     /// Classifies a non-success HTTP response from its bounded body.
     pub(crate) fn http_status(
@@ -860,6 +946,12 @@ impl BackendError {
         let body = body
             .map(|body| bounded_error_text(&body))
             .filter(|body| !body.is_empty());
+        if (400..500).contains(&status)
+            && let Some(raw) = body.as_deref()
+            && let Some(limit_err) = parse_chatgpt_usage_limit(raw)
+        {
+            return limit_err;
+        }
         let overflow = (400..500).contains(&status)
             && (body.as_deref().is_some_and(is_context_overflow_text)
                 || (status == 413 && body.is_none()));
@@ -880,6 +972,11 @@ impl BackendError {
         let text = bounded_error_text(text);
         if is_context_overflow_text(&text) {
             Self::ContextOverflow { message: text }
+        } else if is_stream_transient_text(&text) {
+            Self::StreamTransient {
+                message: format!("{wire} provider error: {text}"),
+                retry_after_ms: None,
+            }
         } else {
             Self::InvalidResponse(format!("{wire} provider error: {text}"))
         }
@@ -1151,6 +1248,21 @@ impl std::fmt::Debug for OpenAiCompatibleBackend {
             .field("explicit_connection", &self.explicit.is_some())
             .field("capabilities", &self.capabilities())
             .finish()
+    }
+}
+
+/// Maximum length accepted by OpenAI Responses / Codex `prompt_cache_key`
+/// (`pi-mono` `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64`).
+pub const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
+
+/// Clamp an arbitrary session identifier to `<= 64` ASCII bytes deterministically
+/// (returning it verbatim when already bounded, else its 64-hex SHA-256 digest).
+pub fn clamp_prompt_cache_key(key: &str) -> String {
+    if key.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH && !key.chars().any(char::is_control) {
+        key.to_owned()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(key.as_bytes()))
     }
 }
 
@@ -1659,7 +1771,7 @@ impl OpenAiCompatibleBackend {
                 .as_ref()
                 .is_none_or(|route| route.dialect() != crate::providers::Dialect::DeepSeek)
         {
-            body["prompt_cache_key"] = json!(control.scope.session_id);
+            body["prompt_cache_key"] = json!(clamp_prompt_cache_key(&control.scope.session_id));
         }
         let endpoint = if let Some(route) = &route {
             route.url().to_owned()
@@ -1728,18 +1840,22 @@ impl OpenAiCompatibleBackend {
         if request_timeout.is_zero() {
             return Err(BackendError::DeadlineExceeded);
         }
+        let request_idempotency = idempotency_key(&endpoint, request.turn_id, &body)?;
         let mut request_builder = self
             .client
             .post(&endpoint)
             .header("content-type", "application/json")
-            .header(
-                "x-idempotency-key",
-                idempotency_key(&endpoint, request.turn_id, &body)?,
-            );
+            .header("x-idempotency-key", &request_idempotency);
         if wire_api == OpenAiWireApi::AnthropicMessages {
             request_builder = request_builder.header("anthropic-version", "2023-06-01");
         }
         if let (Some(route), Some(auth)) = (&route, auth.as_ref()) {
+            let codex_session_id = if !control.scope.session_id.is_empty() {
+                clamp_prompt_cache_key(&control.scope.session_id)
+            } else {
+                clamp_prompt_cache_key(&control.scope.operation_id)
+            };
+            let client_request_id = clamp_prompt_cache_key(&request_idempotency);
             request_builder = auth
                 .with_secret(auth.policy_digest(), &secret_scope, |secret| {
                     match (route.header_policy(), secret) {
@@ -1762,6 +1878,8 @@ impl OpenAiCompatibleBackend {
                             Ok(request_builder
                                 .header("authorization", format!("Bearer {token}"))
                                 .header("chatgpt-account-id", account)
+                                .header("session-id", &codex_session_id)
+                                .header("x-client-request-id", &client_request_id)
                                 .header("accept", "text/event-stream")
                                 .header("openai-beta", "responses=experimental")
                                 .header("originator", crate::providers::codex::ORIGINATOR)
@@ -2059,6 +2177,7 @@ impl Backend for OpenAiCompatibleBackend {
                 wire: wire_api,
                 provider,
                 model,
+                identity_scope: route.as_ref().map(|r| r.identity_scope()),
             },
         );
         for turn in transformed.as_deref().unwrap_or(turns) {
@@ -2160,6 +2279,12 @@ impl Backend for OpenAiCompatibleBackend {
         let mut recovered_unauthorized = false;
         loop {
             let mut emitted = false;
+            let mut deferred_failed: Option<ProviderEvent> = None;
+            let can_retry_attempt = attempt < self.max_retries
+                && control.scope.purpose != RequestPurpose::SemanticCompaction
+                && !request
+                    .metadata
+                    .is_some_and(|v| v["purpose"] == "semantic_compaction");
             let result = self.complete_openai(
                 CompletionRequest {
                     turn_id: request.turn_id,
@@ -2186,18 +2311,37 @@ impl Backend for OpenAiCompatibleBackend {
                             "selected model returned an unsupported tool call".into(),
                         ));
                     }
-                    emitted = true;
+                    if matches!(
+                        event,
+                        ProviderEvent::Failed {
+                            retryable: true,
+                            ..
+                        }
+                    ) && !emitted
+                        && can_retry_attempt
+                    {
+                        deferred_failed = Some(event);
+                        return Ok(());
+                    }
+                    if matches!(
+                        event,
+                        ProviderEvent::TextDelta { .. }
+                            | ProviderEvent::ReasoningDelta { .. }
+                            | ProviderEvent::TextDone { .. }
+                            | ProviderEvent::Refusal { .. }
+                            | ProviderEvent::ToolCallDelta { .. }
+                            | ProviderEvent::ToolCallDone { .. }
+                            | ProviderEvent::Completed { .. }
+                    ) {
+                        emitted = true;
+                    }
                     sink(event)
                 },
             );
             if matches!(result, Err(BackendError::HttpStatus { status: 401, .. }))
                 && !emitted
                 && !recovered_unauthorized
-                && attempt < self.max_retries
-                && control.scope.purpose != RequestPurpose::SemanticCompaction
-                && !request
-                    .metadata
-                    .is_some_and(|value| value["purpose"] == "semantic_compaction")
+                && can_retry_attempt
                 && let Some(state) = &self.explicit
                 && matches!(state.connection.auth, AuthBinding::CodexOAuth { .. })
             {
@@ -2222,16 +2366,13 @@ impl Backend for OpenAiCompatibleBackend {
                 attempt = attempt.saturating_add(1);
                 continue;
             }
-            let should_retry = result.as_ref().is_err_and(|error| {
-                !emitted
-                    && error.is_retryable()
-                    && attempt < self.max_retries
-                    && control.scope.purpose != RequestPurpose::SemanticCompaction
-                    && !request
-                        .metadata
-                        .is_some_and(|v| v["purpose"] == "semantic_compaction")
-            });
+            let should_retry = result
+                .as_ref()
+                .is_err_and(|error| !emitted && error.is_retryable() && can_retry_attempt);
             if !should_retry {
+                if let Some(failed) = deferred_failed {
+                    let _ = sink(failed);
+                }
                 let mut circuit = self.circuit.lock().map_err(|_| {
                     BackendError::Transport("provider circuit lock poisoned".into())
                 })?;
@@ -2262,10 +2403,16 @@ impl Backend for OpenAiCompatibleBackend {
                 100_u64.saturating_mul(1_u64 << attempt.saturating_sub(1).min(5)),
             );
             let retry_after = match &result {
-                Err(BackendError::HttpStatus {
-                    retry_after_ms: Some(milliseconds),
-                    ..
-                }) => Duration::from_millis(*milliseconds),
+                Err(
+                    BackendError::HttpStatus {
+                        retry_after_ms: Some(milliseconds),
+                        ..
+                    }
+                    | BackendError::StreamTransient {
+                        retry_after_ms: Some(milliseconds),
+                        ..
+                    },
+                ) => Duration::from_millis(*milliseconds),
                 _ => Duration::ZERO,
             };
             // Add bounded jitter so a large swarm does not retry in lockstep
@@ -2498,6 +2645,12 @@ fn validate_route_reasoning(
 fn map_ureq_error(error: ureq::Error) -> BackendError {
     match error {
         ureq::Error::StatusCode(status) => BackendError::http_status(status, None, None),
+        ureq::Error::Timeout(
+            reason @ (ureq::Timeout::RecvResponse
+            | ureq::Timeout::Connect
+            | ureq::Timeout::Resolve
+            | ureq::Timeout::SendRequest),
+        ) => BackendError::HeaderTimeout(format!("{reason:?}")),
         other => BackendError::Transport(other.to_string()),
     }
 }
