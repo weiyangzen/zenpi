@@ -90,6 +90,7 @@ pub struct BusyState {
     pub elapsed_secs: u64,
     pub label: String,
     pub waiting_approval: bool,
+    pub hint: Option<String>,
 }
 impl BusyState {
     pub fn thinking(elapsed_secs: u64) -> Self {
@@ -97,6 +98,7 @@ impl BusyState {
             elapsed_secs,
             label: "thinking".into(),
             waiting_approval: false,
+            hint: None,
         }
     }
     pub fn waiting_approval() -> Self {
@@ -104,18 +106,25 @@ impl BusyState {
             elapsed_secs: 0,
             label: "waiting for approval".into(),
             waiting_approval: true,
+            hint: None,
         }
+    }
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
     pub fn formatted(&self, unicode: bool) -> String {
         if self.waiting_approval {
+            let suffix = self.hint.as_deref().unwrap_or("Alt-A review · y/n");
             format!(
-                "{} {} · Alt-A review · y/n",
+                "{} {} · {suffix}",
                 if unicode { "⏸" } else { "||" },
                 self.label
             )
         } else {
+            let suffix = self.hint.as_deref().unwrap_or("Ctrl-C");
             format!(
-                "{} {} {}s · Ctrl-C",
+                "{} {} {}s · {suffix}",
                 if unicode { "◐" } else { "~" },
                 self.label,
                 self.elapsed_secs

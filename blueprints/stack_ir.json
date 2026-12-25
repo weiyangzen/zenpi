@@ -22,7 +22,7 @@
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "e8efdff3714c457cb06cc5f6aa97dd16fc9a94dd6342816211753d2ce8dd6634"
+      "sha256": "ff59490876599a2baa56c7bffe1165cdd0132ff9c575307198697e9d7b1ad999"
     }
   ],
   "budget_enforcement": "empirical",
@@ -2532,7 +2532,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",

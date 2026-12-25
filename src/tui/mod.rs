@@ -33,6 +33,7 @@ pub mod remote;
 pub mod sessions;
 pub mod shell;
 pub mod slash;
+pub mod solo;
 pub mod stream_commit;
 pub mod terminal;
 pub mod theme;
@@ -64,6 +65,7 @@ pub use slash::{
     SlashDispatchAction, dispatch_reasoning_input, dispatch_slash_command, dispatch_tree_input,
     respond_tui_approval,
 };
+pub use solo::{SoloConfig, SoloShellState, run_solo, run_solo_with_backend};
 pub use stream_commit::{
     COMPACT_TOOL_PREVIEW_LINES, MarkdownStreamCollector, render_subagent_card, render_tool_card,
     render_trajectory_card, render_user_card,
