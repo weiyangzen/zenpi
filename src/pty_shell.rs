@@ -943,19 +943,16 @@ mod imp {
         if child > 1 {
             // SAFETY: `child > 1`, so `-child < -1` targets only the child's
             // dedicated process group created by `setsid()`, never self or all.
-            let rc = unsafe { libc::kill(-child, signal) };
-            if rc == 0 {
-                return;
-            }
-            if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-                return;
+            unsafe {
+                let _ = libc::kill(-child, signal);
             }
         }
         if child > 0 {
-            // Fallback if the child has not yet called `setsid()`.
+            // Also signal `child` directly in case it has not yet called
+            // `setsid()` or `kill(-child, ..)` returned `EPERM`/`ESRCH`.
             // SAFETY: `child > 0` is an unreaped child owned by `Inner`.
             unsafe {
-                libc::kill(child, signal);
+                let _ = libc::kill(child, signal);
             }
         }
     }

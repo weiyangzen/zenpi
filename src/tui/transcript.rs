@@ -74,6 +74,9 @@ pub struct ToolCard {
 #[derive(Clone, Debug)]
 struct CachedRows {
     width: usize,
+    /// Minimum width at which these cached lines remain byte-for-byte valid
+    /// without re-parsing/re-wrapping (`usize::MAX` when width-dependent).
+    width_independent_min: usize,
     revision: u64,
     show_reasoning: bool,
     expand_tools: bool,
@@ -118,7 +121,7 @@ impl TranscriptMessage {
         theme_bg: Color,
     ) -> bool {
         self.cache.as_ref().is_some_and(|c| {
-            c.width == width
+            (c.width == width || width >= c.width_independent_min)
                 && c.revision == self.revision
                 && c.show_reasoning == show_reasoning
                 && c.expand_tools == expand_tools
@@ -585,6 +588,8 @@ impl TranscriptState {
                     .map_or(0, |c| c.omitted_rows);
                 let (lines, omitted_rows) =
                     build_message_lines(msg, width, show_r, exp_t, uni, theme);
+                let width_independent_min =
+                    compute_width_independent_min(msg, &lines, width, omitted_rows);
                 if omitted_rows > prev_omitted {
                     rolled_rows = rolled_rows.saturating_add(omitted_rows - prev_omitted);
                     if prev_omitted == 0 {
@@ -593,6 +598,7 @@ impl TranscriptState {
                 }
                 msg.cache = Some(CachedRows {
                     width,
+                    width_independent_min,
                     revision: msg.revision,
                     show_reasoning: show_r,
                     expand_tools: exp_t,
@@ -849,6 +855,71 @@ fn build_message_lines(
     }
 }
 
+fn is_plain_single_line_ascii(body: &str) -> bool {
+    if body.is_empty() || !body.is_ascii() || body.contains("://") {
+        return false;
+    }
+    let bytes = body.as_bytes();
+    if bytes[0].is_ascii_digit() || bytes[0] == b' ' {
+        return false;
+    }
+    bytes.iter().all(|&b| {
+        (0x20..=0x7E).contains(&b)
+            && !matches!(
+                b,
+                b'*' | b'_'
+                    | b'`'
+                    | b'['
+                    | b']'
+                    | b'#'
+                    | b'>'
+                    | b'-'
+                    | b'+'
+                    | b'|'
+                    | b'~'
+                    | b'\\'
+                    | b'<'
+                    | b'!'
+                    | b'='
+            )
+    })
+}
+
+fn compute_width_independent_min(
+    msg: &TranscriptMessage,
+    lines: &[Line<'static>],
+    width: usize,
+    omitted_rows: usize,
+) -> usize {
+    if msg.tool.is_some()
+        || msg.role == TranscriptRole::Reasoning
+        || omitted_rows > 0
+        || lines.len() != 1
+        || msg.msg.text.contains('\n')
+    {
+        return usize::MAX;
+    }
+    let body = msg.msg.text.as_str();
+    if msg.role == TranscriptRole::Assistant
+        && (body.starts_with("---")
+            || body.starts_with("```")
+            || body.starts_with("===")
+            || body.contains('|'))
+    {
+        return usize::MAX;
+    }
+    let line_w: usize = lines[0]
+        .spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if line_w < width && width >= 4 {
+        line_w.max(4)
+    } else {
+        usize::MAX
+    }
+}
+
 fn build_assistant_lines(
     body: &str,
     width: usize,
@@ -864,6 +935,32 @@ fn build_assistant_lines(
     let limit = MAX_TRANSCRIPT_WINDOW_ROWS
         .min(MAX_MARKDOWN_CELLS / width.max(1))
         .max(1);
+    if is_plain_single_line_ascii(body) && body.len() <= crate::render::MAX_MARKDOWN_BYTES {
+        let total = body.len().div_ceil(body_width).max(1);
+        let omitted = total.saturating_sub(limit);
+        let mut lines = Vec::with_capacity(total - omitted + usize::from(omitted > 0));
+        if omitted > 0 {
+            lines.push(Line::from(Span::styled(
+                truncate_end("  … Earlier rows omitted", width),
+                theme.dim_style(),
+            )));
+        }
+        let mut offset = omitted.saturating_mul(body_width);
+        while offset < body.len() {
+            let end = (offset + body_width).min(body.len());
+            let chunk = &body[offset..end];
+            if indent > 0 {
+                lines.push(Line::from(vec![
+                    Span::styled("  ", sheet.text),
+                    Span::styled(chunk.to_owned(), sheet.text),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(chunk.to_owned(), sheet.text)));
+            }
+            offset = end;
+        }
+        return (lines, omitted);
+    }
     let mut lines = render_markdown_with_theme_limit(body, body_width, usize::MAX, sheet);
     let omitted = lines.len().saturating_sub(limit);
     if omitted > 0 {
@@ -992,7 +1089,25 @@ fn build_tool_card_lines(
 fn draw_line(buf: &mut Buffer, mut x: u16, y: u16, right: u16, line: &Line<'_>, base: Style) {
     for span in &line.spans {
         let style = base.patch(span.style);
-        for g in span.content.as_ref().graphemes(true) {
+        let text = span.content.as_ref();
+        if text.is_ascii() {
+            for idx in 0..text.len() {
+                let b = text.as_bytes()[idx];
+                if b < 0x20 || b == 0x7F {
+                    continue;
+                }
+                if x >= right {
+                    return;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol(&text[idx..idx + 1]);
+                    cell.set_style(style);
+                }
+                x = x.saturating_add(1);
+            }
+            continue;
+        }
+        for g in text.graphemes(true) {
             let gw = UnicodeWidthStr::width(g);
             if gw == 0 {
                 continue;

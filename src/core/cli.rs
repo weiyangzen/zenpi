@@ -1,4 +1,4 @@
-//! CLI option parsing, subcommand dispatch, and host bootstrap (`tui` / `headless`).
+//! CLI option parsing, subcommand dispatch, and host bootstrap (`tui` / `solo` / `headless`).
 
 use std::{
     env,
@@ -14,10 +14,11 @@ use super::session_ops::{default_resource_paths, display_option};
 use super::{Agent, AgentError};
 use crate::{error::ZenpiError, session::SessionStore};
 
-/// Runtime mode.  There are intentionally only these two variants.
+/// Runtime mode.  There are intentionally only these three variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     Tui,
+    Solo,
     Headless,
 }
 
@@ -26,6 +27,8 @@ pub struct CliOptions {
     #[cfg(feature = "remote")]
     pub host_pair: Option<crate::host_pair::HostPairOptions>,
     pub mode: RunMode,
+    /// Whether `--mode`, `--tui`, `--solo`, or `--headless` was explicitly passed.
+    pub mode_explicit: bool,
     pub session: PathBuf,
     /// `-s NAME|ID`: resolve a cached session by operator name or session id
     /// instead of opening a literal path (ZS1-178).
@@ -106,6 +109,7 @@ impl Default for CliOptions {
             #[cfg(feature = "remote")]
             host_pair: None,
             mode: RunMode::Tui,
+            mode_explicit: false,
             session: SessionStore::default_path(),
             session_ref: None,
             session_explicit: std::env::var("ZENPI_SESSION")
@@ -518,23 +522,40 @@ where
                     return Err(ZenpiError::arguments("--headless does not take a value"));
                 }
                 options.mode = RunMode::Headless;
+                options.mode_explicit = true;
             }
             "--tui" => {
                 if inline.is_some() {
                     return Err(ZenpiError::arguments("--tui does not take a value"));
                 }
                 options.mode = RunMode::Tui;
+                options.mode_explicit = true;
+            }
+            "--solo" => {
+                if inline.is_some() {
+                    return Err(ZenpiError::arguments("--solo does not take a value"));
+                }
+                options.mode = RunMode::Solo;
+                options.mode_explicit = true;
             }
             "--mode" => {
                 let value = inline
                     .map(str::to_owned)
                     .or_else(|| args.next())
-                    .ok_or_else(|| ZenpiError::arguments("--mode requires tui or headless"))?;
+                    .ok_or_else(|| {
+                        ZenpiError::arguments("--mode requires tui, solo, or headless")
+                    })?;
                 options.mode = match value.as_str() {
                     "tui" => RunMode::Tui,
+                    "solo" => RunMode::Solo,
                     "headless" => RunMode::Headless,
-                    _ => return Err(ZenpiError::arguments("--mode must be tui or headless")),
+                    _ => {
+                        return Err(ZenpiError::arguments(
+                            "--mode must be tui, solo, or headless",
+                        ));
+                    }
                 };
+                options.mode_explicit = true;
             }
             "--session" => {
                 let value = inline
@@ -671,7 +692,7 @@ where
 
 /// Binary entry point shared with tests and embedders.
 pub fn run() -> Result<(), ZenpiError> {
-    let options = parse_args(env::args().skip(1))?;
+    let mut options = parse_args(env::args().skip(1))?;
     #[cfg(feature = "remote")]
     if let Some(pair) = options.host_pair {
         return crate::host_pair::run(pair);
@@ -1026,7 +1047,27 @@ pub fn run() -> Result<(), ZenpiError> {
     // is merely broken still propagates as itself rather than as "not logged
     // in".
     // The dev-fixture echo backend needs no connection, so it skips the gate.
-    if options.mode == RunMode::Tui && !(options.backend_explicit && options.backend == "echo") {
+    // Apply `default_mode = "tui" | "solo"` from config.toml when the user did
+    // not pass an explicit CLI mode flag (`--tui`, `--solo`, `--headless`, `--mode`).
+    if !options.mode_explicit
+        && let Ok(paths) = crate::config::ConfigPaths::discover()
+        && let Ok(cfg) = crate::config::load_config(&paths)
+        && cfg.default_mode.as_deref() == Some("solo")
+    {
+        options.mode = RunMode::Solo;
+    }
+    // Fail-closed TTY guard for `--solo` BEFORE auth bootstrap or session creation.
+    if options.mode == RunMode::Solo {
+        use std::io::IsTerminal;
+        crate::tui::validate_inline_tty(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+        .map_err(|err| ZenpiError::arguments(err.to_string()))?;
+    }
+    if matches!(options.mode, RunMode::Tui | RunMode::Solo)
+        && !(options.backend_explicit && options.backend == "echo")
+    {
         let paths = crate::config::ConfigPaths::discover()?;
         if let crate::tui::bootstrap::AuthGate::NeedsAuth(reason) =
             crate::tui::bootstrap::auth_gate(&paths, options.profile.as_deref())?
@@ -1154,11 +1195,21 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
     // explicit opt-in, `websearch` only with a key, `--tools` allow-list). Side
     // effects still cannot run until the approval policy grants the call.
     let workspace = env::current_dir()?;
-    let tools = crate::tools::ToolRegistry::with_default_builtins()
-        .map_err(|error| ZenpiError::Message(format!("tool registry: {error}")))?;
+    let tools = if options.mode == RunMode::Solo {
+        let mut selection = crate::tools::BuiltinSelection::from_environment();
+        selection.dag = true;
+        selection.session_mail = true;
+        crate::tools::ToolRegistry::with_builtin_selection(&selection)
+    } else {
+        crate::tools::ToolRegistry::with_default_builtins()
+    }
+    .map_err(|error| ZenpiError::Message(format!("tool registry: {error}")))?;
     let paths = crate::config::ConfigPaths::discover()?;
-    let tool_context = crate::tools::ToolContext::new(workspace)
+    let mut tool_context = crate::tools::ToolContext::new(workspace)
         .map_err(|error| ZenpiError::Message(format!("tool workspace: {error}")))?;
+    if options.mode == RunMode::Solo {
+        tool_context = tool_context.with_default_dag_node("main");
+    }
     agent.set_tools_with_resources(
         tools,
         tool_context,
@@ -1167,11 +1218,13 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
     let approval_mode = if options.auto {
         // ZS1-180: --auto turns every approval into an immediate allow while
         // keeping the tool policy, blueprint gates and audit events intact.
+        // Child subagents still default to `ChildApprovalPolicy::Inherit`
+        // unless `ZENPI_DAG_CHILD_APPROVAL=authorized_auto` is explicitly set.
         crate::approval::ApprovalMode::Never
     } else {
         match options.mode {
             RunMode::Headless => crate::approval::ApprovalMode::Always,
-            RunMode::Tui => crate::approval::ApprovalMode::ReadOnly,
+            RunMode::Tui | RunMode::Solo => crate::approval::ApprovalMode::ReadOnly,
         }
     };
     let _ = agent.set_approval_policy(crate::approval::ApprovalPolicy {
@@ -1207,6 +1260,7 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
             crate::headless::run_stdio_owned_with(agent, headless)
                 .map_err(|error| ZenpiError::Message(error.to_string()))
         }
+        RunMode::Solo => crate::tui::solo::run_solo(agent, crate::tui::solo::SoloConfig::default()),
         RunMode::Tui => crate::tui::run_async_with_profile(agent, options.profile),
     }
 }

@@ -1056,25 +1056,41 @@ impl ToolContext {
 
     /// Resolve a model-independent user attachment inside the fixed workspace.
     /// Symlinks that leave the workspace are rejected by canonicalization.
-    pub fn read_attachment(
+    /// Validate and open a workspace attachment without buffering it into RAM.
+    /// Enforces identical containment, regular-file, size, and private-inode
+    /// guards as [`Self::read_attachment`] so large attachments can spill
+    /// straight into `MediaBlobStore` in `64 KiB` chunks.
+    pub fn open_attachment(
         &self,
         requested: &str,
         max_bytes: usize,
-    ) -> Result<(PathBuf, Vec<u8>), ToolError> {
+    ) -> Result<(PathBuf, File, u64), ToolError> {
         let resolved = self.resolve_existing(requested)?;
         if !resolved.canonical.is_file() {
             return Err(ToolError::NotAFile(requested.to_owned()));
-        }
-        let metadata = fs::metadata(&resolved.canonical)?;
-        if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
-            return Err(ToolError::LimitExceeded(format!(
-                "attachment exceeds {max_bytes} bytes"
-            )));
         }
         let file = File::open(&resolved.canonical)?;
         if crate::tool_output::private_output_inode(&file)? {
             return Err(ToolError::PathDenied(requested.into()));
         }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(ToolError::NotAFile(requested.to_owned()));
+        }
+        if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+            return Err(ToolError::LimitExceeded(format!(
+                "attachment exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok((resolved.relative, file, metadata.len()))
+    }
+
+    pub fn read_attachment(
+        &self,
+        requested: &str,
+        max_bytes: usize,
+    ) -> Result<(PathBuf, Vec<u8>), ToolError> {
+        let (relative, file, _) = self.open_attachment(requested, max_bytes)?;
         let mut bytes = Vec::new();
         file.take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut bytes)?;
@@ -1083,7 +1099,7 @@ impl ToolContext {
                 "attachment exceeds {max_bytes} bytes"
             )));
         }
-        Ok((resolved.relative, bytes))
+        Ok((relative, bytes))
     }
 
     fn resolve_for_write(&self, requested: &str) -> Result<PathBuf, ToolError> {

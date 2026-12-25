@@ -609,10 +609,6 @@ pub struct Agent {
     /// default is 1000 (clamped to 1..=10000); hosts change it via
     /// `--max-tool-iterations` / `set_max_tool_iterations`.
     max_tool_iterations: usize,
-    /// Per-zone model selections for the discussion and arch TUI regions
-    /// (ZS1-152). These are validated against the backend before being stored;
-    /// the worker pool continues to use the agent's active `model`.
-    zone_models: crate::view_model::ZoneModels,
     last_error: Option<String>,
     /// Prompt-prefix fingerprint of the previous provider request, compared
     /// against the next one for the trajectory KV-cache check.

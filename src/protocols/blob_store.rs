@@ -320,6 +320,11 @@ pub fn default_blob_root() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
+    if let Ok(zenpi_home) = std::env::var("ZENPI_HOME")
+        && !zenpi_home.trim().is_empty()
+    {
+        return PathBuf::from(zenpi_home).join("blobs");
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));

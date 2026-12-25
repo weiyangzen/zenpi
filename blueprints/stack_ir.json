@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "444d46f4b37376f548f2c7e133a915ad756e96c75ddb417ccd1a31ea9b53f952"
+      "sha256": "22b7854bf8e6cdf6a9931fc4534342ca1d96ed4b21de4e10425f4a014266c3bd"
     },
     {
       "blueprint_id": "zpo",
@@ -934,7 +934,7 @@
       ],
       "role": "master",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpo",

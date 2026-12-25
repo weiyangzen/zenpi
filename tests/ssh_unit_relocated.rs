@@ -396,7 +396,7 @@ fn builders_emit_hardened_argv_and_block_injection() {
     assert!(remote_cmd.contains("zenpi --mode headless -s sess-1"));
     assert_eq!(
         headless_id.resume_jsonl.as_deref(),
-        Some("{\"type\":\"resume\",\"from_sequence\":42}\n")
+        Some("{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":42}\n")
     );
 
     let headless_path = build_remote_headless_argv(

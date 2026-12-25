@@ -99,10 +99,11 @@ impl Agent {
             ));
         }
         use crate::backend::{
-            INLINE_MEDIA_THRESHOLD_BYTES, MAX_SESSION_MEDIA_RAM_BYTES, MediaBlobStore,
-            RequestAttachment,
+            INLINE_MEDIA_THRESHOLD_BYTES, MAX_ATTACHMENT_BYTES, MAX_SESSION_MEDIA_RAM_BYTES,
+            MAX_TOTAL_ATTACHMENT_BYTES, MediaBlobStore, RequestAttachment,
         };
         use sha2::{Digest, Sha256};
+        use std::io::Read;
 
         let mut total = 0_usize;
         let mut inline_ram_bytes = 0_usize;
@@ -115,32 +116,44 @@ impl Agent {
                         "workspace attachments require a configured tool workspace".into(),
                     )
                 })?;
-                let (relative, bytes) = runtime
+                let (relative, mut file, meta_len) = runtime
                     .context
-                    .read_attachment(path, crate::backend::MAX_ATTACHMENT_BYTES)?;
-                let size = bytes.len();
-                total = total.saturating_add(size);
-                if total > crate::backend::MAX_TOTAL_ATTACHMENT_BYTES {
+                    .open_attachment(path, MAX_ATTACHMENT_BYTES)?;
+                let approx_size = usize::try_from(meta_len).unwrap_or(usize::MAX);
+                if total.saturating_add(approx_size) > MAX_TOTAL_ATTACHMENT_BYTES {
                     return Err(AgentError::InvalidTurn(format!(
-                        "attachments exceed {} total bytes",
-                        crate::backend::MAX_TOTAL_ATTACHMENT_BYTES
+                        "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
                     )));
                 }
                 let filename = relative
                     .file_name()
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);
-                let should_spill = size > INLINE_MEDIA_THRESHOLD_BYTES
-                    || inline_ram_bytes.saturating_add(size) > MAX_SESSION_MEDIA_RAM_BYTES;
+                let should_spill = approx_size > INLINE_MEDIA_THRESHOLD_BYTES
+                    || inline_ram_bytes.saturating_add(approx_size) > MAX_SESSION_MEDIA_RAM_BYTES;
                 if should_spill {
+                    let remaining_budget = MAX_TOTAL_ATTACHMENT_BYTES.saturating_sub(total);
+                    let cap = MAX_ATTACHMENT_BYTES.min(remaining_budget);
                     let blob = MediaBlobStore::default_store()
-                        .put_bytes(&bytes, Some(input.mime_type.as_str()))
+                        .put_reader(&mut file, cap as u64, Some(input.mime_type.as_str()))
                         .map_err(|error| {
-                            AgentError::InvalidTurn(format!(
-                                "failed to spill attachment to blob store: {error}"
-                            ))
+                            if error.kind() == std::io::ErrorKind::InvalidData {
+                                AgentError::Tool(crate::tools::ToolError::LimitExceeded(format!(
+                                    "attachment exceeds {cap} bytes"
+                                )))
+                            } else {
+                                AgentError::InvalidTurn(format!(
+                                    "failed to spill attachment to blob store: {error}"
+                                ))
+                            }
                         })?;
-                    drop(bytes);
+                    let actual_size = usize::try_from(blob.size_bytes).unwrap_or(usize::MAX);
+                    total = total.saturating_add(actual_size);
+                    if total > MAX_TOTAL_ATTACHMENT_BYTES {
+                        return Err(AgentError::InvalidTurn(format!(
+                            "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
+                        )));
+                    }
                     materialized.push(RequestAttachment::spilled(
                         input_turn_id,
                         input.clone(),
@@ -149,16 +162,53 @@ impl Agent {
                         blob.size_bytes,
                     ));
                 } else {
-                    inline_ram_bytes = inline_ram_bytes.saturating_add(size);
-                    let digest = format!("{:x}", Sha256::digest(&bytes));
-                    materialized.push(RequestAttachment {
-                        turn_id: input_turn_id.to_owned(),
-                        input: input.clone(),
-                        filename,
-                        data: Some(bytes),
-                        size_bytes: Some(u64::try_from(size).unwrap_or(u64::MAX)),
-                        sha256: Some(digest),
-                    });
+                    let mut bytes =
+                        Vec::with_capacity(approx_size.min(INLINE_MEDIA_THRESHOLD_BYTES));
+                    file.take(MAX_ATTACHMENT_BYTES.saturating_add(1) as u64)
+                        .read_to_end(&mut bytes)
+                        .map_err(|error| AgentError::Tool(crate::tools::ToolError::Io(error)))?;
+                    if bytes.len() > MAX_ATTACHMENT_BYTES {
+                        return Err(AgentError::Tool(crate::tools::ToolError::LimitExceeded(
+                            format!("attachment exceeds {MAX_ATTACHMENT_BYTES} bytes"),
+                        )));
+                    }
+                    let size = bytes.len();
+                    total = total.saturating_add(size);
+                    if total > MAX_TOTAL_ATTACHMENT_BYTES {
+                        return Err(AgentError::InvalidTurn(format!(
+                            "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
+                        )));
+                    }
+                    if size > INLINE_MEDIA_THRESHOLD_BYTES
+                        || inline_ram_bytes.saturating_add(size) > MAX_SESSION_MEDIA_RAM_BYTES
+                    {
+                        let blob = MediaBlobStore::default_store()
+                            .put_bytes(&bytes, Some(input.mime_type.as_str()))
+                            .map_err(|error| {
+                                AgentError::InvalidTurn(format!(
+                                    "failed to spill attachment to blob store: {error}"
+                                ))
+                            })?;
+                        drop(bytes);
+                        materialized.push(RequestAttachment::spilled(
+                            input_turn_id,
+                            input.clone(),
+                            filename,
+                            blob.sha256,
+                            blob.size_bytes,
+                        ));
+                    } else {
+                        inline_ram_bytes = inline_ram_bytes.saturating_add(size);
+                        let digest = format!("{:x}", Sha256::digest(&bytes));
+                        materialized.push(RequestAttachment {
+                            turn_id: input_turn_id.to_owned(),
+                            input: input.clone(),
+                            filename,
+                            data: Some(bytes),
+                            size_bytes: Some(u64::try_from(size).unwrap_or(u64::MAX)),
+                            sha256: Some(digest),
+                        });
+                    }
                 }
             } else {
                 materialized.push(RequestAttachment {

@@ -31,12 +31,16 @@ optimization item.
 
 | Surface | Limit | Meaning |
 |---|---:|---|
-| Direct normal dependencies | `<=16` | Cargo metadata, target dependency included, dev dependency excluded |
-| Locked release binary | `<=8 MiB` | Unstripped `target/release/zenpi` on the measurement host |
+| Direct normal dependencies | `<=17` | Cargo metadata, target dependency included, optional/dev excluded (`ZPM-010`) |
+| Locked release binary | `<=5.75 MiB` v5 closure / `<=8 MiB` bench gate (Darwin) / `<=10 MiB` (Linux ELF) | Stripped `target/release/zenpi` on the measurement host |
 | Cold headless shutdown | max `<=1000 ms` | Process startup, session open, one JSONL shutdown and clean exit |
 | Cold process peak RSS | max `<=96 MiB` | Per-process `time(1)` maximum RSS, not `RUSAGE_CHILDREN` |
+| `240 MiB` near-cap journal peak RSS | `<=340 MiB` CI (`<=290 MiB` target) | Single-pass streaming `SessionStore` + `RecordSlot` index (`ZPP-010`) |
+| `20 MiB` multimodal turn peak delta | `<=12 MiB` | `MediaBlobStore` (`0600`, `>256 KiB` spill) + `64 KiB` chunked base64 upload (`ZPP-010`/`ZPP-011`) |
+| `G-LOAD(2000)` idle / post-task p99 RSS | `<=5.50 MiB` idle / `<=7.50 MiB` post-task Darwin (`<=7.00 MiB` Linux) | Tier-1 lazy `0 B` working buffers (`<=5.00 MiB` idle target; macOS 16 KiB `resident_size` includes shared `__TEXT` + reusable pages) |
+| Active own-session async / mailbox caps | `4 MiB` async / `32 MiB` streaming mailbox | Tier-2 on-demand active buffers & `8 MiB` host subagent comm ring (`ZPP-010`..`012`) |
 | Runtime queue round trip | `<=2000 us/op` | 2,000 submit-to-terminal cycles through `BackgroundRunner` |
-| Ratatui render | `<=10000 us/frame` | 500 changing TestBackend frames, alternating standard/compact width |
+| Ratatui render | `<=400 us/frame` Darwin / `<=2500 us/frame` Linux (`<=80 us/frame` `--solo`) | 500 changing TestBackend frames, alternating standard/compact width |
 | Layout compute | `<=100 us/op` | 60,000 tab/breakpoint computations including zero and one cells |
 | Coalescing | exactly one retained frame | 10,000 dirty notifications before the same scheduler deadline |
 
