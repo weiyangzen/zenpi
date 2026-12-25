@@ -49,13 +49,17 @@ impl Agent {
     pub fn set_tools(
         &mut self,
         registry: ToolRegistry,
-        context: ToolContext,
+        mut context: ToolContext,
         policy: SideEffectPolicy,
     ) {
         if let Some(mut old) = self.extensions.take() {
             let errors = old.close("tools_replaced");
             self.extension_errors(errors);
         }
+        context.bind_session(
+            self.session.path().to_path_buf(),
+            self.session.session_id().to_owned(),
+        );
         self.tools = Some(ToolRuntime {
             registry: std::sync::Arc::new(registry),
             sequential: false,

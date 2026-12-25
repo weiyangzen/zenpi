@@ -16,8 +16,8 @@ pub mod format;
 mod parse;
 
 pub use parse::{
-    complete, help, input_queue_control, output_control, parse, resource_control,
-    resource_input_candidate, route_input, tree_control,
+    agent_control, complete, cost_control, help, input_queue_control, mail_control, output_control,
+    parse, resource_control, resource_input_candidate, rewind_control, route_input, tree_control,
 };
 use parse::{tokenize, validate_controls};
 
@@ -346,6 +346,57 @@ pub enum ApproveDecision {
     Once,
     Always,
     Deny,
+}
+
+/// Host-routed 1-to-many subagent operations (`/agent` | `/subagents`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentControlAction {
+    List,
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+    },
+    Focus {
+        node: String,
+    },
+    Spawn {
+        node: String,
+        prompt: String,
+    },
+    Send {
+        node: String,
+        text: String,
+    },
+    Approve {
+        node: String,
+        decision: ApproveDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Cancel {
+        node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// Host-routed peer-session mail operations (`/mail`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MailControlAction {
+    List,
+    Sessions,
+    Send { session_id: String, text: String },
+    Reply { message_id: String, text: String },
+}
+
+/// Host-routed turn-tree rewind control (`/rewind [entry_id|root]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RewindControlAction {
+    Picker,
+    Select { entry_id: String },
 }
 
 impl SlashCommand {
@@ -748,6 +799,34 @@ pub const COMMAND_SPECS: &[SlashCommandSpec] = &[
         route: SlashRoute::Local,
         usage: "/templates",
         summary: "list loaded prompt templates",
+    },
+    SlashCommandSpec {
+        name: "agent",
+        aliases: &["subagents"],
+        route: SlashRoute::Local,
+        usage: "/agent [list|status [NODE]|focus NODE|spawn NODE PROMPT|send NODE MSG|approve NODE once|always|deny|cancel NODE]",
+        summary: "manage live child subagents",
+    },
+    SlashCommandSpec {
+        name: "mail",
+        aliases: NO_ALIASES,
+        route: SlashRoute::Local,
+        usage: "/mail [list|inbox|sessions|send SESSION_ID MSG|reply MSG_ID MSG]",
+        summary: "inspect or send cross-session mailbox messages",
+    },
+    SlashCommandSpec {
+        name: "cost",
+        aliases: NO_ALIASES,
+        route: SlashRoute::Local,
+        usage: "/cost",
+        summary: "show session token usage and estimated USD cost",
+    },
+    SlashCommandSpec {
+        name: "rewind",
+        aliases: NO_ALIASES,
+        route: SlashRoute::Local,
+        usage: "/rewind [ENTRY_ID|root]",
+        summary: "rewind the conversation branch to a previous turn",
     },
 ];
 

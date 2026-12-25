@@ -8,6 +8,7 @@ pub mod agent_graph;
 pub mod bento;
 pub mod bridge;
 pub mod durable;
+pub mod subagent;
 pub mod tokens;
 
 use std::collections::BTreeMap;

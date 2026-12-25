@@ -1,10 +1,11 @@
 //! Pure side-effect-free parser, tokenizer, completion, and help formatter for slash commands.
 
 use super::{
-    ApproveDecision, COMMAND_SPECS, InputRoute, LayoutAction, MAX_SESSION_GC_AGE_SECONDS,
-    MAX_SESSION_GC_RETAIN_NEWEST, MAX_SLASH_INPUT_BYTES, MAX_USER_SHELL_INPUT_BYTES, MailboxAction,
-    PaneAction, ProjectAction, RecoveryAction, SessionAction, SessionGcPolicy, SlashCommand,
-    SlashError, SlashRoute, WorktreeAction, retired_command, spec, spec_exact,
+    AgentControlAction, ApproveDecision, COMMAND_SPECS, InputRoute, LayoutAction,
+    MAX_SESSION_GC_AGE_SECONDS, MAX_SESSION_GC_RETAIN_NEWEST, MAX_SLASH_INPUT_BYTES,
+    MAX_USER_SHELL_INPUT_BYTES, MailControlAction, MailboxAction, PaneAction, ProjectAction,
+    RecoveryAction, RewindControlAction, SessionAction, SessionGcPolicy, SlashCommand, SlashError,
+    SlashRoute, WorktreeAction, retired_command, spec, spec_exact,
 };
 use crate::synergy::bento::{PaneId, TabId};
 
@@ -357,9 +358,11 @@ pub fn parse(input: &str) -> Result<Option<SlashCommand>, SlashError> {
             return Err(SlashError::UnexpectedArgument { command: spec.name });
         }
         // These session controls own dedicated grammars (`tree_control`,
-        // `output_control`, `input_queue_control`, `resource_control`, and the
-        // interactive scheduler) that hosts route before typed dispatch.
-        "tree" | "output" | "input" | "scheduled" | "reload" | "skills" | "templates" => {
+        // `output_control`, `input_queue_control`, `resource_control`,
+        // `agent_control`, `mail_control`, `cost_control`, `rewind_control`,
+        // and the interactive scheduler) that hosts route before typed dispatch.
+        "tree" | "output" | "input" | "scheduled" | "reload" | "skills" | "templates" | "agent"
+        | "mail" | "cost" | "rewind" => {
             return Err(SlashError::HostControl { command: spec.name });
         }
         "compact" => unit_command(args, "compact", SlashCommand::Compact)?,
@@ -1045,7 +1048,6 @@ pub fn tree_control(input: &str) -> Option<Result<crate::protocol::TreeAction, S
     })())
 }
 
-/// Shared queue control grammar, checked by hosts before ordinary slash routing.
 /// This control never becomes model text or an explicit local shell request.
 pub fn input_queue_control(
     input: &str,
@@ -1138,5 +1140,215 @@ pub fn input_queue_control(
         };
         action.validate().map_err(|e| e.to_string())?;
         Ok(action)
+    })())
+}
+
+fn validate_control_node_id(node: &str, field: &str) -> Result<String, String> {
+    let trimmed = node.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > crate::protocol::MAX_ID_BYTES
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(char::is_whitespace)
+    {
+        return Err(format!("invalid {field}"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Host-routed 1-to-many subagent control grammar (`/agent`, alias `/subagents`).
+/// Note: `/agents` remains an alias for `/session agents` in `SESSION_ALIASES`.
+pub fn agent_control(input: &str) -> Option<Result<AgentControlAction, String>> {
+    let trimmed = input.trim_start();
+    let head = trimmed.split_whitespace().next()?;
+    let lower = head.to_ascii_lowercase();
+    if lower != "/agent" && lower != "/subagents" {
+        return None;
+    }
+    Some((|| {
+        if input.len() > MAX_SLASH_INPUT_BYTES || input.contains('\0') {
+            return Err("agent command exceeds bounds or contains NUL".into());
+        }
+        let tokens = tokenize(trimmed).map_err(|e| e.to_string())?;
+        let args = &tokens[1..];
+        let Some(verb) = args.first() else {
+            return Ok(AgentControlAction::List);
+        };
+        match verb.to_ascii_lowercase().as_str() {
+            "list" | "ls" => {
+                if args.len() > 1 {
+                    return Err("Usage: /agent list".into());
+                }
+                Ok(AgentControlAction::List)
+            }
+            "status" => {
+                if args.len() > 2 {
+                    return Err("Usage: /agent status [node]".into());
+                }
+                let node = args
+                    .get(1)
+                    .map(|n| validate_control_node_id(n, "node"))
+                    .transpose()?;
+                Ok(AgentControlAction::Status { node })
+            }
+            "focus" | "switch" => {
+                if args.len() != 2 {
+                    return Err("Usage: /agent focus <node|main>".into());
+                }
+                Ok(AgentControlAction::Focus {
+                    node: validate_control_node_id(&args[1], "node")?,
+                })
+            }
+            "spawn" => {
+                if args.len() < 3 {
+                    return Err("Usage: /agent spawn <node> <prompt>".into());
+                }
+                let node = validate_control_node_id(&args[1], "node")?;
+                let prompt = args[2..].join(" ");
+                if prompt.trim().is_empty() {
+                    return Err("Usage: /agent spawn <node> <prompt>".into());
+                }
+                Ok(AgentControlAction::Spawn { node, prompt })
+            }
+            "send" | "steer" => {
+                if args.len() < 3 {
+                    return Err("Usage: /agent send <node> <message>".into());
+                }
+                let node = validate_control_node_id(&args[1], "node")?;
+                let text = args[2..].join(" ");
+                if text.trim().is_empty() {
+                    return Err("Usage: /agent send <node> <message>".into());
+                }
+                Ok(AgentControlAction::Send { node, text })
+            }
+            "approve" => {
+                if args.len() < 3 {
+                    return Err("Usage: /agent approve <node> once|always|deny [note]".into());
+                }
+                let node = validate_control_node_id(&args[1], "node")?;
+                let decision = match args[2].to_ascii_lowercase().as_str() {
+                    "once" | "allow" => ApproveDecision::Once,
+                    "always" => ApproveDecision::Always,
+                    "deny" => ApproveDecision::Deny,
+                    _ => {
+                        return Err(
+                            "Usage: /agent approve <node> once|always|deny [note]".into(),
+                        );
+                    }
+                };
+                let note = (args.len() > 3).then(|| args[3..].join(" "));
+                Ok(AgentControlAction::Approve {
+                    node,
+                    decision,
+                    note,
+                })
+            }
+            "cancel" | "stop" => {
+                if args.len() < 2 {
+                    return Err("Usage: /agent cancel <node> [reason]".into());
+                }
+                let node = validate_control_node_id(&args[1], "node")?;
+                let reason = (args.len() > 2).then(|| args[2..].join(" "));
+                Ok(AgentControlAction::Cancel { node, reason })
+            }
+            _ => Err(
+                "Usage: /agent [list|status [node]|focus <node>|spawn <node> <prompt>|send <node> <msg>|approve <node> once|always|deny|cancel <node>]"
+                    .into(),
+            ),
+        }
+    })())
+}
+
+/// Host-routed peer-session mail control grammar (`/mail`).
+pub fn mail_control(input: &str) -> Option<Result<MailControlAction, String>> {
+    let trimmed = input.trim_start();
+    let head = trimmed.split_whitespace().next()?;
+    if !head.eq_ignore_ascii_case("/mail") {
+        return None;
+    }
+    Some((|| {
+        if input.len() > MAX_SLASH_INPUT_BYTES || input.contains('\0') {
+            return Err("mail command exceeds bounds or contains NUL".into());
+        }
+        let tokens = tokenize(trimmed).map_err(|e| e.to_string())?;
+        let args = &tokens[1..];
+        let Some(verb) = args.first() else {
+            return Ok(MailControlAction::List);
+        };
+        match verb.to_ascii_lowercase().as_str() {
+            "list" | "inbox" => {
+                if args.len() > 1 {
+                    return Err("Usage: /mail [list|inbox]".into());
+                }
+                Ok(MailControlAction::List)
+            }
+            "sessions" | "peers" => {
+                if args.len() > 1 {
+                    return Err("Usage: /mail sessions".into());
+                }
+                Ok(MailControlAction::Sessions)
+            }
+            "send" => {
+                if args.len() < 3 {
+                    return Err("Usage: /mail send <session-id> <message>".into());
+                }
+                let session_id = validate_control_node_id(&args[1], "session_id")?;
+                let text = args[2..].join(" ");
+                if text.trim().is_empty() {
+                    return Err("Usage: /mail send <session-id> <message>".into());
+                }
+                Ok(MailControlAction::Send { session_id, text })
+            }
+            "reply" => {
+                if args.len() < 3 {
+                    return Err("Usage: /mail reply <message-id> <message>".into());
+                }
+                let message_id = validate_control_node_id(&args[1], "message_id")?;
+                let text = args[2..].join(" ");
+                if text.trim().is_empty() {
+                    return Err("Usage: /mail reply <message-id> <message>".into());
+                }
+                Ok(MailControlAction::Reply { message_id, text })
+            }
+            _ => Err(
+                "Usage: /mail [list|inbox|sessions|send <session-id> <msg>|reply <msg-id> <msg>]"
+                    .into(),
+            ),
+        }
+    })())
+}
+
+/// Host-routed `/cost` command detector (takes no arguments).
+pub fn cost_control(input: &str) -> Option<Result<(), String>> {
+    let trimmed = input.trim();
+    let head = trimmed.split_whitespace().next()?;
+    if !head.eq_ignore_ascii_case("/cost") {
+        return None;
+    }
+    if trimmed.split_whitespace().count() > 1 {
+        return Some(Err("Usage: /cost".into()));
+    }
+    Some(Ok(()))
+}
+
+/// Host-routed `/rewind [entry_id|root]` command grammar.
+pub fn rewind_control(input: &str) -> Option<Result<RewindControlAction, String>> {
+    let trimmed = input.trim_start();
+    let head = trimmed.split_whitespace().next()?;
+    if !head.eq_ignore_ascii_case("/rewind") {
+        return None;
+    }
+    Some((|| {
+        if input.len() > MAX_SLASH_INPUT_BYTES || input.contains('\0') {
+            return Err("rewind command exceeds bounds or contains NUL".into());
+        }
+        let tokens = tokenize(trimmed).map_err(|e| e.to_string())?;
+        let args = &tokens[1..];
+        match args {
+            [] => Ok(RewindControlAction::Picker),
+            [entry_id] => Ok(RewindControlAction::Select {
+                entry_id: validate_control_node_id(entry_id, "entry_id")?,
+            }),
+            _ => Err("Usage: /rewind [entry-id|root]".into()),
+        }
     })())
 }

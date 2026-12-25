@@ -1061,6 +1061,10 @@ impl Agent {
         self.output_store = crate::tool_output::SessionOutputStore::default();
         self.session = replacement;
         if let Some(runtime) = self.tools.as_mut() {
+            runtime.context.bind_session(
+                self.session.path().to_path_buf(),
+                self.session.session_id().to_owned(),
+            );
             runtime
                 .approval
                 .bind_notification_session(self.session.session_id());
