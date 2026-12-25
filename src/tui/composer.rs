@@ -1118,7 +1118,22 @@ impl ComposerState {
     }
 }
 
-pub use crate::tui::app_workspace::sanitize_composer_text;
+pub fn sanitize_composer_text(raw: &str) -> String {
+    let (mut out, mut it) = (String::with_capacity(raw.len()), raw.chars().peekable());
+    while let Some(ch) = it.next() {
+        match ch {
+            '\r' => {
+                let _ = it.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 fn find_hist(hist: &[String], q: &str, before: usize) -> Option<usize> {
     let ql = q.to_ascii_lowercase();

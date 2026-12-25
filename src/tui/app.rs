@@ -47,7 +47,7 @@ use crate::tui::rail::{RailMode, RailState};
 use crate::tui::sessions::{NewSessionChoice, SessionRow, SessionRowMeta, SessionsPaneState};
 use crate::tui::shell::{ShellHitState, SynergyTuiShell, render_live_shell};
 use crate::tui::trajectory::TrajectoryViewer;
-use crate::tui::transcript::{ToolCard, ToolCardStatus, TranscriptRole, TranscriptState};
+use crate::tui::transcript::{ToolCardStatus, TranscriptRole, TranscriptState};
 use crate::tui::workspace::{
     ProjectIntent, SessionPaneSnapshot, WorkspaceStore, inline_token, truncate_bytes,
 };
@@ -94,6 +94,17 @@ impl MessageRole {
             Self::Tool => TranscriptRole::Tool,
             Self::System => TranscriptRole::System,
             Self::Error => TranscriptRole::Error,
+        }
+    }
+
+    pub const fn from_transcript_role(role: TranscriptRole) -> Self {
+        match role {
+            TranscriptRole::User => Self::User,
+            TranscriptRole::Assistant => Self::Assistant,
+            TranscriptRole::Reasoning => Self::Reasoning,
+            TranscriptRole::Tool => Self::Tool,
+            TranscriptRole::System => Self::System,
+            TranscriptRole::Error => Self::Error,
         }
     }
 }
@@ -252,10 +263,26 @@ pub enum TuiError {
     Io(#[from] io::Error),
 }
 
-pub use crate::tui::app_workspace::{
-    ExternalEditToken, FileCompletion, FileCompletionQuery, FileCompletionResult,
-    FileCompletionScan, complete_file_query, terminal_clipboard_sequence,
+pub use crate::tui::keys::terminal_clipboard_sequence;
+pub use crate::tui::palette::{
+    FileCompletion, FileCompletionQuery, FileCompletionResult, FileCompletionScan,
+    complete_file_query,
 };
+
+pub const STATUS_TOAST_ID: u64 = u64::MAX;
+pub const STATUS_TOAST_TTL: Duration = Duration::from_secs(4);
+const TOAST_ERR: &str = "fail error abort reject unavailable exceeds refused blocked";
+const TOAST_WARN: &str = "approval interrupt warn stale decision wait reconnect busy";
+const TOAST_OK: &str = "ready copied applied attached saved";
+const BUSY_CMDS: &str =
+    "diff cancel reload help status history clear dashboard dag trajectory exit quit resources";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEditToken {
+    pub(crate) id: u64,
+    pub(crate) project: String,
+    pub(crate) epoch: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,8 +325,7 @@ pub struct TuiState {
     pub hits: ShellHitState,
     pub approval_modal_open: bool,
     pub dirty: bool,
-    pub(crate) messages: VecDeque<TuiMessage>,
-    pub(crate) max_messages: usize,
+    pub(crate) dismissed_request_id: Option<String>,
     pub(crate) busy: bool,
     pub(crate) busy_since: Option<Instant>,
     pub(crate) status: String,
@@ -328,6 +354,7 @@ pub struct TuiState {
     pub(crate) native_canvas: bool,
     pub(crate) effects: VecDeque<TuiEffect>,
     pub(crate) last_ctrl_c: Option<Instant>,
+    pub(crate) last_esc: Option<Instant>,
     pub(crate) last_chrome_click: Option<(ChromeHitTarget, u64)>,
     pub(crate) clock_origin: Instant,
     pub(crate) next_toast_seq: u64,
@@ -404,8 +431,7 @@ impl TuiState {
             hits: ShellHitState::default(),
             approval_modal_open: false,
             dirty: true,
-            messages: VecDeque::new(),
-            max_messages: max_messages.max(1),
+            dismissed_request_id: None,
             busy: false,
             busy_since: None,
             status: "Ready".into(),
@@ -434,6 +460,7 @@ impl TuiState {
             native_canvas: false,
             effects: VecDeque::new(),
             last_ctrl_c: None,
+            last_esc: None,
             last_chrome_click: None,
             clock_origin: Instant::now(),
             next_toast_seq: 1,
@@ -717,17 +744,16 @@ impl TuiState {
         }
     }
 
-    // --- Transcript & Streaming API ---
+    // --- Transcript & Streaming API (zero-copy over TranscriptState) ---
 
-    pub fn messages(&self) -> impl Iterator<Item = &TuiMessage> {
-        self.messages.iter()
+    pub fn messages(&self) -> impl ExactSizeIterator<Item = &TuiMessage> {
+        self.transcript.messages().iter().map(|m| &m.msg)
     }
     pub fn message_count(&self) -> usize {
-        self.messages.len()
+        self.transcript.messages().len()
     }
 
     pub fn clear_messages(&mut self) {
-        self.messages.clear();
         self.transcript.clear();
         (
             self.streaming_job_id,
@@ -739,14 +765,9 @@ impl TuiState {
     }
 
     pub fn push_message(&mut self, role: MessageRole, text: impl Into<String>) {
-        let body = bound_text(text.into());
-        self.messages.push_back(TuiMessage::new(role, body.clone()));
-        while self.messages.len() > self.max_messages {
-            self.messages.pop_front();
-        }
         let _ = self
             .transcript
-            .push_message(role.to_transcript_role(), body);
+            .push_tui_message(TuiMessage::new(role, bound_text(text.into())));
         self.dirty = true;
     }
 
@@ -756,16 +777,9 @@ impl TuiState {
         text: impl Into<String>,
         block: ViewBlock,
     ) {
-        let body = bound_text(text.into());
-        let mut msg = TuiMessage::new(role, body.clone());
+        let mut msg = TuiMessage::new(role, bound_text(text.into()));
         msg.blocks.push(block);
-        self.messages.push_back(msg);
-        while self.messages.len() > self.max_messages {
-            self.messages.pop_front();
-        }
-        let _ = self
-            .transcript
-            .push_message(role.to_transcript_role(), body);
+        let _ = self.transcript.push_tui_message(msg);
         self.dirty = true;
     }
 
@@ -790,20 +804,18 @@ impl TuiState {
         if let Some(block) = self.streaming_block.as_mut() {
             let _ = block.append(delta);
         }
-        if self.streaming_role == Some(role)
-            && let Some(last) = self.messages.back_mut()
-            && last.role == role
-        {
-            if last.text.len().saturating_add(delta.len()) <= MAX_MESSAGE_BYTES {
-                last.text.push_str(delta);
-            }
+        if self.streaming_role == Some(role) {
+            let _ = self.transcript.append_delta_bounded(
+                role.to_transcript_role(),
+                delta,
+                MAX_MESSAGE_BYTES,
+            );
         } else {
-            self.messages.push_back(TuiMessage::new(role, delta));
+            let _ = self
+                .transcript
+                .push_tui_message(TuiMessage::new(role, delta));
             self.streaming_role = Some(role);
         }
-        let _ = self
-            .transcript
-            .append_delta(role.to_transcript_role(), delta);
         self.dirty = true;
     }
 
@@ -818,11 +830,6 @@ impl TuiState {
         }
         let final_text = bound_text(content.into());
         if self.streaming_role == Some(role) {
-            if let Some(last) = self.messages.back_mut()
-                && last.role == role
-            {
-                last.text = final_text.clone();
-            }
             self.transcript
                 .finalize_last(role.to_transcript_role(), final_text);
         } else {
@@ -896,78 +903,34 @@ impl TuiState {
             return;
         }
         if self.reasoning_job_id == Some(job_id)
-            && let Some(last) = self
-                .messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == MessageRole::Reasoning)
+            && self.transcript.append_to_last_of_role(
+                TranscriptRole::Reasoning,
+                delta,
+                MAX_MESSAGE_BYTES,
+            )
         {
-            if last.text.len().saturating_add(delta.len()) <= MAX_MESSAGE_BYTES {
-                last.text.push_str(delta);
-            }
-        } else {
-            self.messages
-                .push_back(TuiMessage::new(MessageRole::Reasoning, delta));
-            self.reasoning_job_id = Some(job_id);
+            self.dirty = true;
+            return;
         }
         let _ = self
             .transcript
-            .append_delta(TranscriptRole::Reasoning, delta);
+            .push_tui_message(TuiMessage::new(MessageRole::Reasoning, delta));
+        self.reasoning_job_id = Some(job_id);
         self.dirty = true;
     }
 
     pub fn tool_call_started(&mut self, call_id: impl AsRef<str>, name: impl AsRef<str>) {
-        let (cid, tname) = (call_id.as_ref().to_owned(), name.as_ref().to_owned());
         self.streaming_role = None;
-        let label = format!("{tname} [running]");
-        if let Some(existing) =
-            self.messages.iter_mut().rev().find(|m| {
-                m.role == MessageRole::Tool && m.block_id.as_deref() == Some(cid.as_str())
-            })
-        {
-            existing.text = label;
-        } else {
-            let mut msg = TuiMessage::new(MessageRole::Tool, label);
-            msg.block_id = Some(cid.clone());
-            self.messages.push_back(msg);
-            while self.messages.len() > self.max_messages {
-                self.messages.pop_front();
-            }
-        }
-        let _ = self.transcript.push_tool_card(ToolCard {
-            call_id: cid,
-            tool_name: tname,
-            target: String::new(),
-            status: ToolCardStatus::Running,
-            output: String::new(),
-        });
+        let _ = self
+            .transcript
+            .upsert_tool_started(call_id.as_ref().to_owned(), name.as_ref().to_owned());
         self.dirty = true;
     }
 
     pub fn tool_call_finished(&mut self, call_id: impl AsRef<str>, status: ToolRunStatus) {
-        let cid = call_id.as_ref();
-        let tag = match status {
-            ToolRunStatus::Running => "[running]",
-            ToolRunStatus::Succeeded => "[ok]",
-            ToolRunStatus::Failed => "[failed]",
-            ToolRunStatus::Cancelled => "[cancelled]",
-        };
-        if let Some(existing) = self
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.role == MessageRole::Tool && m.block_id.as_deref() == Some(cid))
-        {
-            let name = existing
-                .text
-                .split_once(" [")
-                .map_or(existing.text.as_str(), |(n, _)| n)
-                .to_owned();
-            existing.text = format!("{name} {tag}");
-        }
         let _ = self
             .transcript
-            .update_tool_card(cid, status.to_card_status(), None);
+            .update_tool_card(call_id.as_ref(), status.to_card_status(), None);
         self.dirty = true;
     }
 
@@ -1022,9 +985,11 @@ impl TuiState {
     }
 
     pub fn copy_latest_answer(&self) -> Option<String> {
-        self.messages
+        self.transcript
+            .messages()
             .iter()
             .rev()
+            .map(|m| &m.msg)
             .find(|m| m.role == MessageRole::Assistant && !m.text.trim().is_empty())
             .map(|m| m.text.clone())
     }
@@ -1245,8 +1210,10 @@ impl TuiState {
         list.push(request);
         if project == self.active_project() {
             self.approvals.push_item(item);
-            if self.navigator.is_none() {
+            let head_id = self.approvals.current().map(|i| i.request_id.as_str());
+            if self.navigator.is_none() && head_id != self.dismissed_request_id.as_deref() {
                 self.approval_modal_open = true;
+                self.dismissed_request_id = None;
             }
         }
         self.refresh_background_approval_count();
@@ -1259,8 +1226,22 @@ impl TuiState {
             reqs.retain(|r| r.request_id != id);
         }
         self.approvals.remove_request(id);
-        if self.approvals.queue().is_empty() {
-            self.approval_modal_open = false;
+        if self.dismissed_request_id.as_deref() == Some(id) {
+            self.dismissed_request_id = None;
+        }
+        match self.approvals.current() {
+            None => {
+                self.approval_modal_open = false;
+                self.dismissed_request_id = None;
+            }
+            Some(next)
+                if self.navigator.is_none()
+                    && self.dismissed_request_id.as_deref() != Some(next.request_id.as_str()) =>
+            {
+                self.approval_modal_open = true;
+                self.dismissed_request_id = None;
+            }
+            Some(_) => {}
         }
         self.refresh_background_approval_count();
         self.sync_composer_busy();
@@ -1306,6 +1287,137 @@ impl TuiState {
             .sum();
         self.approvals.set_background_pending_count(bg);
     }
+
+    pub fn approval_waiting(&self) -> bool {
+        !self.approvals.queue().is_empty()
+    }
+    pub(crate) fn sync_composer_busy(&mut self) {
+        let next = if !self.approvals.queue().is_empty() {
+            Some(BusyState::waiting_approval())
+        } else if self.busy {
+            let s = self
+                .busy_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_secs();
+            Some(BusyState::thinking(s))
+        } else {
+            None
+        };
+        self.composer.set_busy(next);
+    }
+    pub(crate) fn sync_status_toast(&mut self) {
+        let t = self.status.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("ready") {
+            self.toasts.remove_notification(STATUS_TOAST_ID);
+            self.status_toast_expires = None;
+            return;
+        }
+        let low = t.to_ascii_lowercase();
+        let has = |ks: &str| ks.split(' ').any(|k| low.contains(k));
+        let tone = if has(TOAST_ERR) {
+            crate::tui::overlay::ToastTone::Error
+        } else if has(TOAST_WARN) {
+            crate::tui::overlay::ToastTone::Warn
+        } else if has(TOAST_OK) {
+            crate::tui::overlay::ToastTone::Success
+        } else {
+            crate::tui::overlay::ToastTone::Info
+        };
+        self.toasts
+            .upsert_notification(crate::tui::overlay::ToastItem {
+                id: STATUS_TOAST_ID,
+                message: t.to_owned(),
+                tone,
+                anchor: crate::tui::overlay::ToastAnchor::TopRight,
+                bordered: false,
+            });
+        self.status_toast_expires = Some(Instant::now() + STATUS_TOAST_TTL);
+    }
+    pub fn poll_ephemeral_toasts(&mut self, now: Instant) -> bool {
+        if self.status_toast_expires.is_none_or(|e| now < e) {
+            return false;
+        }
+        self.status_toast_expires = None;
+        let rm = self.toasts.remove_notification(STATUS_TOAST_ID);
+        self.dirty |= rm;
+        rm
+    }
+    pub fn begin_external_edit(&mut self) -> Result<ExternalEditToken, String> {
+        if self.active_edit_token.is_some() {
+            return Err("External editor is already active".into());
+        }
+        let id = self.next_edit_token;
+        self.next_edit_token = id.saturating_add(1);
+        let tok = ExternalEditToken {
+            id,
+            project: self.active_project().to_owned(),
+            epoch: self.draft_epoch,
+        };
+        self.active_edit_token = Some(tok.clone());
+        Ok(tok)
+    }
+    pub fn finish_external_edit(
+        &mut self,
+        tok: ExternalEditToken,
+        res: Result<String, String>,
+    ) -> Result<bool, String> {
+        let act = self
+            .active_edit_token
+            .take()
+            .ok_or("No active external editor session")?;
+        if act != tok {
+            return Err("External editor token mismatch".into());
+        }
+        let text = res?;
+        if text.len() > MAX_MESSAGE_BYTES {
+            return Err("Editor result exceeds 256 KiB".into());
+        }
+        if self.active_project() != tok.project || self.draft_epoch != tok.epoch {
+            return Err("External edit not applied: draft changed; current draft retained".into());
+        }
+        let changed = self.input() != text;
+        if changed {
+            self.set_input(text);
+        }
+        Ok(changed)
+    }
+    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> TuiAction {
+        self.handle_event(Event::Key(key))
+    }
+    pub fn handle_mouse(&mut self, m: crossterm::event::MouseEvent) -> TuiAction {
+        self.handle_event(Event::Mouse(m))
+    }
+    pub fn approval_reject_message(&self, request_id: &str) -> Option<String> {
+        self.last_approval_feedback
+            .as_ref()
+            .filter(|(id, _)| id == request_id)
+            .map(|(_, m)| m.clone())
+    }
+    pub fn slash_choices(&self) -> Vec<String> {
+        if !self.palette.is_open() {
+            return Vec::new();
+        }
+        self.palette
+            .items()
+            .iter()
+            .map(|i| i.insert_text.clone())
+            .collect()
+    }
+    pub fn command_available(&self, command: &str) -> bool {
+        let Some(rest) = command.trim().strip_prefix('/') else {
+            return false;
+        };
+        let head = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let retired = crate::slash::RETIRED_COMMANDS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&head));
+        !head.is_empty() && !retired && (!self.is_busy() || BUSY_CMDS.split(' ').any(|k| k == head))
+    }
 }
 
 pub(crate) fn bound_text(text: String) -> String {
@@ -1349,10 +1461,8 @@ mod tests {
         assert!(seq.starts_with("\x1b]52;c;") && seq.ends_with('\x07'));
         assert!(!seq[7..seq.len() - 1].contains('\x1b'));
         assert!(
-            terminal_clipboard_sequence(
-                &"x".repeat(crate::tui::app_workspace::MAX_CLIPBOARD_BYTES + 1)
-            )
-            .is_err()
+            terminal_clipboard_sequence(&"x".repeat(crate::tui::keys::MAX_CLIPBOARD_BYTES + 1))
+                .is_err()
         );
     }
 }

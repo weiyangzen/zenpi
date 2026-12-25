@@ -71,7 +71,7 @@ fn reasoning_is_independent_foldable_and_never_part_of_answer_copy() {
         Some("final answer only")
     );
     let collapsed = render(&mut state, 140, 40);
-    assert!(collapsed.contains("reasoning"));
+    assert!(collapsed.contains("Thought"));
     assert!(!collapsed.contains("separate reasoning content"));
     key(&mut state, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(render(&mut state, 140, 40).contains("separate reasoning content"));

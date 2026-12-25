@@ -340,6 +340,25 @@ fn paint_grapheme_row(
     }
 }
 
+impl crate::tui::app::TuiState {
+    pub fn has_shell(&self) -> bool {
+        self.pty_shell
+            .as_ref()
+            .is_some_and(crate::pty_shell::PtyShell::is_running)
+    }
+    pub fn pump_shell(&mut self) {
+        if let Some(shell) = self.pty_shell.as_mut()
+            && shell.pump()
+        {
+            self.dirty = true;
+            #[cfg(feature = "remote")]
+            if let Some((_, sid)) = self.pty_scope.as_ref() {
+                crate::remote::wakeup::notify(sid);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

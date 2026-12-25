@@ -1,10 +1,10 @@
 //! Unified non-dimmed fuzzy `"Go to"` Navigator overlay (`OverlayKind::Navigator`).
 //!
 //! Searches Workspaces & Worktrees, Open Panes/Tabs, Headless & Interactive Agents
-//! (with 1-key 5-state [`Attention`] filter cycling), and Directories (`Ctrl-T`)
-//! backed directly by [`crate::directory_picker`].
+//! (with 1-key 5-state [`Attention`] filter cycling), and Directories (`Ctrl-T`).
 
 use std::cmp::Reverse;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -15,16 +15,196 @@ use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::directory_picker::{
-    complete_directory_input, parent_path_string, resolve_directory_entries,
-    validate_directory_input, visible_path,
-};
 use crate::tui::cells::{ScrollbarMetrics, render_slim_scrollbar};
 use crate::tui::chrome::truncate_end_width;
 use crate::tui::overlay::{
     ModalStackSpec, OverlayKind, apply_backdrop_dim, centered_popup_rect, modal_stack_areas,
 };
 use crate::tui::theme::{Attention, AttentionGlyphSet, BadgeKind, TuiTheme, badge_glyph};
+
+pub const MAX_DIRECTORY_SCAN: usize = 2048;
+pub const MAX_DIRECTORY_ENTRIES: usize = 512;
+
+/// Tail-preserving Unicode display-width truncation for file paths.
+pub fn visible_path(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width == 1 {
+        return "…".into();
+    }
+    let (mut kept, mut used) = (Vec::new(), 1usize);
+    for g in text.graphemes(true).rev() {
+        let cells = g.width();
+        if used + cells > width {
+            break;
+        }
+        kept.push(g);
+        used += cells;
+    }
+    kept.reverse();
+    format!("…{}", kept.into_iter().collect::<String>())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryListing {
+    pub entries: Vec<PathBuf>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+pub fn list_subdirectories(dir: &Path) -> DirectoryListing {
+    let mut out = DirectoryListing::default();
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            out.error = Some(e.to_string());
+            return out;
+        }
+    };
+    for entry in entries.take(MAX_DIRECTORY_SCAN) {
+        match entry {
+            Ok(e) => {
+                let p = e.path();
+                if p.is_dir() && p.to_str().is_some_and(|v| !v.chars().any(char::is_control)) {
+                    out.entries.push(p);
+                }
+            }
+            Err(e) => out.error = Some(e.to_string()),
+        }
+        if out.entries.len() == MAX_DIRECTORY_ENTRIES {
+            out.truncated = true;
+            out.error = Some("Showing first 512 folders; type a path to open another.".into());
+            break;
+        }
+    }
+    out.entries.sort();
+    out
+}
+
+pub fn expand_tilde(input: &str) -> Result<PathBuf, String> {
+    if input == "~" || input.starts_with("~/") {
+        let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
+        Ok(PathBuf::from(home).join(input.strip_prefix("~/").unwrap_or("")))
+    } else {
+        Ok(PathBuf::from(input))
+    }
+}
+
+pub fn validate_directory_input(input: &str, base: &Path) -> Result<PathBuf, String> {
+    let expanded = expand_tilde(input)?;
+    let norm = crate::project_workspace::normalize_directory(&expanded, base)
+        .map_err(|e| e.to_string())?;
+    fs::read_dir(&norm).map_err(|e| e.to_string())?;
+    Ok(norm)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryResolution {
+    pub browse_dir: PathBuf,
+    pub filter: String,
+    pub entries: Vec<PathBuf>,
+    pub exact_match: Option<PathBuf>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+pub fn resolve_directory_entries(input: &str, base: &Path) -> DirectoryResolution {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || validate_directory_input(trimmed, base).is_ok() {
+        let dir = if trimmed.is_empty() {
+            base.to_path_buf()
+        } else {
+            validate_directory_input(trimmed, base).unwrap_or_else(|_| base.to_path_buf())
+        };
+        let l = list_subdirectories(&dir);
+        return DirectoryResolution {
+            browse_dir: dir.clone(),
+            entries: l.entries,
+            exact_match: Some(dir),
+            truncated: l.truncated,
+            error: l.error,
+            ..Default::default()
+        };
+    }
+    let cand = match expand_tilde(trimmed) {
+        Ok(p) if p.is_absolute() => p,
+        Ok(p) => base.join(p),
+        Err(e) => {
+            return DirectoryResolution {
+                browse_dir: base.to_path_buf(),
+                filter: trimmed.into(),
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+    fn fname(p: &Path) -> &str {
+        p.file_name().and_then(|s| s.to_str()).unwrap_or("")
+    }
+    let browse_dir = cand
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| base.to_path_buf(), Path::to_path_buf);
+    let filter = fname(&cand).to_owned();
+    let l = list_subdirectories(&browse_dir);
+    let needle = filter.to_lowercase();
+    let entries = if needle.is_empty() {
+        l.entries
+    } else {
+        let (mut pre, mut sub) = (Vec::new(), Vec::new());
+        for p in l.entries {
+            let n = fname(&p).to_lowercase();
+            if n.starts_with(&needle) {
+                pre.push(p);
+            } else if n.contains(&needle) {
+                sub.push(p);
+            }
+        }
+        pre.extend(sub);
+        pre
+    };
+    DirectoryResolution {
+        browse_dir,
+        filter,
+        entries,
+        truncated: l.truncated,
+        error: l.error,
+        ..Default::default()
+    }
+}
+
+pub fn complete_directory_input(input: &str, base: &Path) -> Result<PathBuf, String> {
+    let res = resolve_directory_entries(input, base);
+    if let Some(exact) = res.exact_match {
+        return Ok(exact);
+    }
+    let pre = res.filter.to_lowercase();
+    let mut hits = res.entries.into_iter().filter(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.to_lowercase().starts_with(&pre))
+    });
+    match (hits.next(), hits.next()) {
+        (Some(one), None) => Ok(one),
+        _ => Err("Type more of the folder name, or use arrows to browse.".into()),
+    }
+}
+
+pub fn parent_path_string(input: &str, fallback_cwd: &Path) -> String {
+    let src = if input.trim().is_empty() {
+        fallback_cwd.to_path_buf()
+    } else {
+        PathBuf::from(input.trim_end_matches(std::path::MAIN_SEPARATOR))
+    };
+    src.parent()
+        .map(|p| p.display().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback_cwd.display().to_string())
+}
 
 pub const NAVIGATOR_MAX_WIDTH: u16 = 116;
 pub const NAVIGATOR_MAX_HEIGHT: u16 = 42;
@@ -726,6 +906,69 @@ fn draw_box(buf: &mut Buffer, r: Rect, unicode: bool, style: Style) {
     }
 }
 
+impl crate::tui::app::TuiState {
+    pub fn open_navigator(&mut self, mode: NavigatorMode) {
+        use NavigatorEntryKind as K;
+        let (base_dir, mut entries) = (self.workspace.project_cwd(), Vec::new());
+        for (i, wid) in self.workspace.project_tabs.iter().enumerate() {
+            let cwd = self
+                .workspace
+                .project_metadata
+                .get(wid)
+                .map_or_else(String::new, |m| m.cwd.clone());
+            let att = if self.project_approval_count(i) > 0 {
+                Attention::Blocked
+            } else {
+                Attention::IdleSeen
+            };
+            entries.push(NavigatorEntry {
+                kind: K::Workspace {
+                    workspace_id: wid.clone(),
+                    is_worktree: false,
+                },
+                title: self.workspace.project_label(i),
+                subtitle: cwd,
+                attention: Some(att),
+            });
+            for (si, sub) in self
+                .workspace
+                .subtabs_for(wid)
+                .into_iter()
+                .enumerate()
+                .skip(1)
+            {
+                entries.push(NavigatorEntry {
+                    kind: K::Page {
+                        workspace_id: wid.clone(),
+                        page_id: format!("subtab-{si}"),
+                    },
+                    title: sub.name,
+                    subtitle: sub.root,
+                    attention: Some(Attention::IdleSeen),
+                });
+            }
+        }
+        for ag in &self.shell.dashboard.snapshot().agents {
+            let headless = matches!(
+                ag.runtime_mode,
+                crate::synergy::agent_graph::AgentRuntimeMode::Headless
+            );
+            entries.push(NavigatorEntry {
+                kind: K::Agent {
+                    agent_id: ag.id.clone(),
+                    headless,
+                },
+                title: ag.label.clone(),
+                subtitle: format!("{} · {}", ag.host, ag.summary),
+                attention: Some(self.shell.dashboard.agent_attention(&ag.id)),
+            });
+        }
+        let mut nav = NavigatorState::new(entries, base_dir);
+        nav.set_mode(mode);
+        (self.navigator, self.dirty) = (Some(nav), true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_t_directory_mode_integrates_directory_picker() {
+    fn ctrl_t_directory_mode_integrates_directory_listing() {
         let root = std::env::temp_dir().join(format!("zenpi-nav-dir-{}", std::process::id()));
         std::fs::create_dir_all(root.join("alpha")).unwrap();
         std::fs::create_dir_all(root.join("gamma")).unwrap();

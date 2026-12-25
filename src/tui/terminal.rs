@@ -40,7 +40,7 @@ use crate::tui::host::{
 };
 use crate::tui::loop_ops::{
     ExternalEditorHost, LoopJobState, drain_runner_event, drain_tui_effects, flush_checkpoints,
-    handle_submission, local_turn_input, refresh_session_list, write_terminal_clipboard,
+    handle_submission, local_turn_input, write_terminal_clipboard,
 };
 use crate::tui::probe::{
     CSI_SUBSCRIBE_APPEARANCE, CSI_UNSUBSCRIBE_APPEARANCE, build_initial_probe,
@@ -676,14 +676,33 @@ pub(crate) fn run_tui_loop(
         RuntimeConfig::default(),
     );
 
+    let _subagent_guard =
+        crate::dag::SubagentShutdownGuard::new(crate::runtime::DEFAULT_SHUTDOWN_GRACE);
     let mut state = TuiState::default();
+    let mut pending_session_list: Option<
+        std::sync::mpsc::Receiver<(Vec<crate::session::SessionSummary>, String)>,
+    > = None;
     if let Ok(ag) = shared.lock() {
         state.set_active_project_metadata(ProjectTabMetadata::from_session(ag.session()));
         let _ = state.update_model_catalog(&ag);
         state.update_resource_catalog(&ag.resource_snapshot());
         reload_state_from_agent(&mut state, &ag);
         state.refresh_session_snapshot(ag.session());
-        refresh_session_list(&mut state, ag.session());
+        if let Some(dir) = ag
+            .session()
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        {
+            let cur_id = ag.session().session_id().to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok(list) = crate::session::list_sessions(&dir) {
+                    let _ = tx.send((list, cur_id));
+                }
+            });
+            pending_session_list = Some(rx);
+        }
     }
     let mut layout_persistence = TuiLayoutPersistence::discover(profile);
     if let Err(err) = layout_persistence.restore(&mut state) {
@@ -695,10 +714,12 @@ pub(crate) fn run_tui_loop(
     }
     let mut project_host =
         ProjectRuntimeHost::new(&mut state, Arc::clone(&shared)).map_err(ZenpiError::Message)?;
-    if let Err(err) = project_host.restore_shared_workspace(&mut state) {
+    if let Err(err) = project_host.restore_shared_workspace(&mut state)
+        && let Err(fallback_err) = project_host.recover_missing_workspace(&mut state, &err)
+    {
         state.push_message(
             MessageRole::Error,
-            format!("Shared project workspace could not be restored: {err}"),
+            format!("Shared project workspace could not be restored: {err} ({fallback_err})"),
         );
     }
     shared = project_host.active(&state);
@@ -772,6 +793,19 @@ pub(crate) fn run_tui_loop(
                     scheduler.request();
                 }
             }
+            if let Some(rx) = pending_session_list.as_ref() {
+                match rx.try_recv() {
+                    Ok((summaries, cur_id)) => {
+                        state.set_session_summaries(summaries, Some(&cur_id));
+                        pending_session_list = None;
+                        scheduler.request();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        pending_session_list = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
             if state.project_checkpoint_dirty()
                 && let Err(err) = project_host.sync_subtab_view(&mut state)
             {
@@ -840,7 +874,7 @@ pub(crate) fn run_tui_loop(
                 jobs.active_owner = None;
             }
 
-            let queued_proj = jobs.pending.projects.front().cloned();
+            let queued_proj = jobs.pending.front_project();
             if jobs.active_job.is_none()
                 && !queued_proj.as_deref().is_some_and(|p| {
                     jobs.new_sessions.owns(p) || project_host.remote_workers_busy(p)

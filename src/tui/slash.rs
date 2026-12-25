@@ -26,17 +26,69 @@ pub enum SlashDispatchAction {
     Quit,
 }
 
-fn push_view_json(
+fn format_recovery_card(value: &serde_json::Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(action) = value.get("action").and_then(serde_json::Value::as_str) {
+        lines.push(format!("recovery: {action}"));
+    } else {
+        lines.push("recovery:".into());
+    }
+    if let Some(started) = value
+        .get("execution_started")
+        .and_then(serde_json::Value::as_bool)
+    {
+        lines.push(format!("  execution_started: {started}"));
+    }
+    if let Some(ops) = value
+        .get("operations")
+        .or_else(|| value.get("pending"))
+        .and_then(serde_json::Value::as_array)
+    {
+        if ops.is_empty() {
+            lines.push("  (no pending interrupted operations)".into());
+        } else {
+            for op in ops.iter().take(6) {
+                let id = op["operation_id"]
+                    .as_str()
+                    .or_else(|| op["id"].as_str())
+                    .unwrap_or("op");
+                let kind = op["kind"].as_str().unwrap_or("operation");
+                let turn = op["turn_id"].as_str().unwrap_or("-");
+                lines.push(format!("  {id} [{kind}] {turn}"));
+            }
+        }
+    }
+    if lines.len() == 1 {
+        let card = crate::slash::format::format_view_card("recovery", value);
+        if card.starts_with("recovery:") {
+            return card;
+        }
+        return format!("recovery:\n{card}");
+    }
+    lines.join("\n")
+}
+
+fn push_view_card(
     state: &mut TuiState,
     label: &str,
     err_prefix: &str,
     res: Result<serde_json::Value, impl std::fmt::Display>,
 ) {
     match res {
-        Ok(data) => state.push_message(
-            MessageRole::System,
-            format!("{label}:\n{}", bounded_display(&data.to_string())),
-        ),
+        Ok(data) => {
+            let text = if label == "recovery" {
+                format_recovery_card(&data)
+            } else {
+                let card = crate::slash::format::format_view_card(label, &data);
+                let prefix = format!("{label}:");
+                if card.starts_with(&prefix) {
+                    card
+                } else {
+                    format!("{prefix}\n{card}")
+                }
+            };
+            state.push_message(MessageRole::System, bounded_display(&text));
+        }
         Err(err) => state.push_message(MessageRole::Error, format!("{err_prefix}: {err}")),
     }
 }
@@ -347,20 +399,13 @@ pub fn dispatch_slash_command(
             ),
         },
         SlashCommand::Models => match agent.as_deref().map(crate::slash_actions::models_value) {
-            Some(Ok(v)) => state.push_message(
-                MessageRole::System,
-                format!(
-                    "models:\n{}",
-                    bounded_display(&serde_json::to_string_pretty(&v).unwrap_or_default())
-                ),
-            ),
-            Some(Err(err)) => state.push_message(MessageRole::Error, err.to_string()),
+            Some(res) => push_view_card(state, "models", "models failed", res),
             None => state.push_message(
                 MessageRole::Error,
                 "model catalogue requires an idle project",
             ),
         },
-        SlashCommand::Doctor => push_view_json(
+        SlashCommand::Doctor => push_view_card(
             state,
             "doctor",
             "doctor failed",
@@ -449,7 +494,7 @@ pub fn dispatch_slash_command(
                 if res.is_ok() {
                     state.refresh_session_snapshot(ag.session());
                 }
-                push_view_json(state, "recovery", "recovery failed", res);
+                push_view_card(state, "recovery", "recovery failed", res);
             }
             None => state.push_message(
                 MessageRole::Error,
@@ -472,9 +517,10 @@ pub fn dispatch_slash_command(
                     } else {
                         "mailbox"
                     };
+                    let card = crate::slash::format::format_mail_card(&data);
                     state.push_message(
                         MessageRole::System,
-                        format!("{header}:\n{}", bounded_display(&data.to_string())),
+                        bounded_display(&format!("{header}:\n{card}")),
                     );
                 }
                 Err(err) => {
@@ -495,7 +541,7 @@ pub fn dispatch_slash_command(
                     }
                     state.refresh_session_snapshot(ag.session());
                 }
-                push_view_json(state, "resume", "resume failed", res);
+                push_view_card(state, "resume", "resume failed", res);
             }
             None => state.push_message(
                 MessageRole::Error,
@@ -503,7 +549,7 @@ pub fn dispatch_slash_command(
             ),
         },
         SlashCommand::Compact => match agent.as_deref_mut() {
-            Some(ag) => push_view_json(
+            Some(ag) => push_view_card(
                 state,
                 "compact",
                 "compact failed",
@@ -536,7 +582,7 @@ pub fn dispatch_slash_command(
             }
         }
         SlashCommand::Attach { path } => match agent.as_deref_mut() {
-            Some(ag) => push_view_json(
+            Some(ag) => push_view_card(
                 state,
                 "attachment staged",
                 "attachment failed",
@@ -548,7 +594,7 @@ pub fn dispatch_slash_command(
             ),
         },
         SlashCommand::Approve { id, decision } => match agent {
-            Some(ag) => push_view_json(
+            Some(ag) => push_view_card(
                 state,
                 "approval resolved",
                 "approval failed",
@@ -583,8 +629,8 @@ fn dispatch_project_command(
             ),
         ),
         ProjectAction::Open { name } => {
-            if let Ok(crate::folder_source::FolderSource::Remote { spec }) =
-                crate::folder_source::FolderSource::resolve(&name)
+            if crate::synergy::RemoteWorkspaceSpec::looks_remote(&name)
+                && let Ok(spec) = crate::synergy::RemoteWorkspaceSpec::parse(&name)
             {
                 let ok = state.open_project_tab(name.clone());
                 if ok && let Some(idx) = state.project_index(&name) {
@@ -700,7 +746,7 @@ fn dispatch_session_command(
             if let Some(owner) = agent.as_deref() {
                 refresh_session_list(state, owner.session());
             }
-            push_view_json(
+            push_view_card(
                 state,
                 "sessions",
                 "session listing failed",
@@ -716,7 +762,7 @@ fn dispatch_session_command(
                 .and_then(|a| a.session().path().parent())
                 .ok_or_else(|| "session search requires an active session owner".to_owned())
                 .and_then(|dir| crate::headless::session_search_view_in(dir, &query));
-            push_view_json(state, "session search", "session search failed", res);
+            push_view_card(state, "session search", "session search failed", res);
         }
         SessionAction::Open { path } => match agent.as_deref_mut() {
             Some(ag) => {
@@ -724,7 +770,7 @@ fn dispatch_session_command(
                 if res.is_ok() {
                     reload_state_from_agent(state, ag);
                 }
-                push_view_json(state, "session opened", "session open failed", res);
+                push_view_card(state, "session opened", "session open failed", res);
             }
             None => state.push_message(
                 MessageRole::Error,
@@ -737,7 +783,7 @@ fn dispatch_session_command(
                 if res.is_ok() {
                     reload_state_from_agent(state, ag);
                 }
-                push_view_json(state, "session resumed", "session resume-last failed", res);
+                push_view_card(state, "session resumed", "session resume-last failed", res);
             }
             None => state.push_message(
                 MessageRole::Error,
@@ -745,7 +791,7 @@ fn dispatch_session_command(
             ),
         },
         SessionAction::Gc { policy } => match agent.as_deref() {
-            Some(ag) => push_view_json(
+            Some(ag) => push_view_card(
                 state,
                 "session gc",
                 "session gc failed",
@@ -756,15 +802,24 @@ fn dispatch_session_command(
                 "session gc is unavailable while the agent is busy",
             ),
         },
-        other => push_view_json(
-            state,
-            "session",
-            "session failed",
-            crate::headless::session_lifecycle_view(
-                &other,
-                agent.as_deref().map(|a| a.session().path()),
-            ),
-        ),
+        other => {
+            let label = match &other {
+                SessionAction::Fork { .. } => "session fork",
+                SessionAction::Export { .. } => "session export",
+                SessionAction::Import { .. } => "session import",
+                SessionAction::RetireMailbox { .. } => "session retire-mailbox",
+                _ => "session",
+            };
+            push_view_card(
+                state,
+                label,
+                "session failed",
+                crate::headless::session_lifecycle_view(
+                    &other,
+                    agent.as_deref().map(|a| a.session().path()),
+                ),
+            );
+        }
     }
 }
 
@@ -1059,7 +1114,14 @@ fn format_history(agent: Option<&Agent>, state: &TuiState, limit: Option<usize>)
             .collect::<Vec<_>>()
             .join("\n");
     }
-    let msgs: Vec<_> = state.messages.iter().rev().take(limit).collect();
+    let msgs: Vec<_> = state
+        .transcript
+        .messages()
+        .iter()
+        .rev()
+        .map(|m| &m.msg)
+        .take(limit)
+        .collect();
     if msgs.is_empty() {
         "history: empty".into()
     } else {

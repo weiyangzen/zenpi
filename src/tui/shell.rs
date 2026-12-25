@@ -489,8 +489,11 @@ pub fn render_live_shell_to_buffer(
         return outcome;
     }
     state.hits.screen_area = area;
-    let theme = state.shell.theme().clone();
-    fill_canvas(area, &theme, buf);
+    let unicode = state.shell.unicode();
+    let mode = state.shell.mode();
+    let banner = state.shell.reconnect_banner();
+    let theme = &state.shell.theme;
+    fill_canvas(area, theme, buf);
 
     // 1. Optional Left Rail (default `Hidden` -> 0 cols).
     let rail_w = state.rail.width().min(area.width.saturating_sub(20));
@@ -506,7 +509,7 @@ pub fn render_live_shell_to_buffer(
         state.hits.rail_area = rail_area;
         render_rail(
             &state.rail,
-            &theme,
+            theme,
             rail_area,
             buf,
             &mut state.hits.rail_hits,
@@ -517,29 +520,21 @@ pub fn render_live_shell_to_buffer(
     let chrome_h = state.shell.chrome.desired_height().min(main_area.height);
     let chrome_area = Rect::new(main_area.x, main_area.y, main_area.width, chrome_h);
     state.hits.chrome_area = chrome_area;
-    ChromeBar::new(&state.shell.chrome, &theme).render(
+    ChromeBar::new(&state.shell.chrome, theme).render(
         chrome_area,
         buf,
         &mut state.hits.chrome_hits,
     );
-    state.shell.chrome_hits = state.hits.chrome_hits.clone();
 
     let mut cursor_y = main_area.y.saturating_add(chrome_h);
     let mut remaining_h = main_area.bottom().saturating_sub(cursor_y);
 
     // 3. Optional 1-row reconnect/recovery banner (ONLY on non-connected hosts or recovery ready).
-    if let Some((badge_kind, banner_text)) = state.shell.reconnect_banner()
+    if let Some((badge_kind, banner_text)) = banner
         && remaining_h >= 1
     {
         let row_area = Rect::new(main_area.x, cursor_y, main_area.width, 1);
-        paint_banner(
-            row_area,
-            badge_kind,
-            &banner_text,
-            state.shell.unicode(),
-            &theme,
-            buf,
-        );
+        paint_banner(row_area, badge_kind, &banner_text, unicode, theme, buf);
         state.hits.banner_area = Some(row_area);
         cursor_y = cursor_y.saturating_add(1);
         remaining_h = remaining_h.saturating_sub(1);
@@ -555,7 +550,7 @@ pub fn render_live_shell_to_buffer(
 
     let mut pane_cursor: Option<(u16, u16)> = None;
     if !body_area.is_empty() {
-        match state.shell.mode() {
+        match mode {
             PageViewMode::Freeform | PageViewMode::Preset => {
                 let panes = &state.panes;
                 let transcript = &mut state.transcript;
@@ -567,38 +562,31 @@ pub fn render_live_shell_to_buffer(
                 let pty_state = &mut state.pty_state;
                 let pty_shell = state.pty_shell.as_ref();
                 let bento = &mut state.shell.bento;
-                bento::render_bento_with(
-                    bento,
-                    &theme,
-                    body_area,
-                    buf,
-                    |rec, inner, th, foc, b| {
-                        let kind = panes.kind_of(&rec.id).unwrap_or(LivePaneKind::Chat);
-                        let mut live_states = LivePaneStates {
-                            transcript,
-                            composer,
-                            palette,
-                            files,
-                            approvals,
-                            sessions,
-                            pty_state,
-                            pty_shell,
-                            pty_snapshot: None,
-                        };
-                        let out = render_live_pane(kind, inner, th, foc, &mut live_states, b);
-                        if foc && out.cursor_position.is_some() {
-                            pane_cursor = out.cursor_position;
-                        }
-                    },
-                );
+                bento::render_bento_with(bento, theme, body_area, buf, |rec, inner, th, foc, b| {
+                    let kind = panes.kind_of(&rec.id).unwrap_or(LivePaneKind::Chat);
+                    let mut live_states = LivePaneStates {
+                        transcript,
+                        composer,
+                        palette,
+                        files,
+                        approvals,
+                        sessions,
+                        pty_state,
+                        pty_shell,
+                        pty_snapshot: None,
+                    };
+                    let out = render_live_pane(kind, inner, th, foc, &mut live_states, b);
+                    if foc && out.cursor_position.is_some() {
+                        pane_cursor = out.cursor_position;
+                    }
+                });
             }
             PageViewMode::Dashboard => {
-                DashboardWidget::new(&state.shell.dashboard, &theme).render(
+                DashboardWidget::new(&state.shell.dashboard, theme).render(
                     body_area,
                     buf,
                     &mut state.hits.dashboard_hits,
                 );
-                state.shell.dashboard_hits = state.hits.dashboard_hits.clone();
             }
         }
     }
@@ -615,13 +603,7 @@ pub fn render_live_shell_to_buffer(
         } else {
             area
         };
-        render_navigator(
-            nav,
-            &theme,
-            nav_surface,
-            buf,
-            &mut state.hits.navigator_hits,
-        );
+        render_navigator(nav, theme, nav_surface, buf, &mut state.hits.navigator_hits);
         overlay_cursor = state.hits.navigator_hits.cursor_pos;
     }
 
@@ -629,31 +611,30 @@ pub fn render_live_shell_to_buffer(
         let modal_rect =
             state
                 .approvals
-                .render(area, ApprovalPresentation::BlockingModal, &theme, true, buf);
+                .render(area, ApprovalPresentation::BlockingModal, theme, true, buf);
         state.hits.approval_modal_area = modal_rect;
         overlay_cursor = None;
     }
 
-    if let Some(choice) = state.new_session_choice() {
-        let modal_rect =
-            render_new_session_choice(choice, area, &theme, state.shell.unicode(), buf);
+    if let Some(choice) = state.new_session_choice.as_ref() {
+        let modal_rect = render_new_session_choice(choice, area, theme, unicode, buf);
         state.hits.new_session_modal_area = modal_rect;
         overlay_cursor = None;
     }
 
     if let Some(viewer) = state.trajectory.as_mut() {
         let now_ms = now_unix_ms();
-        let modal_rect = viewer.render(area, &theme, state.shell.unicode(), now_ms, buf);
+        let modal_rect = viewer.render(area, theme, unicode, now_ms, buf);
         state.hits.trajectory_modal_area = modal_rect;
         overlay_cursor = None;
     }
 
     if !state.toasts.is_empty() {
-        outcome.placed_toasts = state.toasts.render(body_area, &theme, buf);
+        outcome.placed_toasts = state.toasts.render(body_area, theme, buf);
     }
 
     if mode_bar_rows > 0 {
-        outcome.mode_bar_area = render_mode_bar(&state.interaction_mode, main_area, &theme, buf);
+        outcome.mode_bar_area = render_mode_bar(&state.interaction_mode, main_area, theme, buf);
         state.hits.mode_bar_area = outcome.mode_bar_area;
     }
 

@@ -575,165 +575,6 @@ pub enum ViewBlockKind {
     Rule,
 }
 
-/// A conversation message represented as bounded blocks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ViewMessage {
-    pub role: ViewRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
-    pub blocks: Vec<ViewBlock>,
-}
-
-impl ViewMessage {
-    pub fn new(
-        role: ViewRole,
-        turn_id: Option<String>,
-        blocks: Vec<ViewBlock>,
-    ) -> Result<Self, ViewModelError> {
-        let message = Self {
-            role,
-            turn_id,
-            blocks,
-        };
-        message.validate()?;
-        Ok(message)
-    }
-
-    pub fn from_markdown(
-        role: ViewRole,
-        turn_id: Option<String>,
-        text: &str,
-    ) -> Result<Self, ViewModelError> {
-        Self::new(role, turn_id, ViewBlock::from_markdown_text(text)?)
-    }
-
-    pub fn validate(&self) -> Result<(), ViewModelError> {
-        if let Some(turn_id) = &self.turn_id {
-            validate_id(turn_id, "message turn_id")?;
-        }
-        if self.blocks.is_empty() {
-            return Err(ViewModelError::Empty {
-                field: "message blocks",
-            });
-        }
-        if self.blocks.len() > MAX_VIEW_BLOCKS {
-            return Err(ViewModelError::TooLarge {
-                field: "message blocks",
-                max: MAX_VIEW_BLOCKS,
-            });
-        }
-        for block in &self.blocks {
-            block.validate()?;
-        }
-        Ok(())
-    }
-}
-
-/// Maximum bytes accepted for the inline, editable Goal field shown in the
-/// left-hand discussion group.  A Goal is a single label, not a document, so
-/// the bound is intentionally much smaller than a message body.
-pub const MAX_GOAL_EDIT_BYTES: usize = 4 * 1024;
-
-/// Bounded editing buffer for the inline Goal field of the discussion group.
-///
-/// The Goal lives beside the conversation and prompt, but it is still user
-/// input: it must be validated and bounded before it can be persisted by a
-/// domain owner.  Keeping the buffer here (rather than in the renderer) lets
-/// the TUI and a future headless host share exactly the same admission rules.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GoalEdit {
-    text: String,
-}
-
-impl GoalEdit {
-    /// Begin editing an existing Goal value.  The seed may be empty.
-    pub fn begin(initial: impl Into<String>) -> Result<Self, ViewModelError> {
-        let mut edit = Self {
-            text: String::new(),
-        };
-        edit.replace(initial.into())?;
-        Ok(edit)
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty()
-    }
-
-    /// Replace the whole buffer with validated, single-line text.
-    pub fn replace(&mut self, next: impl Into<String>) -> Result<(), ViewModelError> {
-        let next = next.into();
-        if next.len() > MAX_GOAL_EDIT_BYTES {
-            return Err(ViewModelError::TooLarge {
-                field: "goal text",
-                max: MAX_GOAL_EDIT_BYTES,
-            });
-        }
-        if next.chars().any(char::is_control) {
-            return Err(ViewModelError::ControlCharacter { field: "goal text" });
-        }
-        self.text.clear();
-        self.text.push_str(&next);
-        Ok(())
-    }
-
-    /// Append one printable character while preserving the byte bound.
-    pub fn push_char(&mut self, character: char) -> Result<(), ViewModelError> {
-        if character.is_control() {
-            return Err(ViewModelError::ControlCharacter { field: "goal text" });
-        }
-        if self.text.len().saturating_add(character.len_utf8()) > MAX_GOAL_EDIT_BYTES {
-            return Err(ViewModelError::TooLarge {
-                field: "goal text",
-                max: MAX_GOAL_EDIT_BYTES,
-            });
-        }
-        self.text.push(character);
-        Ok(())
-    }
-
-    /// Remove the final character.  Returns whether anything changed.
-    pub fn pop_char(&mut self) -> bool {
-        self.text.pop().is_some()
-    }
-
-    /// Trim and return the committed Goal, rejecting an empty value.
-    pub fn commit(&self) -> Result<String, ViewModelError> {
-        let trimmed = self.text.trim();
-        if trimmed.is_empty() {
-            return Err(ViewModelError::Empty { field: "goal text" });
-        }
-        Ok(trimmed.to_owned())
-    }
-}
-
-/// Admission mode normalized from the core protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewTurnMode {
-    StartOrSteer,
-    StartIfIdle,
-    Steer,
-}
-
-/// Reasons an input request did not reach the backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewRejection {
-    EmptyInput,
-    NotIdle,
-    NoActiveTurn,
-    ExpectedTurnMismatch,
-    ActiveTurnNotSteerable,
-    Closed,
-    Invalid,
-}
-
 /// Stream whose bounded mailbox reported dropped records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -750,10 +591,10 @@ pub enum ViewStream {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewEventKind {
     RequestAccepted {
-        mode: ViewTurnMode,
+        mode: crate::protocol::TurnMode,
     },
     RequestRejected {
-        reason: ViewRejection,
+        reason: crate::core::NotSubmittedReason,
     },
     TurnStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1033,18 +874,14 @@ impl ViewEvent {
                 request_id,
                 Some(turn_id.clone()),
                 None,
-                ViewEventKind::RequestAccepted {
-                    mode: (*mode).into(),
-                },
+                ViewEventKind::RequestAccepted { mode: *mode },
             ),
             AgentEvent::TurnRejected { reason } => Self::with_context(
                 sequence,
                 request_id,
                 None,
                 None,
-                ViewEventKind::RequestRejected {
-                    reason: (*reason).into(),
-                },
+                ViewEventKind::RequestRejected { reason: *reason },
             ),
             AgentEvent::AssistantMessage { turn_id, content } => Self::with_context(
                 sequence,
@@ -1231,28 +1068,6 @@ impl ViewEvent {
             },
         };
         Self::with_context(sequence, request_id, turn_id, block_id, event)
-    }
-}
-
-impl From<crate::protocol::TurnMode> for ViewTurnMode {
-    fn from(value: crate::protocol::TurnMode) -> Self {
-        match value {
-            crate::protocol::TurnMode::StartOrSteer => Self::StartOrSteer,
-            crate::protocol::TurnMode::StartIfIdle => Self::StartIfIdle,
-            crate::protocol::TurnMode::Steer => Self::Steer,
-        }
-    }
-}
-
-impl From<crate::core::NotSubmittedReason> for ViewRejection {
-    fn from(value: crate::core::NotSubmittedReason) -> Self {
-        match value {
-            crate::core::NotSubmittedReason::EmptyInput => Self::EmptyInput,
-            crate::core::NotSubmittedReason::NotIdle => Self::NotIdle,
-            crate::core::NotSubmittedReason::NoActiveTurn => Self::NoActiveTurn,
-            crate::core::NotSubmittedReason::ExpectedTurnMismatch => Self::ExpectedTurnMismatch,
-            crate::core::NotSubmittedReason::ActiveTurnNotSteerable => Self::ActiveTurnNotSteerable,
-        }
     }
 }
 

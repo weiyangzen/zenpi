@@ -500,6 +500,131 @@ fn is_subseq(needle: &str, haystack: &str) -> bool {
     needle.chars().all(|nc| it.any(|hc| hc == nc))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCompletionQuery {
+    pub root: std::path::PathBuf,
+    pub input: String,
+    pub prefix: String,
+    pub path: String,
+    pub raw_selection: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCompletion {
+    pub input: String,
+    pub source: String,
+    pub directory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCompletionScan {
+    Complete,
+    EntryLimit,
+    TimeLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCompletionResult {
+    pub entries: Vec<FileCompletion>,
+    pub scan: FileCompletionScan,
+    pub display_limited: bool,
+}
+
+pub fn complete_file_query(
+    q: &FileCompletionQuery,
+    cancelled: impl Fn() -> bool,
+) -> Result<FileCompletionResult, String> {
+    use std::path::{Component, Path};
+    use std::time::{Duration, Instant};
+
+    let err = |e: std::io::Error| e.to_string();
+    if q.path.len() > 4096 || q.path.chars().any(char::is_control) {
+        return Err("Invalid completion path".into());
+    }
+    let rel = Path::new(&q.path);
+    let bad = |c: Component<'_>| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    };
+    if rel.is_absolute() || rel.components().any(bad) {
+        return Err("File completion stays inside the selected project".into());
+    }
+    let (parent, needle) = q.path.rsplit_once('/').unwrap_or(("", q.path.as_str()));
+    let mut dir = q.root.clone();
+    for c in Path::new(parent).components() {
+        if let Component::Normal(part) = c {
+            dir.push(part);
+            let m = std::fs::symlink_metadata(&dir).map_err(err)?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err("Completion directory must be a real project directory".into());
+            }
+        }
+    }
+    if cancelled() {
+        return Err("File completion cancelled".into());
+    }
+    let (start, mut entries, mut scanned, mut scan) = (
+        Instant::now(),
+        Vec::new(),
+        0usize,
+        FileCompletionScan::Complete,
+    );
+    for entry in std::fs::read_dir(&dir).map_err(err)?.take(2048) {
+        if cancelled() {
+            return Err("File completion cancelled".into());
+        }
+        if start.elapsed() > Duration::from_millis(150) {
+            scan = FileCompletionScan::TimeLimit;
+            break;
+        }
+        scanned += 1;
+        let entry = entry.map_err(err)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let kind = entry.file_type().map_err(err)?;
+        if !name.starts_with(needle)
+            || name.chars().any(char::is_control)
+            || kind.is_symlink()
+            || !(kind.is_file() || kind.is_dir())
+        {
+            continue;
+        }
+        let sep = if parent.is_empty() { "" } else { "/" };
+        let path = format!(
+            "{parent}{sep}{name}{}",
+            if kind.is_dir() { "/" } else { "" }
+        );
+        let tok = if q.raw_selection {
+            path.clone()
+        } else {
+            format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+        };
+        entries.push(FileCompletion {
+            input: format!("{}{tok}", q.prefix),
+            source: q.root.join(&path).display().to_string(),
+            directory: kind.is_dir(),
+        });
+    }
+    if scan == FileCompletionScan::Complete && scanned == 2048 {
+        scan = FileCompletionScan::EntryLimit;
+    }
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.input.cmp(&b.input))
+    });
+    let display_limited = entries.len() > 128;
+    entries.truncate(128);
+    Ok(FileCompletionResult {
+        entries,
+        scan,
+        display_limited,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
