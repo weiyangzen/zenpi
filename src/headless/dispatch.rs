@@ -401,6 +401,113 @@ where
                 }
                 return Ok(());
             }
+            if let Some(cost_req) = crate::slash::cost_control(&input) {
+                let response = match cost_req {
+                    Err(msg) => StdioResponse::error_with_code(id, "cost", "command_error", msg),
+                    Ok(()) => match shared.try_lock() {
+                        Ok(agent) => {
+                            let snap = agent.snapshot();
+                            let stats =
+                                crate::trajectory::Trajectory::from_turns(agent.history(), None)
+                                    .stats;
+                            let model_id = snap.model.as_deref().unwrap_or("");
+                            let usage = crate::backend::Usage {
+                                input_tokens: stats.input_tokens,
+                                output_tokens: stats.output_tokens,
+                                total_tokens: stats.total_tokens(),
+                                cache_read_tokens: stats.cache_read_tokens,
+                                cache_write_tokens: stats.cache_write_tokens,
+                                reasoning_tokens: stats.reasoning_tokens,
+                            };
+                            let registry =
+                                crate::providers::registry::ModelRegistry::default_static();
+                            let cost_usd = [
+                                snap.backend.as_str(),
+                                "openai",
+                                "openai-codex",
+                                "anthropic",
+                                "google",
+                            ]
+                            .into_iter()
+                            .find_map(|provider| {
+                                registry
+                                    .resolve(provider, model_id)
+                                    .ok()
+                                    .and_then(|desc| desc.estimate_cost_micro_usd(&usage))
+                            })
+                            .map(|micros| micros as f64 / 1_000_000.0)
+                            .unwrap_or(0.0);
+                            StdioResponse::success(
+                                id,
+                                "cost",
+                                Some(json!({
+                                    "command": "cost",
+                                    "model": snap.model,
+                                    "input_tokens": stats.input_tokens,
+                                    "output_tokens": stats.output_tokens,
+                                    "cached_tokens": stats.cache_read_tokens,
+                                    "cost_usd": cost_usd,
+                                })),
+                            )
+                        }
+                        Err(_) => StdioResponse::error_with_code(
+                            id,
+                            "cost",
+                            "agent_busy",
+                            "cost snapshot is temporarily unavailable while the agent is busy",
+                        ),
+                    },
+                };
+                write_cached_versioned_response(output, response, request_version, replay)?;
+                return Ok(());
+            }
+            if let Some(agent_req) = crate::slash::agent_control(&input) {
+                let response = match agent_req {
+                    Err(msg) => StdioResponse::error_with_code(id, "agent", "command_error", msg),
+                    Ok(action) => match action {
+                        crate::slash::AgentControlAction::List
+                        | crate::slash::AgentControlAction::Status { .. } => {
+                            let snapshots = crate::dag::worker_snapshots();
+                            StdioResponse::success(
+                                id,
+                                "agent",
+                                Some(json!({
+                                    "command": "agent",
+                                    "workers": snapshots,
+                                    "comm_ring_bytes": crate::dag::host_comm_ring_bytes(),
+                                })),
+                            )
+                        }
+                        crate::slash::AgentControlAction::Cancel { node, reason } => {
+                            let target_id = crate::dag::worker_snapshots()
+                                .into_iter()
+                                .find(|s| s.preview.agent_id == node)
+                                .and_then(|s| s.preview.active_turn_id)
+                                .unwrap_or_else(|| format!("{node}-1"));
+                            match crate::dag::cancel_worker(&node, &target_id, reason.as_deref()) {
+                                Ok(delivered) => StdioResponse::success(
+                                    id,
+                                    "agent",
+                                    Some(
+                                        json!({ "command": "agent", "node": node, "cancelled": delivered }),
+                                    ),
+                                ),
+                                Err(err) => {
+                                    StdioResponse::error_with_code(id, "agent", "agent_error", err)
+                                }
+                            }
+                        }
+                        _ => StdioResponse::error_with_code(
+                            id,
+                            "agent",
+                            "unsupported_command",
+                            "interactive subagent control is owned by the host UI",
+                        ),
+                    },
+                };
+                write_cached_versioned_response(output, response, request_version, replay)?;
+                return Ok(());
+            }
             let parsed = match crate::slash::route_input(&input) {
                 Ok(crate::slash::InputRoute::Slash(command)) => command,
                 Ok(crate::slash::InputRoute::Prompt(_)) => {
@@ -1243,6 +1350,8 @@ where
             approval_id,
             decision,
             remember,
+            digest,
+            message,
         } => {
             let Some(approval) = approval else {
                 write_cached_versioned_response(
@@ -1258,11 +1367,32 @@ where
                 )?;
                 return Ok(());
             };
+            if let Some(expected_digest) = digest.as_deref()
+                && let Ok(summaries) = approval.pending_summaries(16)
+                && let Some(pending) = summaries.iter().find(|s| s.request_id == approval_id)
+                && pending.digest != expected_digest
+            {
+                write_cached_versioned_response(
+                    output,
+                    StdioResponse::error_with_code(
+                        id,
+                        name,
+                        "stale_approval_digest",
+                        format!(
+                            "approval digest mismatch for {approval_id}: expected {}, got {expected_digest}",
+                            pending.digest
+                        ),
+                    ),
+                    request_version,
+                    replay,
+                )?;
+                return Ok(());
+            }
             match approval.respond_with_request(crate::approval::ApprovalResponse {
                 request_id: approval_id.clone(),
                 decision,
                 remember,
-                message: None,
+                message,
             }) {
                 Ok(request) => write_cached_versioned_response(
                     output,
