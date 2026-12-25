@@ -1,11 +1,11 @@
 //! Lean max-2-row Workspace / Page+Worktree chrome bar (`herdr × zenterm`).
 //! Pure projection emitting typed [`ChromeEffect`] mutations; max 2 rows ALWAYS.
 
-use crate::directory_picker::visible_path;
 use crate::synergy::ConnectionPhase;
 use crate::synergy::bento::{PageViewMode, PresetKind};
 use crate::synergy::tokens::ColorDepth;
 use crate::tui::cells::truncate_end;
+use crate::tui::navigator::visible_path;
 use crate::tui::theme::{BadgeKind, StatusTone, TuiTheme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
@@ -82,9 +82,9 @@ impl ChromeModeBadge {
     }
     pub fn label(self) -> String {
         match self {
-            Self::Freeform => "[FREEFORM]".into(),
-            Self::Preset(k) => format!("[PRESET:{}]", k.as_str()),
-            Self::Dag => "[DAG]".into(),
+            Self::Freeform => "freeform".into(),
+            Self::Preset(k) => k.as_str().to_owned(),
+            Self::Dag => "agents".into(),
         }
     }
 }

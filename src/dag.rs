@@ -12,14 +12,15 @@
 //! rename + directory fsync), so a reader always sees a complete snapshot and a
 //! crash mid-write leaves the previous store intact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,6 +105,10 @@ pub const MAX_DAG_SPAWN_DEPTH: usize = 3;
 pub const MAX_DAG_FANOUT: usize = 8;
 /// Default interactive UI-thread cap (4 MiB) when polling `.zenpi/dag.json`.
 pub const MAX_DAG_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+/// Lazy hot LF-JSONL stdout comm ring budget per active subagent worker (2 MiB).
+pub const MAX_WORKER_COMM_RING_BYTES: usize = 2 * 1024 * 1024;
+/// Lazy aggregate hot comm ring budget across all live subagents in this host (8 MiB).
+pub const MAX_HOST_COMM_RING_BYTES: usize = 8 * 1024 * 1024;
 
 /// Whether this process should advertise the `dag_*` tools: it is a
 /// DAG-spawned worker (`ZENPI_DAG_NODE` set) or `ZENPI_DAG_TOOLS` is truthy.
@@ -876,12 +881,115 @@ pub fn current_node() -> Option<String> {
 }
 
 /// Spawned direct children held by this process, keyed by node id, with the
-/// prompt sequence used for follow-up messages.
+/// prompt sequence used for follow-up messages and the stdout tee reader thread.
 static SPAWNED: Mutex<Option<BTreeMap<String, SpawnedWorker>>> = Mutex::new(None);
+/// Lazy process-local subagent supervisor (allocated only once a worker is spawned).
+static WORKER_SUPERVISOR: Mutex<Option<crate::synergy::subagent::SubagentSupervisor>> =
+    Mutex::new(None);
+/// Lazy host-wide hot LF-JSONL stdout comm ring (`<= 2 MiB`/worker, `<= 8 MiB` total).
+static WORKER_COMM_RINGS: Mutex<Option<WorkerCommRings>> = Mutex::new(None);
+
+#[derive(Default)]
+struct WorkerCommRings {
+    rings: BTreeMap<String, VecDeque<String>>,
+    worker_bytes: BTreeMap<String, usize>,
+    total_bytes: usize,
+}
+
+impl WorkerCommRings {
+    fn push(&mut self, node: &str, line: String) -> usize {
+        let line = if line.len() > MAX_WORKER_COMM_RING_BYTES {
+            truncate_bytes(&line, MAX_WORKER_COMM_RING_BYTES).to_owned()
+        } else {
+            line
+        };
+        let add_len = line.len();
+        {
+            let ring = self.rings.entry(node.to_owned()).or_default();
+            let used = self.worker_bytes.entry(node.to_owned()).or_insert(0);
+            while used.saturating_add(add_len) > MAX_WORKER_COMM_RING_BYTES {
+                let Some(evicted) = ring.pop_front() else {
+                    break;
+                };
+                *used = used.saturating_sub(evicted.len());
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        while self.total_bytes.saturating_add(add_len) > MAX_HOST_COMM_RING_BYTES {
+            let victim = self
+                .worker_bytes
+                .iter()
+                .filter(|(_, bytes)| **bytes > 0)
+                .max_by_key(|(_, bytes)| **bytes)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            let Some(ring) = self.rings.get_mut(&victim) else {
+                break;
+            };
+            let Some(evicted) = ring.pop_front() else {
+                break;
+            };
+            if let Some(used) = self.worker_bytes.get_mut(&victim) {
+                *used = used.saturating_sub(evicted.len());
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+        }
+        let ring = self.rings.entry(node.to_owned()).or_default();
+        ring.push_back(line);
+        let used = self.worker_bytes.entry(node.to_owned()).or_insert(0);
+        *used = used.saturating_add(add_len);
+        self.total_bytes = self.total_bytes.saturating_add(add_len);
+        *used
+    }
+
+    fn recent_lines(&self, node: &str, limit: usize) -> Vec<String> {
+        let Some(ring) = self.rings.get(node) else {
+            return Vec::new();
+        };
+        let keep = limit.min(ring.len());
+        ring.iter().skip(ring.len() - keep).cloned().collect()
+    }
+
+    fn remove(&mut self, node: &str) {
+        if let Some(bytes) = self.worker_bytes.remove(node) {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+        self.rings.remove(node);
+    }
+}
 
 struct SpawnedWorker {
     child: Child,
+    pid: u32,
     sequence: u64,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// RAII teardown guard ensuring all spawned subagent process groups are cleanly
+/// shut down when an interactive host (`--solo` or `--mode tui`) exits or unwinds.
+#[derive(Debug)]
+pub struct SubagentShutdownGuard {
+    grace: Duration,
+}
+
+impl Default for SubagentShutdownGuard {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(250))
+    }
+}
+
+impl SubagentShutdownGuard {
+    pub const fn new(grace: Duration) -> Self {
+        Self { grace }
+    }
+}
+
+impl Drop for SubagentShutdownGuard {
+    fn drop(&mut self) {
+        let _ = shutdown_all_workers(self.grace);
+    }
 }
 
 /// Path to a spawned worker's LF-JSONL `stdout` log (`<session_dir>/<node>.log`).
@@ -895,10 +1003,22 @@ pub fn worker_stderr_log_path(session_dir: &Path, node: &str) -> PathBuf {
     session_dir.join(format!("{node}.stderr.log"))
 }
 
-/// Build the argv passed to a spawned headless DAG child worker under `policy`.
-/// `--auto` is ONLY emitted when `policy.allows_auto()` is explicitly true.
+/// Build the argv passed to a spawned headless DAG child worker under `policy`,
+/// propagating any process-wide `--tools` allow-list (`OC-002`) so a child can
+/// never escalate beyond its parent's tool scope.
 pub fn build_worker_args(session: &Path, policy: ChildApprovalPolicy) -> Vec<OsString> {
-    let mut args = Vec::with_capacity(8);
+    let allowlist = crate::tools::current_builtin_allowlist();
+    build_worker_args_with_tools(session, policy, allowlist.as_deref())
+}
+
+/// Explicit variant of [`build_worker_args`] taking a parent `--tools` slice.
+/// `--auto` is ONLY emitted when `policy.allows_auto()` is explicitly true.
+pub fn build_worker_args_with_tools(
+    session: &Path,
+    policy: ChildApprovalPolicy,
+    tools_allowlist: Option<&[String]>,
+) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(10);
     if policy.allows_auto() {
         args.push(OsString::from("--auto"));
     }
@@ -908,6 +1028,14 @@ pub fn build_worker_args(session: &Path, policy: ChildApprovalPolicy) -> Vec<OsS
     args.push(OsString::from("headless"));
     args.push(OsString::from("--session"));
     args.push(session.as_os_str().to_os_string());
+    if let Some(list) = tools_allowlist {
+        args.push(OsString::from("--tools"));
+        if list.is_empty() {
+            args.push(OsString::from("none"));
+        } else {
+            args.push(OsString::from(list.join(",")));
+        }
+    }
     args
 }
 
@@ -973,26 +1101,100 @@ fn spawn_worker_with_binary(
         File::create(&stderr_path).map_err(|error| format!("dag worker stderr log: {error}"))?;
     let session = session_dir.join(format!("{node}.jsonl"));
     let args = build_worker_args(&session, policy);
-    let mut child = Command::new(binary)
-        .args(&args)
+    let mut cmd = Command::new(binary);
+    cmd.args(&args)
         .env(DAG_NODE_ENV, node)
         .env(DAG_STORE_ENV, store.path())
         .env(DAG_CHILD_APPROVAL_ENV, policy.as_str())
         .stdin(Stdio::piped())
-        .stdout(Stdio::from(stdout_log))
-        .stderr(Stdio::from(stderr_log))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_log));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|error| format!("dag worker spawn: {error}"))?;
     let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+
+    if let Ok(mut rings) = WORKER_COMM_RINGS.lock()
+        && let Some(store_rings) = rings.as_mut()
+    {
+        store_rings.remove(node);
+    }
+    if let Ok(mut sup) = WORKER_SUPERVISOR.lock() {
+        let supervisor = sup.get_or_insert_with(crate::synergy::subagent::SubagentSupervisor::new);
+        supervisor.register_worker(node, Some(session.display().to_string()), now_ms());
+    }
+
+    let reader = stdout_pipe.map(|pipe| {
+        let node_name = node.to_owned();
+        std::thread::Builder::new()
+            .name(format!("zenpi-dag-{node_name}"))
+            .spawn(move || pump_worker_stdout(&node_name, pipe, stdout_log))
+            .expect("spawn dag stdout tee thread")
+    });
+
     if let Err(error) = write_prompt(&mut child, node, 1, prompt) {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_group(&mut child, pid, Duration::from_millis(50));
+        if let Some(handle) = reader {
+            let _ = handle.join();
+        }
         return Err(error);
     }
     let mut guard = SPAWNED.lock().map_err(|_| "dag spawn registry poisoned")?;
     let registry = guard.get_or_insert_with(BTreeMap::new);
-    registry.insert(node.to_owned(), SpawnedWorker { child, sequence: 1 });
+    registry.insert(
+        node.to_owned(),
+        SpawnedWorker {
+            child,
+            pid,
+            sequence: 1,
+            reader,
+        },
+    );
     Ok(u64::from(pid))
+}
+
+fn pump_worker_stdout(node: &str, pipe: std::process::ChildStdout, mut log_file: File) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let _ = log_file.write_all(line.as_bytes());
+                let _ = log_file.flush();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    ingest_worker_frame_line(node, trimmed);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Record one LF-JSONL stdout line from `node` into the bounded host comm ring
+/// (`2 MiB`/worker, `8 MiB` host aggregate) and live [`SubagentSupervisor`].
+pub fn ingest_worker_frame_line(node: &str, line: &str) {
+    let ring_bytes = if let Ok(mut rings) = WORKER_COMM_RINGS.lock() {
+        let store = rings.get_or_insert_with(WorkerCommRings::default);
+        store.push(node, line.to_owned())
+    } else {
+        0
+    };
+    if let Ok(mut sup) = WORKER_SUPERVISOR.lock() {
+        let supervisor = sup.get_or_insert_with(crate::synergy::subagent::SubagentSupervisor::new);
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            supervisor.apply_v2_frame(node, &value, now_ms());
+        }
+        supervisor.set_comm_ring_bytes(node, ring_bytes);
+    }
 }
 
 /// Worker binary for `dag_spawn`: the `ZENPI_DAG_WORKER` override when it is
@@ -1010,7 +1212,19 @@ pub fn resolve_worker_binary(override_binary: Option<&str>) -> Result<PathBuf, S
 /// Remove and reap every spawned child that has already exited, so finished
 /// workers never linger as zombies. Bounded by the registry size.
 fn reap_exited(registry: &mut BTreeMap<String, SpawnedWorker>) {
-    registry.retain(|_, worker| matches!(worker.child.try_wait(), Ok(None)));
+    let finished: Vec<String> = registry
+        .iter_mut()
+        .filter_map(|(node, worker)| {
+            matches!(worker.child.try_wait(), Ok(Some(_))).then(|| node.clone())
+        })
+        .collect();
+    for node in finished {
+        if let Some(mut worker) = registry.remove(&node)
+            && let Some(handle) = worker.reader.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Reap exited spawned workers now; returns how many are still running.
@@ -1025,23 +1239,28 @@ pub fn reap_workers() -> usize {
     registry.len()
 }
 
-fn write_prompt(child: &mut Child, node: &str, sequence: u64, prompt: &str) -> Result<(), String> {
+fn write_raw_frame(child: &mut Child, line: &str) -> Result<(), String> {
     let Some(stdin) = child.stdin.as_mut() else {
         return Err("dag worker has no stdin".into());
     };
-    let frame = json!({
-        "type": "prompt",
-        "id": format!("{node}-{sequence}"),
-        "text": prompt,
-    });
-    let mut line = serde_json::to_string(&frame).map_err(|error| error.to_string())?;
-    line.push('\n');
     stdin
         .write_all(line.as_bytes())
         .map_err(|error| format!("dag worker write: {error}"))?;
     stdin
         .flush()
         .map_err(|error| format!("dag worker flush: {error}"))
+}
+
+fn write_prompt(child: &mut Child, node: &str, sequence: u64, prompt: &str) -> Result<(), String> {
+    let frame = json!({
+        "schema_version": crate::protocol::PROTOCOL_VERSION,
+        "type": "prompt",
+        "id": format!("{node}-{sequence}"),
+        "text": prompt,
+    });
+    let mut line = serde_json::to_string(&frame).map_err(|error| error.to_string())?;
+    line.push('\n');
+    write_raw_frame(child, &line)
 }
 
 /// Deliver follow-up work to a direct child spawned by this process. Returns
@@ -1060,6 +1279,193 @@ pub fn send_to_worker(node: &str, prompt: &str) -> Result<bool, String> {
     let sequence = worker.sequence;
     write_prompt(&mut worker.child, node, sequence, prompt)?;
     Ok(true)
+}
+
+/// Send a schema-v2 approval response frame (with `digest` + optional `note`)
+/// to a live child worker's stdin pipe.
+pub fn approve_worker(
+    node: &str,
+    request_id: &str,
+    decision: crate::approval::ApprovalDecision,
+    remember: bool,
+    digest: &str,
+    note: Option<&str>,
+) -> Result<bool, String> {
+    let wire =
+        crate::synergy::bridge::build_approval_jsonl(&crate::synergy::bridge::ApprovalReply {
+            request_id: request_id.to_owned(),
+            digest: digest.to_owned(),
+            decision,
+            remember,
+            note: note.map(str::to_owned),
+        })
+        .map_err(|e| e.to_string())?;
+    let mut guard = SPAWNED.lock().map_err(|_| "dag spawn registry poisoned")?;
+    let Some(registry) = guard.as_mut() else {
+        return Ok(false);
+    };
+    reap_exited(registry);
+    let Some(worker) = registry.get_mut(node) else {
+        return Ok(false);
+    };
+    write_raw_frame(&mut worker.child, &wire)?;
+    if let Ok(mut sup) = WORKER_SUPERVISOR.lock()
+        && let Some(supervisor) = sup.as_mut()
+    {
+        let next = match decision {
+            crate::approval::ApprovalDecision::Allow => {
+                crate::synergy::agent_graph::AgentStatus::Running
+            }
+            crate::approval::ApprovalDecision::Deny => {
+                crate::synergy::agent_graph::AgentStatus::Idle
+            }
+        };
+        supervisor.clear_pending_approval(node, request_id, next, now_ms());
+    }
+    Ok(true)
+}
+
+/// Send a schema-v2 `cancel` frame to a live child worker's stdin pipe.
+pub fn cancel_worker(node: &str, target_id: &str, reason: Option<&str>) -> Result<bool, String> {
+    let mut guard = SPAWNED.lock().map_err(|_| "dag spawn registry poisoned")?;
+    let Some(registry) = guard.as_mut() else {
+        return Ok(false);
+    };
+    reap_exited(registry);
+    let Some(worker) = registry.get_mut(node) else {
+        return Ok(false);
+    };
+    worker.sequence += 1;
+    let req_id = format!("{node}-cancel-{}", worker.sequence);
+    let wire = crate::synergy::bridge::build_cancel_jsonl(&crate::synergy::bridge::CancelRequest {
+        agent_id: node.to_owned(),
+        target_id: target_id.to_owned(),
+        request_id: Some(req_id),
+        reason: reason.map(str::to_owned),
+    })
+    .map_err(|e| e.to_string())?;
+    write_raw_frame(&mut worker.child, &wire)?;
+    Ok(true)
+}
+
+/// Snapshot of all supervised subagents ordered by monotonic spawn order.
+pub fn worker_snapshots() -> Vec<crate::synergy::subagent::SubagentThreadSnapshot> {
+    let _ = reap_workers();
+    WORKER_SUPERVISOR
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|sup| sup.snapshots_ordered()))
+        .unwrap_or_default()
+}
+
+/// Mark a worker's unread stream events as seen by the operator.
+pub fn mark_worker_seen(node: &str) {
+    if let Ok(mut guard) = WORKER_SUPERVISOR.lock()
+        && let Some(sup) = guard.as_mut()
+    {
+        sup.mark_seen(node);
+    }
+}
+
+/// Return up to `limit` most recent parsed JSONL frames buffered in `node`'s hot comm ring.
+pub fn worker_recent_frames(node: &str, limit: usize) -> Vec<Value> {
+    let lines = WORKER_COMM_RINGS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|rings| rings.recent_lines(node, limit)))
+        .unwrap_or_default();
+    lines
+        .into_iter()
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .collect()
+}
+
+/// Current host-wide hot comm ring residency in bytes (`<= MAX_HOST_COMM_RING_BYTES`).
+pub fn host_comm_ring_bytes() -> usize {
+    WORKER_COMM_RINGS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|rings| rings.total_bytes))
+        .unwrap_or(0)
+}
+
+/// Current per-worker hot comm ring residency in bytes (`<= MAX_WORKER_COMM_RING_BYTES`).
+pub fn worker_comm_ring_bytes(node: &str) -> usize {
+    WORKER_COMM_RINGS
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|rings| rings.worker_bytes.get(node).copied())
+        })
+        .unwrap_or(0)
+}
+
+/// Gracefully shut down every spawned subagent worker (and its process group),
+/// waiting up to `grace` before escalating to `SIGTERM` -> `SIGKILL`, joining
+/// all stdout reader threads, and releasing comm ring memory.
+pub fn shutdown_all_workers(grace: Duration) -> usize {
+    let drained: Vec<(String, SpawnedWorker)> = SPAWNED
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .map(|map| map.into_iter().collect())
+        .unwrap_or_default();
+    let count = drained.len();
+    for (node, mut worker) in drained {
+        let frame = format!(
+            "{{\"schema_version\":{},\"type\":\"shutdown\",\"id\":\"shutdown-{node}\"}}\n",
+            crate::protocol::PROTOCOL_VERSION
+        );
+        let _ = write_raw_frame(&mut worker.child, &frame);
+        drop(worker.child.stdin.take());
+        terminate_child_group(&mut worker.child, worker.pid, grace);
+        if let Some(handle) = worker.reader.take() {
+            let _ = handle.join();
+        }
+    }
+    if let Ok(mut rings) = WORKER_COMM_RINGS.lock() {
+        *rings = None;
+    }
+    if let Ok(mut sup) = WORKER_SUPERVISOR.lock() {
+        *sup = None;
+    }
+    count
+}
+
+fn terminate_child_group(child: &mut Child, pid: u32, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as i32);
+            unsafe {
+                libc::kill(pgid, libc::SIGTERM);
+            }
+            let term_deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < term_deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn spawned_nodes() -> Vec<String> {

@@ -1,14 +1,15 @@
 # zenpi
 
 zenpi is a small Rust agent runtime derived from the useful boundaries in the
-official `pi-agent` TypeScript project. It has exactly two public modes:
+official `pi-agent` TypeScript project. It has exactly three orthogonal public modes
+on one owned Rust kernel:
 
-- **TUI** for an interactive terminal conversation.
-- **headless** for strict LF-delimited JSONL over stdin/stdout.
+- **TUI (`zenpi` / `--mode tui`)** for the full multi-project `herdr × zenterm` workbench.
+- **Solo (`zenpi --solo` / `--mode solo` / `default_mode = "solo"`)** for pure main-screen `DECSTBM` inline coding with native terminal scrollback, 1-to-many subagent switching, `/rewind`, and inter-session mail.
+- **Headless (`zenpi --mode headless`)** for strict LF-delimited JSONL v2 over stdin/stdout.
 
-Both modes use the same core, session log, backend interface, and compact
-b3ehive handoff records. There is no third `print`, `json`, `rpc`, server, or
-daemon mode.
+All three modes share the same core, session log, backend interface, and compact
+b3ehive handoff records. There is no `print`, `json`, `rpc`, server, or daemon mode.
 
 ## English
 
@@ -32,8 +33,11 @@ zenpi --help
 zenpi config import-codex --profile codex
 zenpi config doctor
 
-# Interactive terminal mode, using the imported provider.
+# Interactive multi-project workbench TUI, using the imported provider.
 zenpi --mode tui --profile codex
+
+# Minimal pi/codex-style main-screen inline mode (native scrollback + 1-to-many subagents).
+zenpi --solo --profile codex
 
 # Scriptable JSONL mode.
 printf '%s\n' '{"type":"prompt","id":"1","text":"Say hello"}' \
@@ -109,7 +113,13 @@ New in `v0.3.0`:
   - **Trajectory & KV-Cache Diagnostics (`Alt-T` / `/trajectory`)**: UI-independent per-request `RequestFingerprint` + TTFT + KV-cache verdict engine (`src/trajectory.rs`), multi-provider cache/reasoning usage parsing (OpenAI/DeepSeek/Anthropic/Gemini), headless `/trajectory` JSON summary, and 3-level v4-themed TUI viewer (`src/tui/trajectory.rs`, lazy open, `<= 4 MiB` worker cap) with zero compaction-threshold drift (`src/context.rs`).
   - **Hardened Approvals, `/new` Choice & Headless Control Sanitization**: Claude-Code numbered `1/2/3` approval choice list strictly preserving `stale_preview` hard-disable & 2-step `ConfirmRemember`, `BusyState::waiting_approval()`, safe bare `y`/`n` composer intercept, fail-closed `/new` pending-input discard modal with synchronous locked cancel, sanitized canonical `ToolProgress` control chars (PR #16), `BlueprintGate` 24 h ceiling alignment (PR #17), ephemeral status toast surfacing (PR #14), and 4 MiB-bounded `.zenpi/dag.json` Dashboard sync.
 
-Quality gates: `G-RUST` (fmt, clippy `-D warnings` for default and `--all-features`, `cargo test`), `tests/tui_synergy_golden.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, and `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`). `python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless
+- **v5 Full Occam Teardown, `--solo`, 3-Tier Memory/Blob Offload & `pi`-Parity GPT/Codex (`blueprints/ZENPI_V5_REFACTOR_SPEC.md`)**:
+  - **Minimal Main-Screen `zenpi --solo` (`src/tui/solo/`, `src/tui/{inline_term,stream_commit}.rs`)**: fail-closed TTY check before auth/journal creation, zero alternate screen or mouse capture (`DECSTBM` + CSI `?2026` + OSC 133), 0-row agent strip when single-agent, live v2 `SubagentSupervisor` 1-to-many thread switcher (`Alt+←/→`, `/agent`), `Esc Esc` / `/rewind`, `/cost`, and 1-stat/s `<session>.jsonl.mailbox` peer mail notifications; configurable via `default_mode = "tui" | "solo"` in `~/.zenpi/config.toml`.
+  - **3-Tier Memory & Multimodal Disk Offload (`src/session.rs`, `src/protocols/blob_store.rs`, `src/backend/transport.rs`)**: preserves `<= 5.50 MiB` idle fleet RSS (`G-LOAD(2000)`) via lazy `0 B` buffers while scaling active own-session async queues (`4 MiB`), streaming `SessionMailbox` (`32 MiB`, `1,024` msgs), subagent comm rings (`2 MiB`/worker, `8 MiB` host), and content-addressed `0600` `MediaBlobStore` spill (`> 256 KiB` media / `> 64 KiB` peer mail, `64 KiB` chunked base64 upload keeping `20 MiB` multimodal peak RAM delta `<= 12 MiB` and `240 MiB` single-pass journal open `<= 340 MiB` RSS).
+  - **First-Class `pi`-Parity GPT / OpenAI / Codex Responses (`src/protocols/responses.rs`, `src/providers/registry.rs`, `tests/gpt_responses_parity.rs`)**: multi-turn `reasoning.encrypted_content` continuity (`store: false`, scope-bound `history_digest` + cross-model stripping), Codex `response.done` & forward-compatible output items, non-empty Codex `instructions`, `64`-char `prompt_cache_key` clamp, multimodal tool-result `input_image`, static `gpt-5.4` (`1.05M` OpenAI / `272k` Codex) + dated-snapshot inheritance + USD pricing, `usage_limit_reached` parsing, and retryable `StreamTransient` handling.
+  - **`K0 = 0%` Visual Anti-Slop & Teardown**: theme-native `RenderStyleSheet` (unified diff/lexical syntax tinting + CJK-aware GFM tables, zero ANSI 8-color or `retint_spans`), zero raw JSON dumps in chat (`src/slash/format.rs`), `K3` approval headers with `K1` IDs under `v`, sequential approval auto-focus, atomic B1/B2 deleted-workspace fallback, live `HeadlessAgentBridge` wiring, `17` direct normal dependencies, and retired legacy modules deleted (`folder_source.rs`, `directory_picker.rs`, `Zone`/`ZoneModels`).
+
+Quality gates: `G-RUST` (fmt, clippy `-D warnings` for default and `--all-features`, `cargo test`), `tests/gpt_responses_parity.rs`, `tests/session_fast_open.rs`, `tests/tui_solo.rs`, `tests/tui_synergy_golden.rs`, `tests/ssh_disconnect_recovery.rs`, `tests/synergy_interop.rs`, `bench_runtime.py --near-cap`, and `G-LOAD(2000)`. `python3 tools/load_agents.py --agents 2000` runs 2000 concurrent headless
 agents against a scripted provider; the measured report is
 `Docs/quality/load/g-load-2000.json` (idle RSS p99 5.8 MiB, all-waiting CPU
 0.22 cores, per-round overhead p99 50 ms on one 20-core Mac). Android pairing

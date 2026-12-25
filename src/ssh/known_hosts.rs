@@ -79,28 +79,26 @@ impl KnownHostEntry {
 
     pub fn matches_host(&self, host: &str, port: u16) -> bool {
         let token = format_host_token(host, port);
-        let mut positive_hit = false;
-        let mut saw_positive = false;
+        let (mut positive_hit, mut saw_positive) = (false, false);
         for pattern in &self.patterns {
             match pattern {
-                HostPattern::Plain { pattern, negated } => {
-                    let hit = wildcard_match(pattern, &token, true);
-                    if *negated {
-                        if hit {
-                            return false;
-                        }
-                    } else {
-                        saw_positive = true;
-                        if hit {
-                            positive_hit = true;
-                        }
-                    }
+                HostPattern::Plain {
+                    pattern,
+                    negated: true,
+                } if wildcard_match(pattern, &token, true) => {
+                    return false;
+                }
+                HostPattern::Plain { negated: true, .. } => {}
+                HostPattern::Plain {
+                    pattern,
+                    negated: false,
+                } => {
+                    saw_positive = true;
+                    positive_hit |= wildcard_match(pattern, &token, true);
                 }
                 HostPattern::Hashed { salt, hash } => {
                     saw_positive = true;
-                    if hashed_host_matches(salt, hash, &token) {
-                        positive_hit = true;
-                    }
+                    positive_hit |= hashed_host_matches(salt, hash, &token);
                 }
             }
         }
@@ -124,19 +122,6 @@ pub enum HostKeyVerification {
     Revoked(HostKeyChallenge),
 }
 
-impl HostKeyVerification {
-    pub fn is_verified(&self) -> bool {
-        matches!(self, Self::Verified { .. })
-    }
-
-    pub fn challenge(&self) -> Option<&HostKeyChallenge> {
-        match self {
-            Self::Verified { .. } => None,
-            Self::Unknown(c) | Self::Mismatch(c) | Self::Revoked(c) => Some(c),
-        }
-    }
-}
-
 /// Format a host and port into OpenSSH canonical `known_hosts` host notation.
 pub fn format_host_token(host: &str, port: u16) -> String {
     let lower = host.to_ascii_lowercase();
@@ -153,6 +138,20 @@ pub fn sha256_fingerprint(key_blob: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
 }
 
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> KnownHostsError + '_ {
+    move |source| KnownHostsError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn malformed(line: usize, reason: impl Into<String>) -> KnownHostsError {
+    KnownHostsError::MalformedEntry {
+        line,
+        reason: reason.into(),
+    }
+}
+
 /// Parse an OpenSSH `known_hosts` document strictly without bypassing markers or hashes.
 pub fn parse_known_hosts(content: &str) -> Result<KnownHostsFile, KnownHostsError> {
     let mut entries = Vec::new();
@@ -165,27 +164,18 @@ pub fn parse_known_hosts(content: &str) -> Result<KnownHostsFile, KnownHostsErro
             continue;
         }
         let mut fields = line.split_whitespace();
-        let first = match fields.next() {
-            Some(f) => f,
-            None => continue,
+        let Some(first) = fields.next() else {
+            continue;
         };
         let (marker, hosts_field) = if first.starts_with('@') {
             let marker = match first {
                 "@revoked" => KnownHostMarker::Revoked,
                 "@cert-authority" => KnownHostMarker::CertAuthority,
-                other => {
-                    return Err(KnownHostsError::MalformedEntry {
-                        line: line_no,
-                        reason: format!("unknown marker `{other}`"),
-                    });
-                }
+                other => return Err(malformed(line_no, format!("unknown marker `{other}`"))),
             };
             let hosts = fields
                 .next()
-                .ok_or_else(|| KnownHostsError::MalformedEntry {
-                    line: line_no,
-                    reason: "missing hosts field after marker".to_owned(),
-                })?;
+                .ok_or_else(|| malformed(line_no, "missing hosts field after marker"))?;
             (marker, hosts)
         } else {
             (KnownHostMarker::None, first)
@@ -193,43 +183,24 @@ pub fn parse_known_hosts(content: &str) -> Result<KnownHostsFile, KnownHostsErro
 
         let key_type = fields
             .next()
-            .ok_or_else(|| KnownHostsError::MalformedEntry {
-                line: line_no,
-                reason: "missing key type".to_owned(),
-            })?
+            .ok_or_else(|| malformed(line_no, "missing key type"))?
             .to_owned();
         let key_b64 = fields
             .next()
-            .ok_or_else(|| KnownHostsError::MalformedEntry {
-                line: line_no,
-                reason: "missing base64 key blob".to_owned(),
-            })?;
+            .ok_or_else(|| malformed(line_no, "missing base64 key blob"))?;
         let key_blob = STANDARD
             .decode(key_b64)
-            .map_err(|err| KnownHostsError::MalformedEntry {
-                line: line_no,
-                reason: format!("invalid base64 key blob: {err}"),
-            })?;
+            .map_err(|err| malformed(line_no, format!("invalid base64 key blob: {err}")))?;
         if key_blob.is_empty() {
-            return Err(KnownHostsError::MalformedEntry {
-                line: line_no,
-                reason: "empty key blob".to_owned(),
-            });
+            return Err(malformed(line_no, "empty key blob"));
         }
 
         let patterns = parse_host_patterns(hosts_field, line_no)?;
-        if patterns
+        has_hashed_entries |= patterns
             .iter()
-            .any(|p| matches!(p, HostPattern::Hashed { .. }))
-        {
-            has_hashed_entries = true;
-        }
+            .any(|p| matches!(p, HostPattern::Hashed { .. }));
         let rest: Vec<&str> = fields.collect();
-        let raw_comment = if rest.is_empty() {
-            None
-        } else {
-            Some(rest.join(" "))
-        };
+        let raw_comment = (!rest.is_empty()).then(|| rest.join(" "));
         let fingerprint_sha256 = sha256_fingerprint(&key_blob);
 
         entries.push(KnownHostEntry {
@@ -250,11 +221,6 @@ pub fn parse_known_hosts(content: &str) -> Result<KnownHostsFile, KnownHostsErro
 }
 
 /// Fail-closed verification of a presented SSH host key against `known_hosts_path`.
-///
-/// - Exact match -> [`HostKeyVerification::Verified`]
-/// - Missing entry -> [`HostKeyVerification::Unknown`] (`is_mismatch: false`, never auto-trust)
-/// - `@revoked` -> [`HostKeyVerification::Revoked`] (`is_mismatch: true`)
-/// - Mismatched key or downgraded key type -> [`HostKeyVerification::Mismatch`] (`is_mismatch: true`)
 pub fn verify_host_key(
     known_hosts_path: &Path,
     host: &str,
@@ -264,16 +230,19 @@ pub fn verify_host_key(
 ) -> Result<HostKeyVerification, KnownHostsError> {
     validate_key_inputs(host, port, key_type, key_blob)?;
     ensure_not_symlink(known_hosts_path)?;
+    let fp = sha256_fingerprint(key_blob);
+
+    let challenge = |prev: Option<String>, is_mismatch: bool| HostKeyChallenge {
+        host: host.to_owned(),
+        port,
+        key_type: key_type.to_owned(),
+        fingerprint_sha256: fp.clone(),
+        previous_fingerprint: prev,
+        is_mismatch,
+    };
 
     let Some(bytes) = read_bounded_known_hosts(known_hosts_path)? else {
-        return Ok(HostKeyVerification::Unknown(HostKeyChallenge {
-            host: host.to_owned(),
-            port,
-            key_type: key_type.to_owned(),
-            fingerprint_sha256: sha256_fingerprint(key_blob),
-            previous_fingerprint: None,
-            is_mismatch: false,
-        }));
+        return Ok(HostKeyVerification::Unknown(challenge(None, false)));
     };
     let content = String::from_utf8(bytes).map_err(|err| {
         KnownHostsError::InvalidInput(format!(
@@ -281,77 +250,42 @@ pub fn verify_host_key(
             known_hosts_path.display()
         ))
     })?;
-
     let parsed = parse_known_hosts(&content)?;
-    let fp = sha256_fingerprint(key_blob);
 
-    let mut matched_exact = false;
-    let mut previous_same_type: Option<String> = None;
-    let mut previous_any_type: Option<String> = None;
-
-    for entry in &parsed.entries {
-        if !entry.matches_host(host, port) {
-            continue;
-        }
+    let (mut matched_exact, mut previous_same_type, mut previous_any_type) = (false, None, None);
+    for entry in parsed.entries.iter().filter(|e| e.matches_host(host, port)) {
         match entry.marker {
-            KnownHostMarker::Revoked => {
-                if entry.key_blob == key_blob {
-                    return Ok(HostKeyVerification::Revoked(HostKeyChallenge {
-                        host: host.to_owned(),
-                        port,
-                        key_type: key_type.to_owned(),
-                        fingerprint_sha256: fp,
-                        previous_fingerprint: Some(entry.fingerprint_sha256.clone()),
-                        is_mismatch: true,
-                    }));
-                }
+            KnownHostMarker::Revoked if entry.key_blob == key_blob => {
+                return Ok(HostKeyVerification::Revoked(challenge(
+                    Some(entry.fingerprint_sha256.clone()),
+                    true,
+                )));
             }
-            KnownHostMarker::CertAuthority => {
-                // Parsed honestly; never silently treat a CA line as a raw host key match.
+            KnownHostMarker::Revoked | KnownHostMarker::CertAuthority => {}
+            KnownHostMarker::None if entry.key_type == key_type && entry.key_blob == key_blob => {
+                matched_exact = true;
+            }
+            KnownHostMarker::None if entry.key_type == key_type => {
+                previous_same_type.get_or_insert_with(|| entry.fingerprint_sha256.clone());
             }
             KnownHostMarker::None => {
-                if entry.key_type == key_type {
-                    if entry.key_blob == key_blob {
-                        matched_exact = true;
-                    } else if previous_same_type.is_none() {
-                        previous_same_type = Some(entry.fingerprint_sha256.clone());
-                    }
-                } else if previous_any_type.is_none() {
-                    previous_any_type = Some(entry.fingerprint_sha256.clone());
-                }
+                previous_any_type.get_or_insert_with(|| entry.fingerprint_sha256.clone());
             }
         }
     }
 
     if matched_exact {
-        return Ok(HostKeyVerification::Verified {
+        Ok(HostKeyVerification::Verified {
             fingerprint_sha256: fp,
-        });
+        })
+    } else if let Some(prev) = previous_same_type.or(previous_any_type) {
+        Ok(HostKeyVerification::Mismatch(challenge(Some(prev), true)))
+    } else {
+        Ok(HostKeyVerification::Unknown(challenge(None, false)))
     }
-    if let Some(prev) = previous_same_type.or(previous_any_type) {
-        return Ok(HostKeyVerification::Mismatch(HostKeyChallenge {
-            host: host.to_owned(),
-            port,
-            key_type: key_type.to_owned(),
-            fingerprint_sha256: fp,
-            previous_fingerprint: Some(prev),
-            is_mismatch: true,
-        }));
-    }
-
-    Ok(HostKeyVerification::Unknown(HostKeyChallenge {
-        host: host.to_owned(),
-        port,
-        key_type: key_type.to_owned(),
-        fingerprint_sha256: fp,
-        previous_fingerprint: None,
-        is_mismatch: false,
-    }))
 }
 
-/// Atomically persist a TOFU-verified host key to `known_hosts_path` using a
-/// `0600` temp file, `fsync`, atomic `rename`, and parent directory `fsync`.
-/// Refuses symlinks and refuses to overwrite conflicting or `@revoked` entries.
+/// Atomically persist a TOFU host key (`0600`, `fsync`, atomic `rename`, dir `fsync`).
 pub fn record_tofu_entry(
     known_hosts_path: &Path,
     host: &str,
@@ -361,7 +295,6 @@ pub fn record_tofu_entry(
 ) -> Result<String, KnownHostsError> {
     validate_key_inputs(host, port, key_type, key_blob)?;
     ensure_not_symlink(known_hosts_path)?;
-
     let parent = known_hosts_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -389,7 +322,6 @@ pub fn record_tofu_entry(
         STANDARD.encode(key_blob)
     );
     content.extend_from_slice(line.as_bytes());
-
     atomic_write_private(known_hosts_path, parent, &content)?;
     Ok(sha256_fingerprint(key_blob))
 }
@@ -400,31 +332,24 @@ fn validate_key_inputs(
     key_type: &str,
     key_blob: &[u8],
 ) -> Result<(), KnownHostsError> {
-    validate_host(host).map_err(KnownHostsError::InvalidInput)?;
-    if host.contains(',') || host.starts_with('@') || host.starts_with('|') {
-        return Err(KnownHostsError::InvalidInput(format!(
-            "host `{host}` contains known_hosts delimiter"
-        )));
+    let inv = KnownHostsError::InvalidInput;
+    validate_host(host).map_err(inv)?;
+    if host.contains(',') || host.starts_with(['@', '|']) {
+        return Err(inv(format!("host `{host}` contains known_hosts delimiter")));
     }
     if port == 0 {
-        return Err(KnownHostsError::InvalidInput(
-            "port must be between 1 and 65535".to_owned(),
-        ));
+        return Err(inv("port must be between 1 and 65535".to_owned()));
     }
-    if key_type.is_empty()
+    let bad_type = key_type.is_empty()
         || key_type.len() > 128
         || !key_type
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+'))
-    {
-        return Err(KnownHostsError::InvalidInput(format!(
-            "invalid SSH key type `{key_type}`"
-        )));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+'));
+    if bad_type {
+        return Err(inv(format!("invalid SSH key type `{key_type}`")));
     }
     if key_blob.is_empty() {
-        return Err(KnownHostsError::InvalidInput(
-            "empty SSH key blob".to_owned(),
-        ));
+        return Err(inv("empty SSH key blob".to_owned()));
     }
     Ok(())
 }
@@ -433,56 +358,29 @@ fn parse_host_patterns(field: &str, line: usize) -> Result<Vec<HostPattern>, Kno
     let mut patterns = Vec::new();
     for raw in field.split(',') {
         if raw.is_empty() {
-            return Err(KnownHostsError::MalformedEntry {
-                line,
-                reason: "empty host pattern".to_owned(),
-            });
+            return Err(malformed(line, "empty host pattern"));
         }
         if raw.starts_with('|') {
-            let mut parts = raw.split('|');
-            let _empty = parts.next();
-            let version = parts.next().unwrap_or_default();
-            let salt_b64 = parts.next();
-            let hash_b64 = parts.next();
-            if version != "1" || parts.next().is_some() {
-                return Err(KnownHostsError::UnsupportedHashedEntry {
-                    line,
-                    marker: raw.to_owned(),
-                });
-            }
-            let (Some(salt_b64), Some(hash_b64)) = (salt_b64, hash_b64) else {
+            let parts: Vec<&str> = raw.split('|').collect();
+            let &["", "1", salt_b64, hash_b64] = parts.as_slice() else {
                 return Err(KnownHostsError::UnsupportedHashedEntry {
                     line,
                     marker: raw.to_owned(),
                 });
             };
-            let salt =
-                STANDARD
-                    .decode(salt_b64)
-                    .map_err(|err| KnownHostsError::MalformedEntry {
-                        line,
-                        reason: format!("invalid hashed host salt: {err}"),
-                    })?;
-            let hash =
-                STANDARD
-                    .decode(hash_b64)
-                    .map_err(|err| KnownHostsError::MalformedEntry {
-                        line,
-                        reason: format!("invalid hashed host digest: {err}"),
-                    })?;
+            let salt = STANDARD
+                .decode(salt_b64)
+                .map_err(|err| malformed(line, format!("invalid hashed host salt: {err}")))?;
+            let hash = STANDARD
+                .decode(hash_b64)
+                .map_err(|err| malformed(line, format!("invalid hashed host digest: {err}")))?;
             if salt.is_empty() || hash.len() != 20 {
-                return Err(KnownHostsError::MalformedEntry {
-                    line,
-                    reason: "invalid HMAC-SHA1 salt/hash length".to_owned(),
-                });
+                return Err(malformed(line, "invalid HMAC-SHA1 salt/hash length"));
             }
             patterns.push(HostPattern::Hashed { salt, hash });
         } else if let Some(neg) = raw.strip_prefix('!') {
             if neg.is_empty() {
-                return Err(KnownHostsError::MalformedEntry {
-                    line,
-                    reason: "empty negated host pattern".to_owned(),
-                });
+                return Err(malformed(line, "empty negated host pattern"));
             }
             patterns.push(HostPattern::Plain {
                 pattern: neg.to_owned(),
@@ -511,32 +409,21 @@ fn ensure_not_symlink(path: &Path) -> Result<(), KnownHostsError> {
         }
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(KnownHostsError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(source) => Err(io_err(path)(source)),
     }
 }
 
-fn read_bounded_known_hosts(path: &Path) -> Result<Option<Vec<u8>>, KnownHostsError> {
+pub(crate) fn read_bounded_known_hosts(path: &Path) -> Result<Option<Vec<u8>>, KnownHostsError> {
     ensure_not_symlink(path)?;
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(KnownHostsError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+        Err(source) => return Err(io_err(path)(source)),
     };
     let mut bytes = Vec::new();
     file.take((MAX_KNOWN_HOSTS_BYTES as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|source| KnownHostsError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        .map_err(io_err(path))?;
     if bytes.len() > MAX_KNOWN_HOSTS_BYTES {
         return Err(KnownHostsError::InvalidInput(format!(
             "known_hosts `{}` exceeds {MAX_KNOWN_HOSTS_BYTES} byte limit",
@@ -557,13 +444,10 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), KnownHostsError> {
                         return Err(KnownHostsError::SymlinkRefused(parent.to_path_buf()));
                     }
                     if !meta.is_dir() {
-                        return Err(KnownHostsError::Io {
-                            path: parent.to_path_buf(),
-                            source: io::Error::new(
-                                io::ErrorKind::NotADirectory,
-                                "known_hosts parent is not a directory",
-                            ),
-                        });
+                        return Err(io_err(parent)(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "known_hosts parent is not a directory",
+                        )));
                     }
                 }
                 break;
@@ -575,12 +459,7 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), KnownHostsError> {
                     _ => break,
                 }
             }
-            Err(source) => {
-                return Err(KnownHostsError::Io {
-                    path: cur.to_path_buf(),
-                    source,
-                });
-            }
+            Err(source) => return Err(io_err(cur)(source)),
         }
     }
 
@@ -595,9 +474,7 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), KnownHostsError> {
         let created = match builder.create(&dir) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(source) => {
-                return Err(KnownHostsError::Io { path: dir, source });
-            }
+            Err(source) => return Err(io_err(&dir)(source)),
         };
         #[cfg(unix)]
         verify_known_hosts_dir(&dir, created)?;
@@ -613,18 +490,15 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<(), KnownHostsError> {
 #[cfg(unix)]
 fn verify_known_hosts_dir(dir: &Path, enforce_private: bool) -> Result<(), KnownHostsError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = fs::symlink_metadata(dir).map_err(|source| KnownHostsError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
+    let mut meta = fs::symlink_metadata(dir).map_err(io_err(dir))?;
     if meta.file_type().is_symlink() {
         return Err(KnownHostsError::SymlinkRefused(dir.to_path_buf()));
     }
     if !meta.is_dir() {
-        return Err(KnownHostsError::Io {
-            path: dir.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::NotADirectory, "expected directory"),
-        });
+        return Err(io_err(dir)(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "expected directory",
+        )));
     }
     let expected_uid = crate::pty_shell::current_euid();
     if meta.uid() != expected_uid {
@@ -637,32 +511,19 @@ fn verify_known_hosts_dir(dir: &Path, enforce_private: bool) -> Result<(), Known
     if enforce_private {
         let mut perms = meta.permissions();
         perms.set_mode(0o700);
-        fs::set_permissions(dir, perms).map_err(|source| KnownHostsError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let refreshed = fs::symlink_metadata(dir).map_err(|source| KnownHostsError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        if refreshed.file_type().is_symlink() {
+        fs::set_permissions(dir, perms).map_err(io_err(dir))?;
+        meta = fs::symlink_metadata(dir).map_err(io_err(dir))?;
+        if meta.file_type().is_symlink() {
             return Err(KnownHostsError::SymlinkRefused(dir.to_path_buf()));
         }
-        let mode = refreshed.mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(KnownHostsError::InvalidInput(format!(
-                "insecure permissions {mode:#o} on newly created known_hosts directory `{}`",
-                dir.display()
-            )));
-        }
-    } else {
-        let mode = meta.mode() & 0o777;
-        if mode & 0o022 != 0 {
-            return Err(KnownHostsError::InvalidInput(format!(
-                "insecure writable permissions {mode:#o} on known_hosts directory `{}`",
-                dir.display()
-            )));
-        }
+    }
+    let mode = meta.mode() & 0o777;
+    let bad_mask = if enforce_private { 0o077 } else { 0o022 };
+    if mode & bad_mask != 0 {
+        return Err(KnownHostsError::InvalidInput(format!(
+            "insecure permissions {mode:#o} on known_hosts directory `{}`",
+            dir.display()
+        )));
     }
     Ok(())
 }
@@ -686,12 +547,7 @@ fn atomic_write_private(target: &Path, parent: &Path, bytes: &[u8]) -> Result<()
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(KnownHostsError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
+            Err(source) => return Err(io_err(&candidate)(source)),
         }
     };
 
@@ -704,18 +560,9 @@ fn atomic_write_private(target: &Path, parent: &Path, bytes: &[u8]) -> Result<()
         });
     if let Err(source) = write_res {
         let _ = fs::remove_file(&temp_path);
-        return Err(KnownHostsError::Io {
-            path: target.to_path_buf(),
-            source,
-        });
+        return Err(io_err(target)(source));
     }
-    let dir = File::open(parent).map_err(|source| KnownHostsError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    dir.sync_all().map_err(|source| KnownHostsError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_err(parent))
 }

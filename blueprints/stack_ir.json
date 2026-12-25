@@ -4,25 +4,25 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "44eec2af043737f1f4123726bd373b3a1afa3897aa2a18efb979b5959bca4b73"
+      "sha256": "22b7854bf8e6cdf6a9931fc4534342ca1d96ed4b21de4e10425f4a014266c3bd"
     },
     {
       "blueprint_id": "zpo",
       "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
       "role": "leaf",
-      "sha256": "bc8df2098222bccb05aa4874eef9e240f52ef7b23b033c22f96bd45f54d96a75"
+      "sha256": "8e24091d5534bd713654f5ad67e3c232c4fa73f95b0c2b4c66ffb8813d9ebc6c"
     },
     {
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "5dd776aa92c95499024f26fa7d3cde38d979ddc47c0fbd4ff63c7f8c2a663911"
+      "sha256": "fed0d0ee550530448385b35be786dc8ccd660ea290e10a9a9deca6241f642556"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "f342cd1b191114488fc4bcfc97e7f90d198d593726ba2797e0d87bd43025b6c9"
+      "sha256": "7a257966ecc5c73957c8a2e12259e0afbcc7944cdff33fffffe2b3687aab41a6"
     }
   ],
   "budget_enforcement": "empirical",
@@ -130,6 +130,11 @@
     },
     {
       "from": "zpm#ZPM-007",
+      "kind": "local",
+      "to": "zpm#ZPM-009"
+    },
+    {
+      "from": "zpm#ZPM-007",
       "kind": "cross",
       "to": "zpp#ZPP-008"
     },
@@ -137,6 +142,36 @@
       "from": "zpm#ZPM-007",
       "kind": "cross",
       "to": "zpt#ZPT-010"
+    },
+    {
+      "from": "zpm#ZPM-008",
+      "kind": "local",
+      "to": "zpm#ZPM-010"
+    },
+    {
+      "from": "zpm#ZPM-009",
+      "kind": "local",
+      "to": "zpm#ZPM-010"
+    },
+    {
+      "from": "zpm#ZPM-009",
+      "kind": "cross",
+      "to": "zpo#ZPO-005"
+    },
+    {
+      "from": "zpm#ZPM-009",
+      "kind": "cross",
+      "to": "zpp#ZPP-009"
+    },
+    {
+      "from": "zpm#ZPM-009",
+      "kind": "cross",
+      "to": "zpt#ZPT-011"
+    },
+    {
+      "from": "zpm#ZPM-009",
+      "kind": "cross",
+      "to": "zpt#ZPT-012"
     },
     {
       "from": "zpo#ZPO-001",
@@ -162,6 +197,16 @@
       "from": "zpo#ZPO-004",
       "kind": "cross",
       "to": "zpm#ZPM-005"
+    },
+    {
+      "from": "zpo#ZPO-004",
+      "kind": "local",
+      "to": "zpo#ZPO-005"
+    },
+    {
+      "from": "zpo#ZPO-005",
+      "kind": "cross",
+      "to": "zpm#ZPM-010"
     },
     {
       "from": "zpp#ZPP-001",
@@ -345,8 +390,68 @@
     },
     {
       "from": "zpp#ZPP-008",
+      "kind": "local",
+      "to": "zpp#ZPP-009"
+    },
+    {
+      "from": "zpp#ZPP-008",
       "kind": "cross",
       "to": "zpt#ZPT-010"
+    },
+    {
+      "from": "zpp#ZPP-009",
+      "kind": "cross",
+      "to": "zpo#ZPO-005"
+    },
+    {
+      "from": "zpp#ZPP-009",
+      "kind": "local",
+      "to": "zpp#ZPP-010"
+    },
+    {
+      "from": "zpp#ZPP-009",
+      "kind": "cross",
+      "to": "zpt#ZPT-011"
+    },
+    {
+      "from": "zpp#ZPP-010",
+      "kind": "local",
+      "to": "zpp#ZPP-011"
+    },
+    {
+      "from": "zpp#ZPP-010",
+      "kind": "local",
+      "to": "zpp#ZPP-013"
+    },
+    {
+      "from": "zpp#ZPP-011",
+      "kind": "local",
+      "to": "zpp#ZPP-012"
+    },
+    {
+      "from": "zpp#ZPP-012",
+      "kind": "cross",
+      "to": "zpm#ZPM-010"
+    },
+    {
+      "from": "zpp#ZPP-012",
+      "kind": "cross",
+      "to": "zpt#ZPT-012"
+    },
+    {
+      "from": "zpp#ZPP-012",
+      "kind": "cross",
+      "to": "zpt#ZPT-013"
+    },
+    {
+      "from": "zpp#ZPP-013",
+      "kind": "cross",
+      "to": "zpm#ZPM-010"
+    },
+    {
+      "from": "zpp#ZPP-013",
+      "kind": "local",
+      "to": "zpp#ZPP-012"
     },
     {
       "from": "zpt#ZPT-001",
@@ -427,6 +532,26 @@
       "from": "zpt#ZPT-010",
       "kind": "cross",
       "to": "zpm#ZPM-008"
+    },
+    {
+      "from": "zpt#ZPT-010",
+      "kind": "local",
+      "to": "zpt#ZPT-011"
+    },
+    {
+      "from": "zpt#ZPT-011",
+      "kind": "local",
+      "to": "zpt#ZPT-012"
+    },
+    {
+      "from": "zpt#ZPT-012",
+      "kind": "local",
+      "to": "zpt#ZPT-013"
+    },
+    {
+      "from": "zpt#ZPT-013",
+      "kind": "cross",
+      "to": "zpm#ZPM-010"
     }
   ],
   "layers": [
@@ -698,6 +823,120 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpm",
+      "budget_loc": 1400,
+      "capabilities": [],
+      "est_loc": 780,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-009",
+      "layer": "L0",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V5_REFACTOR_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "Docs",
+          "learn",
+          "pi-codex-solo"
+        ],
+        [
+          "Docs",
+          "learn",
+          "v5-full-audit"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v5_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 1800,
+      "capabilities": [],
+      "est_loc": 960,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-010",
+      "layer": "L4",
+      "owned_paths": [
+        [
+          "Cargo.toml"
+        ],
+        [
+          "Cargo.lock"
+        ],
+        [
+          "tools",
+          "bench_runtime.py"
+        ],
+        [
+          "Docs",
+          "quality",
+          "runtime-budget-v2.md"
+        ],
+        [
+          "src",
+          "lib.rs"
+        ],
+        [
+          "src",
+          "view_model.rs"
+        ],
+        [
+          "src",
+          "config.rs"
+        ],
+        [
+          "src",
+          "core"
+        ],
+        [
+          "src",
+          "folder_source.rs"
+        ],
+        [
+          "src",
+          "directory_picker.rs"
+        ],
+        [
+          "tests",
+          "config.rs"
+        ],
+        [
+          "tests",
+          "tui_directory_picker.rs"
+        ],
+        [
+          "tests",
+          "mode_boundary.rs"
+        ],
+        [
+          "README.md"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v5_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpo",
       "budget_loc": 2600,
       "capabilities": [
@@ -857,6 +1096,38 @@
           "verify",
           "gates",
           "gate_zpo_v4_ssh_recovery.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpo",
+      "budget_loc": 1800,
+      "capabilities": [
+        "v5-occam-teardown",
+        "ssh-disconnect-recovery"
+      ],
+      "est_loc": 1050,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPO-005",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "ssh"
+        ],
+        [
+          "tests",
+          "ssh_unit_relocated.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpo_v5_ssh_slim.sh"
         ]
       ],
       "role": "leaf",
@@ -1277,6 +1548,354 @@
           "verify",
           "gates",
           "gate_zpp_v4_pr_core.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 3500,
+      "capabilities": [
+        "v5-occam-teardown",
+        "pi-core-parity"
+      ],
+      "est_loc": 2450,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-009",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "lib.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "durable.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bento",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bento",
+          "tests.rs"
+        ],
+        [
+          "src",
+          "resources.rs"
+        ],
+        [
+          "src",
+          "remote",
+          "subscription.rs"
+        ],
+        [
+          "src",
+          "governance.rs"
+        ],
+        [
+          "src",
+          "b3.rs"
+        ],
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "backend",
+          "explicit_tests.rs"
+        ],
+        [
+          "tests",
+          "backend_explicit.rs"
+        ],
+        [
+          "tests",
+          "bento_unit.rs"
+        ],
+        [
+          "tests",
+          "durable_unit.rs"
+        ],
+        [
+          "tests",
+          "resources.rs"
+        ],
+        [
+          "tests",
+          "b3.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v5_prune.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2800,
+      "capabilities": [
+        "v5-perf-streaming",
+        "tiered-memory-blob-offload",
+        "pi-core-parity"
+      ],
+      "est_loc": 1850,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-010",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "session.rs"
+        ],
+        [
+          "src",
+          "session_tree.rs"
+        ],
+        [
+          "src",
+          "protocols",
+          "blob_store.rs"
+        ],
+        [
+          "src",
+          "protocols",
+          "content.rs"
+        ],
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "backend",
+          "transport.rs"
+        ],
+        [
+          "tests",
+          "session_fast_open.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v5_memory_blobs.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 4800,
+      "capabilities": [
+        "v5-occam-teardown",
+        "v5-perf-streaming",
+        "tiered-memory-blob-offload"
+      ],
+      "est_loc": 3650,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-011",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "lib.rs"
+        ],
+        [
+          "src",
+          "core.rs"
+        ],
+        [
+          "src",
+          "core"
+        ],
+        [
+          "src",
+          "headless.rs"
+        ],
+        [
+          "src",
+          "headless"
+        ],
+        [
+          "src",
+          "slash.rs"
+        ],
+        [
+          "src",
+          "slash_actions.rs"
+        ],
+        [
+          "src",
+          "slash"
+        ],
+        [
+          "src",
+          "project_workspace.rs"
+        ],
+        [
+          "src",
+          "project_workspace"
+        ],
+        [
+          "src",
+          "worktree"
+        ],
+        [
+          "tests",
+          "project_workspace_unit.rs"
+        ],
+        [
+          "tests",
+          "slash_actions_unit.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v5_monolith_split.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2600,
+      "capabilities": [
+        "subagent-session-bus",
+        "tiered-memory-blob-offload",
+        "headless-agent-bridge-v1",
+        "pi-core-parity"
+      ],
+      "est_loc": 1760,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-012",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "synergy",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "subagent.rs"
+        ],
+        [
+          "src",
+          "synergy",
+          "bridge.rs"
+        ],
+        [
+          "src",
+          "protocol.rs"
+        ],
+        [
+          "src",
+          "dag.rs"
+        ],
+        [
+          "src",
+          "tools.rs"
+        ],
+        [
+          "src",
+          "core"
+        ],
+        [
+          "src",
+          "slash"
+        ],
+        [
+          "src",
+          "headless"
+        ],
+        [
+          "tests",
+          "solo_subagent_mail.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v5_subagent_mail.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2600,
+      "capabilities": [
+        "pi-gpt-responses-parity",
+        "v5-perf-streaming",
+        "pi-core-parity"
+      ],
+      "est_loc": 1680,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-013",
+      "layer": "L2",
+      "owned_paths": [
+        [
+          "src",
+          "providers"
+        ],
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "backend",
+          "transport.rs"
+        ],
+        [
+          "src",
+          "protocols"
+        ],
+        [
+          "src",
+          "system_prompt.rs"
+        ],
+        [
+          "tests",
+          "gpt_responses_parity.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v5_gpt_parity.sh"
         ]
       ],
       "role": "platform",
@@ -1813,19 +2432,176 @@
       "role": "leaf",
       "source_files": null,
       "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 2400,
+      "capabilities": [
+        "solo-minimal-tui",
+        "antislop-theme-render"
+      ],
+      "est_loc": 1620,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-011",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "render.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "theme.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "terminal.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "inline_term.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "stream_commit.rs"
+        ],
+        [
+          "tests",
+          "tui_solo_inline.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v5_render_inline.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 2600,
+      "capabilities": [
+        "solo-minimal-tui",
+        "subagent-session-bus",
+        "antislop-theme-render"
+      ],
+      "est_loc": 1950,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-012",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "tui",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "composer.rs"
+        ],
+        [
+          "src",
+          "tui",
+          "solo"
+        ],
+        [
+          "tests",
+          "tui_solo.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v5_solo_shell.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpt",
+      "budget_loc": 3600,
+      "capabilities": [
+        "antislop-theme-render",
+        "v5-occam-teardown",
+        "herdr-adaptive-tui"
+      ],
+      "est_loc": 2550,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPT-013",
+      "layer": "L3",
+      "owned_paths": [
+        [
+          "src",
+          "view_model.rs"
+        ],
+        [
+          "src",
+          "tui"
+        ],
+        [
+          "tests",
+          "view_model.rs"
+        ],
+        [
+          "tests",
+          "tui_synergy_golden.rs"
+        ],
+        [
+          "tests",
+          "tui_transcript_ux.rs"
+        ],
+        [
+          "tests",
+          "tui_approval_focus.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpt_v5_antislop_tui.sh"
+        ]
+      ],
+      "role": "leaf",
+      "source_files": null,
+      "state": "accepted"
     }
   ],
   "owned_paths_policy": "dag_ordered",
   "promoted_capabilities": [
     "agent-relation-dag",
+    "antislop-theme-render",
     "durable-session-recovery",
     "headless-agent-bridge-v1",
     "herdr-adaptive-tui",
     "occam-pruned-platform",
     "pi-core-parity",
+    "pi-gpt-responses-parity",
+    "solo-minimal-tui",
+    "subagent-session-bus",
     "synergy-bento-tokens",
+    "tiered-memory-blob-offload",
     "trajectory-kv-cache",
-    "unified-bento-engine"
+    "unified-bento-engine",
+    "v5-occam-teardown",
+    "v5-perf-streaming"
   ],
   "require_empirical_budget": true,
   "schema_version": "b3ehive-stack-ir/v1",
@@ -1838,6 +2614,7 @@
     "zpm#ZPM-007",
     "zpp#ZPP-002",
     "zpt#ZPT-001",
+    "zpm#ZPM-009",
     "zpp#ZPP-004",
     "zpt#ZPT-002",
     "zpo#ZPO-001",
@@ -1859,7 +2636,17 @@
     "zpm#ZPM-005",
     "zpm#ZPM-006",
     "zpp#ZPP-008",
+    "zpp#ZPP-009",
     "zpt#ZPT-010",
-    "zpm#ZPM-008"
+    "zpo#ZPO-005",
+    "zpp#ZPP-010",
+    "zpm#ZPM-008",
+    "zpt#ZPT-011",
+    "zpp#ZPP-011",
+    "zpp#ZPP-013",
+    "zpp#ZPP-012",
+    "zpt#ZPT-012",
+    "zpt#ZPT-013",
+    "zpm#ZPM-010"
   ]
 }

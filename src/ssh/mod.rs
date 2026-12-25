@@ -110,67 +110,38 @@ pub struct ResolvedHost {
 impl SshConfig {
     /// Parse an in-memory OpenSSH config snippet without following `Include` directives.
     pub fn parse(input: &str) -> Result<Self, SshConfigError> {
-        let mut config = Self::default();
-        let mut current: Option<usize> = None;
-        let mut state = LoadState::default();
+        let (mut config, mut current, mut state) = (Self::default(), None, LoadState::default());
         parse_config_lines(input, None, 0, &mut config, &mut current, &mut state)?;
         Ok(config)
     }
 
-    /// Load an OpenSSH config file from disk, expanding `Include` directives
-    /// with bounded recursion depth, globbing, tilde expansion, and cycle checks.
+    /// Load an OpenSSH config file from disk, expanding `Include` directives with bounds and cycle checks.
     pub fn load(path: &Path) -> Result<Self, SshConfigError> {
-        let mut config = Self::default();
-        let mut current: Option<usize> = None;
-        let mut state = LoadState::default();
+        let (mut config, mut current, mut state) = (Self::default(), None, LoadState::default());
         load_config_file(path, 0, &mut config, &mut current, &mut state)?;
         Ok(config)
     }
 
-    /// Resolve a host alias using OpenSSH first-match-wins semantics for scalar
-    /// directives and accumulation order for `IdentityFile`.
+    /// Resolve a host alias using OpenSSH first-match-wins semantics.
     pub fn resolve(&self, alias: &str) -> ResolvedHost {
-        let mut hostname = None;
-        let mut user = None;
-        let mut port = None;
+        let (mut hostname, mut user, mut port, mut proxy_jump) = (None, None, None, None);
+        let (mut sai, mut sacm, mut timeout, mut kh) = (None, None, None, None);
         let mut identity_files = Vec::new();
-        let mut proxy_jump = None;
-        let mut server_alive_interval = None;
-        let mut server_alive_count_max = None;
-        let mut connect_timeout = None;
-        let mut user_known_hosts_file = None;
-
-        for entry in &self.entries {
-            if !host_patterns_match(&entry.patterns, alias) {
-                continue;
-            }
-            if hostname.is_none() {
-                hostname = entry.hostname.clone();
-            }
-            if user.is_none() {
-                user = entry.user.clone();
-            }
-            if port.is_none() {
-                port = entry.port;
-            }
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| host_patterns_match(&e.patterns, alias))
+        {
+            hostname = hostname.or_else(|| entry.hostname.clone());
+            user = user.or_else(|| entry.user.clone());
+            port = port.or(entry.port);
             identity_files.extend(entry.identity_files.iter().cloned());
-            if proxy_jump.is_none() {
-                proxy_jump = entry.proxy_jump.clone();
-            }
-            if server_alive_interval.is_none() {
-                server_alive_interval = entry.server_alive_interval;
-            }
-            if server_alive_count_max.is_none() {
-                server_alive_count_max = entry.server_alive_count_max;
-            }
-            if connect_timeout.is_none() {
-                connect_timeout = entry.connect_timeout;
-            }
-            if user_known_hosts_file.is_none() {
-                user_known_hosts_file = entry.user_known_hosts_file.clone();
-            }
+            proxy_jump = proxy_jump.or_else(|| entry.proxy_jump.clone());
+            sai = sai.or(entry.server_alive_interval);
+            sacm = sacm.or(entry.server_alive_count_max);
+            timeout = timeout.or(entry.connect_timeout);
+            kh = kh.or_else(|| entry.user_known_hosts_file.clone());
         }
-
         ResolvedHost {
             alias: alias.to_owned(),
             hostname: hostname.unwrap_or_else(|| alias.to_owned()),
@@ -178,44 +149,30 @@ impl SshConfig {
             port: port.unwrap_or(DEFAULT_SSH_PORT),
             identity_files,
             proxy_jump,
-            // Agent forwarding stays disabled by default regardless of config.
             forward_agent: false,
-            server_alive_interval: server_alive_interval.unwrap_or(DEFAULT_SERVER_ALIVE_INTERVAL),
-            server_alive_count_max: server_alive_count_max
-                .unwrap_or(DEFAULT_SERVER_ALIVE_COUNT_MAX),
-            connect_timeout: connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
-            user_known_hosts_file,
+            server_alive_interval: sai.unwrap_or(DEFAULT_SERVER_ALIVE_INTERVAL),
+            server_alive_count_max: sacm.unwrap_or(DEFAULT_SERVER_ALIVE_COUNT_MAX),
+            connect_timeout: timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+            user_known_hosts_file: kh,
         }
     }
 
     /// Return concrete non-wildcard `Host` aliases declared in this config.
     pub fn aliases(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        for entry in &self.entries {
-            for pattern in &entry.patterns {
-                if !pattern.starts_with('!')
-                    && !pattern.contains('*')
-                    && !pattern.contains('?')
-                    && ssh_word_safe(pattern)
-                {
-                    seen.insert(pattern.clone());
-                }
-            }
-        }
-        seen.into_iter().collect()
+        self.entries
+            .iter()
+            .flat_map(|e| &e.patterns)
+            .filter(|p| !p.starts_with('!') && !p.contains(['*', '?']) && ssh_word_safe(p))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
-    /// Resolve `host` together with its ordered `ProxyJump` hop chain
-    /// `[jump_0, ..., jump_k, final_host]` using OpenSSH alias precedence,
-    /// cycle detection, and a strict [`MAX_PROXY_JUMP_HOPS`] bound.
-    ///
-    /// Every entry carries the canonicalized `proxy_jump` prefix of its
-    /// preceding hops so host-key verification and `build_ssh_argv` resolve
-    /// the exact same destinations and ports.
+    /// Resolve `host` together with its ordered `ProxyJump` hop chain `[jump_0, ..., final_host]`.
     pub fn resolve_jump_chain(&self, host: &ResolvedHost) -> Result<Vec<ResolvedHost>, String> {
         let mut chain = Vec::new();
-        let mut active = BTreeSet::new();
-        active.insert(host.alias.to_ascii_lowercase());
+        let mut active = BTreeSet::from([host.alias.to_ascii_lowercase()]);
         if let Some(spec) = &host.proxy_jump {
             self.expand_proxy_jump_spec(spec, &mut active, &mut chain)?;
         }
@@ -270,18 +227,17 @@ pub struct ProxyJumpHop {
 }
 
 impl ProxyJumpHop {
-    /// Format as a canonical OpenSSH `-J` hop token (`[user@]host[:port]`),
-    /// bracketing IPv6 addresses and omitting default port 22.
+    /// Format as a canonical OpenSSH `-J` hop token (`[user@]host[:port]`).
     pub fn format_canonical(&self) -> String {
         let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        let port_fmt = match self.port {
-            Some(port) if port != DEFAULT_SSH_PORT => format!(":{port}"),
-            _ => String::new(),
-        };
+        let port_fmt = self
+            .port
+            .filter(|&p| p != DEFAULT_SSH_PORT)
+            .map_or_else(String::new, |p| format!(":{p}"));
         match &self.user {
             Some(user) => format!("{user}@{host_fmt}{port_fmt}"),
             None => format!("{host_fmt}{port_fmt}"),
@@ -318,44 +274,44 @@ pub fn parse_proxy_jump_hops(spec: &str) -> Result<Vec<ProxyJumpHop>, String> {
             let (host, after) = rest
                 .split_once(']')
                 .ok_or_else(|| format!("unterminated IPv6 hop `{raw_hop}`"))?;
-            validate_host(host)?;
-            let port = if after.is_empty() {
-                None
-            } else {
-                let port_str = after
-                    .strip_prefix(':')
-                    .ok_or_else(|| format!("invalid ProxyJump hop `{raw_hop}`"))?;
-                Some(parse_nonzero_port(port_str)?)
-            };
-            (host.to_owned(), port)
-        } else if let Some((host, port_str)) = host_port.rsplit_once(':') {
-            validate_host(host)?;
-            (host.to_owned(), Some(parse_nonzero_port(port_str)?))
+            let port = (!after.is_empty())
+                .then(|| {
+                    after
+                        .strip_prefix(':')
+                        .ok_or_else(|| format!("invalid ProxyJump hop `{raw_hop}`"))
+                        .and_then(parse_nonzero_port)
+                })
+                .transpose()?;
+            (host, port)
+        } else if let Some((host, p)) = host_port.rsplit_once(':') {
+            (host, Some(parse_nonzero_port(p)?))
         } else {
-            validate_host(host_port)?;
-            (host_port.to_owned(), None)
+            (host_port, None)
         };
-        hops.push(ProxyJumpHop { user, host, port });
+        validate_host(host)?;
+        hops.push(ProxyJumpHop {
+            user,
+            host: host.to_owned(),
+            port,
+        });
     }
     Ok(hops)
 }
 
-pub(crate) fn format_jump_prefix(hops: &[ResolvedHost]) -> Option<String> {
-    if hops.is_empty() {
-        return None;
-    }
-    let tokens: Vec<String> = hops
-        .iter()
-        .map(|h| {
-            ProxyJumpHop {
-                user: h.user.clone(),
-                host: h.hostname.clone(),
-                port: (h.port != DEFAULT_SSH_PORT).then_some(h.port),
-            }
-            .format_canonical()
-        })
-        .collect();
-    Some(tokens.join(","))
+fn format_jump_prefix(hops: &[ResolvedHost]) -> Option<String> {
+    (!hops.is_empty()).then(|| {
+        hops.iter()
+            .map(|h| {
+                ProxyJumpHop {
+                    user: h.user.clone(),
+                    host: h.hostname.clone(),
+                    port: (h.port != DEFAULT_SSH_PORT).then_some(h.port),
+                }
+                .format_canonical()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 pub fn parse_ssh_config(input: &str) -> Result<SshConfig, SshConfigError> {
@@ -380,30 +336,25 @@ pub fn ssh_word_safe(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-pub(crate) fn validate_host(host: &str) -> Result<(), String> {
-    if !ssh_word_safe(host) {
-        return Err(format!("unsafe ssh host `{host}`"));
+fn validate_token(value: &str, kind: &str, extra: &[char]) -> Result<(), String> {
+    if !ssh_word_safe(value) {
+        return Err(format!("unsafe ssh {kind} `{value}`"));
     }
-    if !host
+    if !value
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '[' | ']' | '-'))
+        .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
     {
-        return Err(format!("host `{host}` contains disallowed characters"));
+        return Err(format!("{kind} `{value}` contains disallowed characters"));
     }
     Ok(())
 }
 
+pub(crate) fn validate_host(host: &str) -> Result<(), String> {
+    validate_token(host, "host", &['.', '_', ':', '[', ']', '-'])
+}
+
 pub(crate) fn validate_user(user: &str) -> Result<(), String> {
-    if !ssh_word_safe(user) {
-        return Err(format!("unsafe ssh user `{user}`"));
-    }
-    if !user
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!("user `{user}` contains disallowed characters"));
-    }
-    Ok(())
+    validate_token(user, "user", &['.', '_', '-'])
 }
 
 pub(crate) fn validate_proxy_jump(spec: &str) -> Result<(), String> {
@@ -446,6 +397,7 @@ fn load_config_file(
     current: &mut Option<usize>,
     state: &mut LoadState,
 ) -> Result<(), SshConfigError> {
+    use std::io::Read;
     if depth > MAX_CONFIG_INCLUDE_DEPTH {
         return Err(SshConfigError::IncludeDepthExceeded);
     }
@@ -460,34 +412,30 @@ fn load_config_file(
         return Err(SshConfigError::IncludeCycle(canonical));
     }
     state.included_files += 1;
-
-    let result = (|| {
-        use std::io::Read;
-        let file = fs::File::open(&canonical).map_err(|source| SshConfigError::Io {
-            path: canonical.clone(),
-            source,
-        })?;
-        let mut bytes = Vec::new();
-        file.take((MAX_CONFIG_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|source| SshConfigError::Io {
-                path: canonical.clone(),
-                source,
-            })?;
-        if bytes.len() > MAX_CONFIG_BYTES {
-            return Err(SshConfigError::FileTooLarge {
-                path: canonical.clone(),
-            });
-        }
-        let text = String::from_utf8(bytes).map_err(|err| SshConfigError::Io {
-            path: canonical.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-        })?;
-        parse_config_lines(&text, Some(&canonical), depth, config, current, state)
-    })();
-
+    let io_err = |source| SshConfigError::Io {
+        path: canonical.clone(),
+        source,
+    };
+    let res = fs::File::open(&canonical)
+        .map_err(io_err)
+        .and_then(|f| {
+            let mut bytes = Vec::new();
+            f.take((MAX_CONFIG_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(io_err)?;
+            if bytes.len() > MAX_CONFIG_BYTES {
+                return Err(SshConfigError::FileTooLarge {
+                    path: canonical.clone(),
+                });
+            }
+            String::from_utf8(bytes)
+                .map_err(|e| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+        })
+        .and_then(|text| {
+            parse_config_lines(&text, Some(&canonical), depth, config, current, state)
+        });
     state.active_stack.remove(&canonical);
-    result
+    res
 }
 
 fn parse_config_lines(
@@ -502,10 +450,7 @@ fn parse_config_lines(
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
         let line = strip_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((key, rest)) = split_directive(line) else {
+        let Some((key, rest)) = (!line.is_empty()).then(|| split_directive(line)).flatten() else {
             continue;
         };
         let key_lower = key.to_ascii_lowercase();
@@ -525,60 +470,48 @@ fn parse_config_lines(
                 });
                 *current = Some(config.entries.len() - 1);
             }
-            // Do not allow directives inside a `Match` block to leak into the
-            // preceding `Host` stanza.
-            "match" => {
-                *current = None;
-            }
+            "match" => *current = None,
             "include" => {
                 if depth >= MAX_CONFIG_INCLUDE_DEPTH {
                     return Err(SshConfigError::IncludeDepthExceeded);
                 }
                 if let Some(dir) = base_dir {
                     for pattern in args {
-                        let expanded = expand_include_pattern(&pattern, dir)?;
-                        for inc in expanded {
+                        for inc in expand_include_pattern(&pattern, dir)? {
                             load_config_file(&inc, depth + 1, config, current, state)?;
                         }
                     }
                 }
             }
-            "hostname"
-            | "user"
-            | "port"
-            | "identityfile"
-            | "proxyjump"
-            | "forwardagent"
-            | "serveraliveinterval"
-            | "serveralivecountmax"
-            | "connecttimeout"
-            | "userknownhostsfile" => {
-                let entry_idx = match *current {
-                    Some(index) => index,
-                    None => {
-                        config.entries.push(SshHostEntry {
-                            patterns: vec!["*".to_owned()],
-                            ..Default::default()
-                        });
-                        let index = config.entries.len() - 1;
-                        *current = Some(index);
-                        index
-                    }
-                };
-                let entry = &mut config.entries[entry_idx];
-                let value = args
-                    .first()
-                    .ok_or_else(|| SshConfigError::InvalidValue {
-                        key: key.clone(),
-                        line: line_no,
-                        reason: "missing value".to_owned(),
-                    })?
-                    .as_str();
-                apply_directive(entry, &key_lower, &key, value, line_no)?;
+            k if matches!(
+                k,
+                "hostname"
+                    | "user"
+                    | "port"
+                    | "identityfile"
+                    | "proxyjump"
+                    | "forwardagent"
+                    | "serveraliveinterval"
+                    | "serveralivecountmax"
+                    | "connecttimeout"
+                    | "userknownhostsfile"
+            ) =>
+            {
+                let entry_idx = *current.get_or_insert_with(|| {
+                    config.entries.push(SshHostEntry {
+                        patterns: vec!["*".to_owned()],
+                        ..Default::default()
+                    });
+                    config.entries.len() - 1
+                });
+                let value = args.first().ok_or_else(|| SshConfigError::InvalidValue {
+                    key: key.clone(),
+                    line: line_no,
+                    reason: "missing value".to_owned(),
+                })?;
+                apply_directive(&mut config.entries[entry_idx], k, &key, value, line_no)?;
             }
-            _ => {
-                // Ignore unsupported directives conservatively (never execute Match/ProxyCommand).
-            }
+            _ => {}
         }
     }
     Ok(())
@@ -591,100 +524,52 @@ fn apply_directive(
     value: &str,
     line: usize,
 ) -> Result<(), SshConfigError> {
+    let inv = |reason: String| SshConfigError::InvalidValue {
+        key: key_raw.to_owned(),
+        line,
+        reason,
+    };
+    let parse_u32 = || {
+        value
+            .parse::<u32>()
+            .map_err(|_| inv(format!("invalid integer `{value}`")))
+    };
     match key_lower {
         "hostname" if entry.hostname.is_none() => {
-            validate_host(value).map_err(|reason| SshConfigError::InvalidValue {
-                key: key_raw.to_owned(),
-                line,
-                reason,
-            })?;
+            validate_host(value).map_err(inv)?;
             entry.hostname = Some(value.to_owned());
         }
         "user" if entry.user.is_none() => {
-            validate_user(value).map_err(|reason| SshConfigError::InvalidValue {
-                key: key_raw.to_owned(),
-                line,
-                reason,
-            })?;
+            validate_user(value).map_err(inv)?;
             entry.user = Some(value.to_owned());
         }
         "port" if entry.port.is_none() => {
-            let port =
-                parse_nonzero_port(value).map_err(|reason| SshConfigError::InvalidValue {
-                    key: key_raw.to_owned(),
-                    line,
-                    reason,
-                })?;
-            entry.port = Some(port);
+            entry.port = Some(parse_nonzero_port(value).map_err(inv)?)
         }
         "identityfile" => {
             let path = expand_tilde(value);
-            validate_local_path(&path).map_err(|reason| SshConfigError::InvalidValue {
-                key: key_raw.to_owned(),
-                line,
-                reason,
-            })?;
+            validate_local_path(&path).map_err(inv)?;
             entry.identity_files.push(path);
         }
         "proxyjump" if entry.proxy_jump.is_none() => {
-            validate_proxy_jump(value).map_err(|reason| SshConfigError::InvalidValue {
-                key: key_raw.to_owned(),
-                line,
-                reason,
-            })?;
-            entry.proxy_jump = if value.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                Some(value.to_owned())
-            };
+            validate_proxy_jump(value).map_err(inv)?;
+            entry.proxy_jump = (!value.eq_ignore_ascii_case("none")).then(|| value.to_owned());
         }
         "forwardagent" if entry.forward_agent.is_none() => {
-            entry.forward_agent =
-                Some(
-                    parse_ssh_bool(value).map_err(|reason| SshConfigError::InvalidValue {
-                        key: key_raw.to_owned(),
-                        line,
-                        reason,
-                    })?,
-                );
+            entry.forward_agent = Some(parse_ssh_bool(value).map_err(inv)?);
         }
         "serveraliveinterval" if entry.server_alive_interval.is_none() => {
-            let seconds = value
-                .parse::<u32>()
-                .map_err(|_| SshConfigError::InvalidValue {
-                    key: key_raw.to_owned(),
-                    line,
-                    reason: format!("invalid integer `{value}`"),
-                })?;
-            entry.server_alive_interval = Some(seconds);
+            entry.server_alive_interval = Some(parse_u32()?);
         }
         "serveralivecountmax" if entry.server_alive_count_max.is_none() => {
-            let count = value
-                .parse::<u32>()
-                .map_err(|_| SshConfigError::InvalidValue {
-                    key: key_raw.to_owned(),
-                    line,
-                    reason: format!("invalid integer `{value}`"),
-                })?;
-            entry.server_alive_count_max = Some(count);
+            entry.server_alive_count_max = Some(parse_u32()?);
         }
         "connecttimeout" if entry.connect_timeout.is_none() => {
-            let seconds = value
-                .parse::<u32>()
-                .map_err(|_| SshConfigError::InvalidValue {
-                    key: key_raw.to_owned(),
-                    line,
-                    reason: format!("invalid integer `{value}`"),
-                })?;
-            entry.connect_timeout = Some(seconds);
+            entry.connect_timeout = Some(parse_u32()?);
         }
         "userknownhostsfile" if entry.user_known_hosts_file.is_none() => {
             let path = expand_tilde(value);
-            validate_local_path(&path).map_err(|reason| SshConfigError::InvalidValue {
-                key: key_raw.to_owned(),
-                line,
-                reason,
-            })?;
+            validate_local_path(&path).map_err(inv)?;
             entry.user_known_hosts_file = Some(path);
         }
         _ => {}
@@ -693,12 +578,10 @@ fn apply_directive(
 }
 
 fn parse_ssh_bool(value: &str) -> Result<bool, String> {
-    if value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true") {
-        Ok(true)
-    } else if value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false") {
-        Ok(false)
-    } else {
-        Err(format!("expected yes/no, got `{value}`"))
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Ok(true),
+        "no" | "false" => Ok(false),
+        _ => Err(format!("expected yes/no, got `{value}`")),
     }
 }
 
@@ -718,100 +601,77 @@ fn split_directive(line: &str) -> Option<(String, &str)> {
     let boundary = line
         .find(|c: char| c.is_whitespace() || c == '=')
         .unwrap_or(line.len());
-    if boundary == 0 {
-        return None;
-    }
-    let key = line[..boundary].to_owned();
-    let rest = line[boundary..]
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
-        .trim();
-    Some((key, rest))
+    (boundary > 0).then(|| {
+        let rest = line[boundary..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+            .trim();
+        (line[..boundary].to_owned(), rest)
+    })
 }
 
 fn split_args(input: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut token_started = false;
+    let (mut args, mut current, mut in_quotes, mut started) =
+        (Vec::new(), String::new(), false, false);
     for ch in input.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                token_started = true;
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            started = true;
+        } else if ch.is_whitespace() && !in_quotes {
+            if started {
+                args.push(std::mem::take(&mut current));
+                started = false;
             }
-            c if c.is_whitespace() && !in_quotes => {
-                if token_started {
-                    args.push(std::mem::take(&mut current));
-                    token_started = false;
-                }
-            }
-            c => {
-                current.push(c);
-                token_started = true;
-            }
+        } else {
+            current.push(ch);
+            started = true;
         }
     }
-    if token_started {
+    if started {
         args.push(current);
     }
     args
 }
 
 pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
+    if let Some(home) = std::env::var_os("HOME") {
+        if raw == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
     }
     PathBuf::from(raw)
 }
 
 fn expand_include_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>, SshConfigError> {
+    use std::path::Component;
     let expanded = expand_tilde(pattern);
     let full = if expanded.is_absolute() {
         expanded
     } else {
         base_dir.join(expanded)
     };
-    let full_str = full.to_string_lossy();
-    if !full_str.contains('*') && !full_str.contains('?') {
-        return Ok(if full.is_file() {
-            vec![full]
-        } else {
-            Vec::new()
-        });
+    if !full.to_string_lossy().contains(['*', '?']) {
+        return Ok(full.is_file().then_some(full).into_iter().collect());
     }
-
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut segments = Vec::new();
+    let (mut current_paths, mut segments) = (Vec::new(), Vec::new());
     for comp in full.components() {
         match comp {
-            std::path::Component::RootDir => roots.push(PathBuf::from("/")),
-            std::path::Component::Prefix(prefix) => roots.push(PathBuf::from(prefix.as_os_str())),
-            std::path::Component::CurDir => {
-                if roots.is_empty() {
-                    roots.push(PathBuf::from("."));
-                }
-            }
-            std::path::Component::ParentDir => segments.push("..".to_owned()),
-            std::path::Component::Normal(name) => {
-                segments.push(name.to_string_lossy().into_owned());
-            }
+            Component::RootDir => current_paths.push(PathBuf::from("/")),
+            Component::Prefix(p) => current_paths.push(PathBuf::from(p.as_os_str())),
+            Component::CurDir if current_paths.is_empty() => current_paths.push(PathBuf::from(".")),
+            Component::CurDir => {}
+            Component::ParentDir => segments.push("..".to_owned()),
+            Component::Normal(name) => segments.push(name.to_string_lossy().into_owned()),
         }
     }
-    if roots.is_empty() {
-        roots.push(base_dir.to_path_buf());
+    if current_paths.is_empty() {
+        current_paths.push(base_dir.to_path_buf());
     }
-
-    let mut current_paths = roots;
     for seg in segments {
+        let has_wild = seg.contains(['*', '?']);
         let mut next_paths = Vec::new();
-        let has_wild = seg.contains('*') || seg.contains('?');
         for dir in current_paths {
             if !has_wild {
                 let candidate = dir.join(&seg);
@@ -820,18 +680,15 @@ fn expand_include_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>
                 }
                 continue;
             }
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut matched = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if wildcard_match(&seg, &name, false) {
-                    matched.push(entry.path());
-                }
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut matched: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter(|e| wildcard_match(&seg, &e.file_name().to_string_lossy(), false))
+                    .map(|e| e.path())
+                    .collect();
+                matched.sort();
+                next_paths.extend(matched);
             }
-            matched.sort();
-            next_paths.extend(matched);
         }
         current_paths = next_paths;
         if current_paths.len() > MAX_INCLUDE_FILES {
@@ -843,9 +700,8 @@ fn expand_include_pattern(pattern: &str, base_dir: &Path) -> Result<Vec<PathBuf>
     Ok(current_paths)
 }
 
-pub(crate) fn host_patterns_match(patterns: &[String], target: &str) -> bool {
-    let mut matched = false;
-    let mut saw_positive = false;
+fn host_patterns_match(patterns: &[String], target: &str) -> bool {
+    let (mut matched, mut saw_positive) = (false, false);
     for raw in patterns {
         if let Some(neg) = raw.strip_prefix('!') {
             if wildcard_match(neg, target, true) {
@@ -853,9 +709,7 @@ pub(crate) fn host_patterns_match(patterns: &[String], target: &str) -> bool {
             }
         } else {
             saw_positive = true;
-            if wildcard_match(raw, target, true) {
-                matched = true;
-            }
+            matched |= wildcard_match(raw, target, true);
         }
     }
     if saw_positive {
@@ -867,19 +721,19 @@ pub(crate) fn host_patterns_match(patterns: &[String], target: &str) -> bool {
 
 /// Linear-time wildcard matcher supporting `*` and `?` with zero backtracking DoS.
 pub(crate) fn wildcard_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
-    let pat: Vec<char> = if case_insensitive {
-        pattern.chars().map(|c| c.to_ascii_lowercase()).collect()
-    } else {
-        pattern.chars().collect()
+    let to_chars = |s: &str| -> Vec<char> {
+        s.chars()
+            .map(|c| {
+                if case_insensitive {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
     };
-    let txt: Vec<char> = if case_insensitive {
-        text.chars().map(|c| c.to_ascii_lowercase()).collect()
-    } else {
-        text.chars().collect()
-    };
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut match_after_star = 0usize;
+    let (pat, txt) = (to_chars(pattern), to_chars(text));
+    let (mut pi, mut ti, mut star, mut after_star) = (0usize, 0usize, None, 0usize);
 
     while ti < txt.len() {
         if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
@@ -887,12 +741,12 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str, case_insensitive: bool) 
             ti += 1;
         } else if pi < pat.len() && pat[pi] == '*' {
             star = Some(pi);
-            match_after_star = ti;
+            after_star = ti;
             pi += 1;
-        } else if let Some(star_idx) = star {
-            pi = star_idx + 1;
-            match_after_star += 1;
-            ti = match_after_star;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            after_star += 1;
+            ti = after_star;
         } else {
             return false;
         }

@@ -292,8 +292,11 @@ pub(crate) fn request_body(
         || request
             .attachments
             .iter()
-            .filter_map(|a| a.data.as_ref())
-            .map(Vec::len)
+            .map(|a| {
+                a.data
+                    .as_ref()
+                    .map_or(a.size_bytes.unwrap_or(0) as usize, Vec::len)
+            })
             .sum::<usize>()
             > crate::backend::MAX_TOTAL_ATTACHMENT_BYTES
     {
@@ -339,19 +342,18 @@ pub(crate) fn request_body(
                     }
                     // Host materialized files only. URL fetching/file upload is
                     // a separate capability and is not silently performed here.
-                    let data = a
-                        .data
-                        .as_ref()
-                        .filter(|d| {
-                            !d.is_empty() && d.len() <= crate::backend::MAX_ATTACHMENT_BYTES
-                        })
-                        .ok_or_else(|| {
-                            config("Gemini image requires bounded materialized bytes")
-                        })?;
                     if a.input.file_id.is_some() || a.input.url.is_some() {
                         return Err(config("Gemini remote image reference unsupported"));
                     }
-                    parts.push(json!({"inlineData":{"mimeType":a.input.mime_type,"data":STANDARD.encode(data)}}));
+                    let size = a
+                        .data
+                        .as_ref()
+                        .map_or(a.size_bytes.unwrap_or(0) as usize, Vec::len);
+                    if size == 0 || size > crate::backend::MAX_ATTACHMENT_BYTES {
+                        return Err(config("Gemini image requires bounded materialized bytes"));
+                    }
+                    let encoded = super::content::attachment_raw_base64(a)?;
+                    parts.push(json!({"inlineData":{"mimeType":a.input.mime_type,"data":encoded}}));
                 }
                 "user"
             }
@@ -397,6 +399,18 @@ pub(crate) fn request_body(
                 "user"
             }
         };
+        if role == "model"
+            && !parts.iter().any(|p| {
+                p.get("functionCall").is_some()
+                    || p.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty())
+            })
+        {
+            // ZE-210 / OC-010: omit empty post-tool assistant turns so Gemini
+            // never rejects an empty model part or corrupts role alternation.
+            continue;
+        }
         if parts.is_empty() {
             return Err(config("empty Gemini content"));
         }
@@ -429,7 +443,7 @@ pub(crate) fn request_body(
         body["systemInstruction"] = json!({"parts":system});
     }
     if !request.tools.is_empty() {
-        body["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"parametersJsonSchema":t.input_schema})).collect::<Vec<_>>()}]);
+        body["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"parametersJsonSchema":super::sanitize_tool_schema(&t.input_schema)})).collect::<Vec<_>>()}]);
     }
     if let Some(e) = effort
         && model.starts_with("gemini-3")
@@ -449,11 +463,10 @@ pub(crate) fn request_body(
         body["generationConfig"]["thinkingConfig"] =
             json!({"thinkingBudget":budget,"includeThoughts":e!="none"});
     }
-    if serde_json::to_vec(&body)
-        .map_err(|_| config("Gemini request encoding failed"))?
-        .len()
-        > 32 * 1024 * 1024
-    {
+    let mut counter = super::blob_store::ByteCountWriter::new();
+    serde_json::to_writer(&mut counter, &body)
+        .map_err(|_| config("Gemini request encoding failed"))?;
+    if counter.bytes() > 32 * 1024 * 1024 {
         return Err(config("Gemini request exceeds bound"));
     }
     Ok(body)

@@ -1,4 +1,4 @@
-//! Shared zenpi library. The binary exposes only TUI and headless modes.
+//! Shared zenpi library. The binary exposes only TUI, `--solo`, and headless modes.
 
 pub mod approval;
 pub(crate) mod auth;
@@ -8,11 +8,9 @@ pub mod config;
 pub mod context;
 pub mod core;
 pub mod dag;
-pub mod directory_picker;
 pub mod error;
 pub mod extension_runtime;
 pub mod extensions;
-pub mod folder_source;
 pub mod governance;
 pub mod headless;
 #[cfg(feature = "remote")]
@@ -36,7 +34,7 @@ pub mod session;
 pub mod session_tree;
 pub mod skills;
 pub mod slash;
-pub mod slash_actions;
+pub use crate::slash::actions as slash_actions;
 pub mod ssh;
 pub mod synergy;
 pub mod system_prompt;

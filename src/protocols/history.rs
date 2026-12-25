@@ -20,6 +20,7 @@ pub(crate) struct Target<'a> {
     pub wire: OpenAiWireApi,
     pub provider: &'a str,
     pub model: &'a str,
+    pub identity_scope: Option<&'a str>,
 }
 
 impl Target<'_> {
@@ -45,9 +46,20 @@ impl Target<'_> {
     }
 
     fn owns(self, native: &Value) -> bool {
-        native["wire"] == self.wire.as_str()
+        let same_target = native["wire"] == self.wire.as_str()
             && native["provider"] == self.provider
-            && native.get("requested_model").unwrap_or(&native["model"]) == self.model
+            && native.get("requested_model").unwrap_or(&native["model"]) == self.model;
+        if !same_target {
+            return false;
+        }
+        match (
+            native.get("identity_scope").and_then(Value::as_str),
+            self.identity_scope,
+        ) {
+            (Some(saved), Some(target)) => saved == target,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
 }
 
@@ -92,6 +104,15 @@ fn visible_thinking(turn: &Turn) -> Vec<String> {
         for part in a["parts"].as_array().into_iter().flatten() {
             if part["thought"] == true {
                 texts.extend(part["text"].as_str().map(str::to_owned));
+            }
+        }
+        for item in a["reasoning_items"].as_array().into_iter().flatten() {
+            for summary in item["summary"].as_array().into_iter().flatten() {
+                if let Some(text) = summary["text"].as_str()
+                    && !texts.iter().any(|existing| existing == text)
+                {
+                    texts.push(text.to_owned());
+                }
             }
         }
     }
@@ -244,6 +265,7 @@ mod tests {
             wire,
             provider,
             model,
+            identity_scope: None,
         }
     }
 

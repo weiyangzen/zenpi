@@ -160,8 +160,57 @@ pub fn discover_context_files(
     cwd: &Path,
     diagnostics: &mut Vec<String>,
 ) -> Vec<ContextFile> {
+    discover_context_files_in_dirs(global_dir, project_dirs(cwd), diagnostics)
+}
+
+/// Discover nested monorepo `AGENTS.md` files along `cwd` → … → `touched_path`
+/// (OC-012) without escaping the workspace root. Directories already covered by
+/// [`discover_context_files`] are deduplicated while sharing the same
+/// [`MAX_CONTEXT_BYTES`] budget.
+pub fn discover_context_files_for_path(
+    global_dir: Option<&Path>,
+    cwd: &Path,
+    touched_path: &Path,
+    diagnostics: &mut Vec<String>,
+) -> Vec<ContextFile> {
+    let mut dirs = project_dirs(cwd);
+    if let Ok(canon_cwd) = fs::canonicalize(cwd) {
+        let candidate = if touched_path.is_absolute() {
+            touched_path.to_path_buf()
+        } else {
+            cwd.join(touched_path)
+        };
+        let target_dir = if candidate.is_dir() {
+            candidate
+        } else {
+            candidate
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| cwd.to_path_buf())
+        };
+        if let Ok(canon_target) = fs::canonicalize(&target_dir)
+            && canon_target.starts_with(&canon_cwd)
+            && let Ok(rel) = canon_target.strip_prefix(&canon_cwd)
+        {
+            let mut cur = cwd.to_path_buf();
+            for component in rel.components() {
+                cur.push(component);
+                if !dirs.contains(&cur) {
+                    dirs.push(cur.clone());
+                }
+            }
+        }
+    }
+    discover_context_files_in_dirs(global_dir, dirs, diagnostics)
+}
+
+fn discover_context_files_in_dirs(
+    global_dir: Option<&Path>,
+    project_dirs: Vec<PathBuf>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<ContextFile> {
     let mut dirs: Vec<PathBuf> = global_dir.map(Path::to_path_buf).into_iter().collect();
-    for dir in project_dirs(cwd) {
+    for dir in project_dirs {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }

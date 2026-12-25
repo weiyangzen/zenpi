@@ -385,10 +385,13 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
     assert_eq!(rec_outcome.reattached_ptys, vec!["pty-main"]);
     assert!(rec_outcome.spawned_ptys.is_empty());
 
-    // Exact wire command emitted: {"type":"resume","from_sequence":3}.
+    // Exact wire command emitted: {"schema_version":2,"type":"resume","from_sequence":3}.
     assert_eq!(exec.resumes.len(), 1);
     assert_eq!(exec.resumes[0].0, "agent-1");
-    assert_eq!(exec.resumes[0].1, r#"{"type":"resume","from_sequence":3}"#);
+    assert_eq!(
+        exec.resumes[0].1,
+        r#"{"schema_version":2,"type":"resume","from_sequence":3}"#
+    );
     let parsed: HeadlessResumeCommand = serde_json::from_str(&exec.resumes[0].1).unwrap();
     assert_eq!(parsed, HeadlessResumeCommand::new(3));
 
@@ -618,8 +621,14 @@ fn simulated_sigkill_restart_restores_checkpoint_workspace_bento_ring_tail_and_w
         outcome.resumed_agents,
         vec![("worker-a".to_owned(), 42), ("worker-b".to_owned(), 10)]
     );
-    assert_eq!(exec.resumes[0].1, r#"{"type":"resume","from_sequence":42}"#);
-    assert_eq!(exec.resumes[1].1, r#"{"type":"resume","from_sequence":10}"#);
+    assert_eq!(
+        exec.resumes[0].1,
+        r#"{"schema_version":2,"type":"resume","from_sequence":42}"#
+    );
+    assert_eq!(
+        exec.resumes[1].1,
+        r#"{"schema_version":2,"type":"resume","from_sequence":10}"#
+    );
     assert_eq!(
         restorer.filter_replayed_event("worker-a", 41),
         SequenceDecision::Duplicate
@@ -712,14 +721,14 @@ fn remote_headless_launch_drops_from_sequence_cli_and_pairs_with_jsonl_resume() 
     );
     assert_eq!(
         launch_id.resume_jsonl.as_deref(),
-        Some("{\"type\":\"resume\",\"from_sequence\":42}\n")
+        Some("{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":42}\n")
     );
     let parsed_cmd: HeadlessResumeCommand =
         serde_json::from_str(launch_id.resume_jsonl.as_deref().unwrap().trim()).unwrap();
     assert_eq!(parsed_cmd, HeadlessResumeCommand::new(42));
     assert_eq!(
         build_remote_resume_request(42).unwrap(),
-        "{\"type\":\"resume\",\"from_sequence\":42}\n"
+        "{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":42}\n"
     );
 
     // Explicit journal path -> `--session <path>`, ZERO `--from-sequence`.
@@ -745,7 +754,7 @@ fn remote_headless_launch_drops_from_sequence_cli_and_pairs_with_jsonl_resume() 
     );
     assert_eq!(
         launch_path.resume_jsonl.as_deref(),
-        Some("{\"type\":\"resume\",\"from_sequence\":7}\n")
+        Some("{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":7}\n")
     );
 
     // Fleet builder unifies jump alias resolution and also omits `--from-sequence`.
@@ -768,7 +777,7 @@ fn remote_headless_launch_drops_from_sequence_cli_and_pairs_with_jsonl_resume() 
     );
     assert_eq!(
         fleet_launch.resume_jsonl.as_deref(),
-        Some("{\"type\":\"resume\",\"from_sequence\":99}\n")
+        Some("{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":99}\n")
     );
 }
 
@@ -802,7 +811,10 @@ fn contiguous_sequence_tracker_detects_gaps_without_advancing_watermark() {
 
     let (gap_cmd, gap_json) = SceneRestorer::resume_command_for_gap(8).unwrap();
     assert_eq!(gap_cmd, HeadlessResumeCommand::new(8));
-    assert_eq!(gap_json, r#"{"type":"resume","from_sequence":8}"#);
+    assert_eq!(
+        gap_json,
+        r#"{"schema_version":2,"type":"resume","from_sequence":8}"#
+    );
 
     // Replaying the missing suffix 8, 9, 10 advances cleanly to 10.
     assert_eq!(tracker.accept_event("agent-x", 8), SequenceDecision::Apply);

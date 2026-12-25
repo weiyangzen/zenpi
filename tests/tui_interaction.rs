@@ -71,9 +71,7 @@ fn conversation_renders_calm_headings_and_rejects_retired_persona() {
     state.push_message(MessageRole::User, "hello");
     state.push_message(MessageRole::Assistant, "world");
     let text = rendered_screen(&mut state, 120, 30);
-    assert!(text.contains("You"), "{text}");
-    assert!(text.contains("Agent"), "{text}");
-    assert!(text.contains("hello"), "{text}");
+    assert!(text.contains("› hello"), "{text}");
     assert!(text.contains("world"), "{text}");
     assert!(!text.contains("you:"));
     assert!(!text.contains("zenpi:"));

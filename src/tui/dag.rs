@@ -273,7 +273,12 @@ pub fn render_dag_viewport(
     for cl in clusters {
         if cy >= py && cy < py + vh {
             let mk = [">", "▸"][usize::from(cfg.unicode)];
-            let ex = ["", " [CYCLE]"][usize::from(cl.has_cycle)];
+            let cyc = if cfg.unicode {
+                " ↻ cycle"
+            } else {
+                " ~ cycle"
+            };
+            let ex = ["", cyc][usize::from(cl.has_cycle)];
             let (id, nc, rks) = (&cl.cluster_id, cl.nodes.len(), cl.ranks);
             let h = format!("{mk} cluster: {id} ({nc} nodes · {rks} ranks){ex}");
             let s: String = h.chars().skip(px).take(vw).collect();
@@ -434,12 +439,13 @@ fn route_cluster<'a>(
         } else if el.is_back_edge || tr > sr + 1 {
             let (gx, syc, tyc) = (lx, sy + NODE_H / 2, ty + NODE_H / 2);
             lx += [3, 11][usize::from(el.is_back_edge)];
+            let cyc = if cfg.unicode { "↻ cycle" } else { "~ cycle" };
             let (ex, ey, arr) = if el.is_back_edge && sr == tr {
-                cv.label(gx + 1, syc, "[CYCLE]", st);
+                cv.label(gx + 1, syc, cyc, st);
                 (tx + nw / 2, (sy + NODE_H).min(oy + ch - 1), up)
             } else {
                 if el.is_back_edge {
-                    cv.label(gx + 1, (syc + tyc) / 2, "[CYCLE]", st);
+                    cv.label(gx + 1, (syc + tyc) / 2, cyc, st);
                 }
                 (tx + nw, tyc, lt)
             };
@@ -468,7 +474,12 @@ fn render_legend(n: usize, cfg: &DagRenderConfig<'_>, t: &TuiTheme, a: Rect, buf
     }
     if x + 9 < r {
         let ws = t.warn_style().add_modifier(Modifier::BOLD);
-        x = write_span(buf, x, a.y, r, " [CYCLE]", ws);
+        let cyc = if cfg.unicode {
+            " ↻ cycle"
+        } else {
+            " ~ cycle"
+        };
+        x = write_span(buf, x, a.y, r, cyc, ws);
     }
     if cfg.pan_x > 0 || cfg.pan_y > 0 {
         let p = format!("pan:{},{} ", cfg.pan_x, cfg.pan_y);
@@ -666,7 +677,7 @@ mod tests {
         assert!(out.drawn_nodes > 0 && out.drawn_nodes < 20 && out.drawn_edges > 0);
         let txt: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(txt.contains('╭') && txt.contains('╰') && txt.contains('▼'));
-        assert!(txt.contains("[CYCLE]") && txt.contains('◐') && txt.contains('✓'));
+        assert!(txt.contains("↻ cycle") && txt.contains('◐') && txt.contains('✓'));
         let (mut pbuf, cfg2) = (Buffer::empty(area), DagRenderConfig { pan_y: 70, ..cfg });
         let out2 = render_dag_viewport(&cls, &cfg2, &t, area, &mut pbuf);
         assert_eq!(out2.viewport_cells, out.viewport_cells);

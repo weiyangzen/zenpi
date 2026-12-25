@@ -36,7 +36,6 @@ use crate::security::{SecretHandle, SecretRevocation};
 use crate::synergy::bento::{
     LayoutError, LayoutModel, LayoutPreferences, MAX_LAYOUT_PREFERENCES_BYTES, TabId,
 };
-use crate::view_model::ZoneModels;
 
 /// The directory name created below the user's home directory.
 pub const ZENPI_DIR: &str = ".zenpi";
@@ -135,9 +134,9 @@ impl ProviderProfile {
             requires_openai_auth: self.requires_openai_auth,
             supports_websockets: self.supports_websockets,
             model_overrides: self.model_overrides,
+            default_mode: None,
             default_profile: None,
             profiles: BTreeMap::new(),
-            zone_models: ZoneModels::default(),
             compaction: None,
         }
     }
@@ -251,6 +250,9 @@ impl ConfigPaths {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
+    /// Default interactive mode (`"tui"` or `"solo"`) when no CLI mode flag is passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -289,11 +291,6 @@ pub struct ConfigFile {
     pub supports_websockets: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_overrides: Vec<crate::providers::registry::ModelOverride>,
-    /// Per-zone model overrides for the discussion and arch TUI regions
-    /// (ZS1-152). These are non-secret and survive a restart; the worker pool
-    /// continues to use the global `model`.
-    #[serde(default, skip_serializing_if = "ZoneModels::is_empty")]
-    pub zone_models: ZoneModels,
     /// `[compaction]` table (pi `CompactionSettings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionSettings>,
@@ -325,6 +322,13 @@ impl Default for CompactionSettings {
 impl ConfigFile {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.validate_flat()?;
+        if let Some(mode) = self.default_mode.as_deref()
+            && !matches!(mode, "tui" | "solo")
+        {
+            return Err(ConfigError::Invalid(
+                "default_mode must be `tui` or `solo`".into(),
+            ));
+        }
         validate_optional("default_profile", self.default_profile.as_deref(), 128)?;
         for (name, profile) in &self.profiles {
             validate_profile_name(name)?;
@@ -355,9 +359,6 @@ impl ConfigFile {
             64,
         )?;
         validate_optional("model_verbosity", self.model_verbosity.as_deref(), 64)?;
-        self.zone_models
-            .validate()
-            .map_err(|error| ConfigError::Invalid(format!("zone_models: {error}")))?;
         if self
             .timeout_seconds
             .is_some_and(|seconds| !(1..=3600).contains(&seconds))
@@ -531,10 +532,7 @@ impl ConfigFile {
         let profile = self.profiles.get(name).ok_or_else(|| {
             ConfigError::Invalid(format!("provider profile `{name}` does not exist"))
         })?;
-        // Zone model overrides are a global TUI policy, not a provider-profile
-        // field, so they are carried through profile selection unchanged.
-        let mut flat = profile.clone().into_flat();
-        flat.zone_models = self.zone_models.clone();
+        let flat = profile.clone().into_flat();
         Ok((Some(name.to_owned()), flat))
     }
 }
@@ -852,10 +850,6 @@ pub struct EffectiveConfig {
     pub requires_openai_auth: bool,
     pub supports_websockets: bool,
     pub model_overrides: Vec<crate::providers::registry::ModelOverride>,
-    /// Resolved per-zone model overrides for the discussion and arch regions
-    /// (ZS1-152). Use [`EffectiveConfig::zone_model`] to apply the global
-    /// fallback.
-    pub zone_models: ZoneModels,
 }
 
 impl EffectiveConfig {
@@ -893,23 +887,6 @@ impl EffectiveConfig {
         };
         flat.validate_flat()?;
         flat.connection_settings(self.profile.as_deref(), config_revision)
-    }
-
-    /// Effective model for one TUI zone. Discussion and arch prefer an explicit
-    /// zone override; the worker pool and any zone without an override use the
-    /// resolved global `model`.
-    pub fn zone_model(&self, zone: crate::view_model::Zone) -> Option<&str> {
-        self.zone_models.effective(zone, self.model.as_deref())
-    }
-
-    /// Concurrency quota for one zone. Discussion and arch are single
-    /// concurrency; workers use the supplied project-defined count.
-    pub const fn zone_concurrency(
-        &self,
-        zone: crate::view_model::Zone,
-        project_workers: u32,
-    ) -> u32 {
-        zone.concurrency(project_workers)
     }
 
     /// Issue an opaque credential capability for a single Blueprint policy.
@@ -950,7 +927,6 @@ impl std::fmt::Debug for EffectiveConfig {
             .field("max_retries", &self.max_retries)
             .field("requires_openai_auth", &self.requires_openai_auth)
             .field("supports_websockets", &self.supports_websockets)
-            .field("zone_models", &self.zone_models)
             .finish()
     }
 }
@@ -1148,7 +1124,6 @@ pub fn resolve(
         requires_openai_auth,
         supports_websockets,
         model_overrides: config.model_overrides.clone(),
-        zone_models: config.zone_models.clone(),
     };
     if explicit && let Some(connection) = effective.provider_connection(0)? {
         effective.wire_api = Some(connection.protocol.as_str().into());
@@ -1405,6 +1380,7 @@ fn import_codex_from_root(codex_root: impl AsRef<Path>) -> Result<CodexImport, C
             .map(str::to_owned)
     });
     let config = ConfigFile {
+        default_mode: None,
         default_profile: None,
         profiles: BTreeMap::new(),
         backend: Some("openai".into()),
@@ -1424,7 +1400,6 @@ fn import_codex_from_root(codex_root: impl AsRef<Path>) -> Result<CodexImport, C
         requires_openai_auth,
         supports_websockets,
         model_overrides: Vec::new(),
-        zone_models: ZoneModels::default(),
         compaction: None,
     };
     config.validate()?;

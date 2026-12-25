@@ -1,15 +1,12 @@
-#[path = "../src/resources.rs"]
-mod resources;
-
 use std::fs;
 
-use resources::{
-    FootprintPhase, HeadlessFootprintBudget, HeadlessFootprintSummary, HeadlessFootprintVerdict,
-    HeadlessProcessFootprint, MAX_HEADLESS_CPU_PERCENT, MAX_HEADLESS_FOOTPRINT_ROWS,
-    MAX_PROCESS_ROWS, MAX_WORKSPACE_FILES, ProcessClass, ResourceCollector, ResourceError,
-    SignalStatus, WorkspaceScanPolicy,
-};
 use tempfile::tempdir;
+use zenpi::resources::{
+    self, FootprintPhase, HeadlessFootprintBudget, HeadlessFootprintSummary,
+    HeadlessFootprintVerdict, HeadlessProcessFootprint, MAX_HEADLESS_CPU_PERCENT,
+    MAX_HEADLESS_FOOTPRINT_ROWS, MAX_PROCESS_ROWS, MAX_WORKSPACE_FILES, ProcessClass,
+    ResourceCollector, ResourceError, SignalStatus, WorkspaceScanPolicy,
+};
 
 #[test]
 fn bounded_workspace_summary_counts_files_and_bytes() {

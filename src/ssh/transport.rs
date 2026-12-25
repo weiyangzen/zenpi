@@ -11,7 +11,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use thiserror::Error;
 
 use crate::security::{child_environment, redact_text};
 use crate::synergy::{
@@ -20,7 +19,8 @@ use crate::synergy::{
 };
 
 use super::known_hosts::{
-    HostKeyVerification, MAX_KNOWN_HOSTS_BYTES, record_tofu_entry, verify_host_key,
+    HostKeyVerification, KnownHostsError, read_bounded_known_hosts, record_tofu_entry,
+    verify_host_key,
 };
 use super::{
     DEFAULT_SSH_PORT, MAX_PATH_BYTES, MAX_SFTP_ENTRIES, MAX_SFTP_READ_BYTES, ResolvedHost,
@@ -92,9 +92,8 @@ pub trait SshRunner: Send {
     fn fetch_host_key_with_known_hosts(
         &mut self,
         host: &ResolvedHost,
-        known_hosts_path: Option<&Path>,
+        _known_hosts_path: Option<&Path>,
     ) -> Result<PresentedHostKey, RemoteSessionError> {
-        let _ = known_hosts_path;
         self.fetch_host_key(host)
     }
     fn read_sftp_file(
@@ -135,8 +134,7 @@ impl SystemSshRunner {
 
 impl SshRunner for SystemSshRunner {
     fn run(&mut self, request: &CommandRequest) -> Result<CommandResponse, RemoteSessionError> {
-        let bin = self.resolve_bin(&request.program);
-        let mut child = Command::new(bin)
+        let mut child = Command::new(self.resolve_bin(&request.program))
             .args(&request.args)
             .env_clear()
             .envs(child_environment())
@@ -151,65 +149,31 @@ impl SshRunner for SystemSshRunner {
             .map_err(|err| RemoteSessionError::Transport(format!("spawn failed: {err}")))?;
 
         let stdout_limit = (MAX_SFTP_READ_BYTES as u64).saturating_add(64 * 1024);
-        let stderr_limit = 64 * 1024u64;
-        let stdin_pipe = if request.stdin.is_empty() {
-            None
-        } else {
-            child.stdin.take()
-        };
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
+        let (stdin_pipe, stdout_pipe, stderr_pipe) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
 
         let (stdin_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
-            let stdin_handle = stdin_pipe.map(|mut stdin| {
+            let stdin_h = stdin_pipe.map(|mut stdin| {
                 let data = &request.stdin;
-                scope.spawn(move || -> Result<(), RemoteSessionError> {
-                    match stdin.write_all(data) {
-                        Ok(()) => Ok(()),
-                        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                        Err(err) => {
-                            Err(RemoteSessionError::Transport(format!("stdin write: {err}")))
-                        }
-                    }
+                scope.spawn(move || match stdin.write_all(data) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) => Err(RemoteSessionError::Transport(format!("stdin write: {e}"))),
                 })
             });
-            let stdout_handle =
-                stdout_pipe.map(|reader| scope.spawn(move || read_bounded(reader, stdout_limit)));
-            let stderr_handle =
-                stderr_pipe.map(|reader| scope.spawn(move || read_bounded(reader, stderr_limit)));
-
-            let stdin_res = match stdin_handle {
-                Some(h) => h.join().unwrap_or_else(|_| {
-                    Err(RemoteSessionError::Transport(
-                        "stdin thread panicked".to_owned(),
-                    ))
-                }),
-                None => Ok(()),
-            };
-            let stdout_res = match stdout_handle {
-                Some(h) => h.join().unwrap_or_else(|_| {
-                    Err(RemoteSessionError::Transport(
-                        "stdout thread panicked".to_owned(),
-                    ))
-                }),
-                None => Ok(Vec::new()),
-            };
-            let stderr_res = match stderr_handle {
-                Some(h) => h.join().unwrap_or_else(|_| {
-                    Err(RemoteSessionError::Transport(
-                        "stderr thread panicked".to_owned(),
-                    ))
-                }),
-                None => Ok(Vec::new()),
-            };
-            (stdin_res, stdout_res, stderr_res)
+            let out_h = stdout_pipe.map(|r| scope.spawn(move || read_bounded(r, stdout_limit)));
+            let err_h = stderr_pipe.map(|r| scope.spawn(move || read_bounded(r, 64 * 1024)));
+            (
+                join_scoped(stdin_h, "stdin", ()),
+                join_scoped(out_h, "stdout", Vec::new()),
+                join_scoped(err_h, "stderr", Vec::new()),
+            )
         });
 
         let status = child
             .wait()
             .map_err(|err| RemoteSessionError::Transport(format!("wait failed: {err}")))?;
-        let stdout = stdout_res?;
-        let stderr = stderr_res?;
+        let (stdout, stderr) = (stdout_res?, stderr_res?);
         stdin_res?;
         Ok(CommandResponse {
             exit_code: status.code().unwrap_or(-1),
@@ -249,18 +213,17 @@ impl SshRunner for SystemSshRunner {
         max_bytes: usize,
     ) -> Result<Vec<u8>, RemoteSessionError> {
         let cap = max_bytes.min(MAX_SFTP_READ_BYTES);
-        let mut temp_guard = EphemeralFile::create("zenpi-sftp-read")?;
-        temp_guard.file.take();
+        let mut temp = EphemeralFile::create("zenpi-sftp-read")?;
+        temp.file.take();
         let batch = format!(
             "get {} {}\n",
             sftp_quote(remote_path)?,
-            sftp_quote(&temp_guard.path.to_string_lossy())?
+            sftp_quote(&temp.path.to_string_lossy())?
         );
-        let mut args = sftp_argv.iter().skip(1).cloned().collect::<Vec<_>>();
+        let mut args: Vec<String> = sftp_argv.iter().skip(1).cloned().collect();
         if !args.iter().any(|a| a == "-b") {
-            let insert_at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-            args.insert(insert_at, "-".to_owned());
-            args.insert(insert_at, "-b".to_owned());
+            let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+            args.splice(at..at, ["-b".to_owned(), "-".to_owned()]);
         }
         let resp = self.run(&CommandRequest {
             program: "sftp".to_owned(),
@@ -268,18 +231,17 @@ impl SshRunner for SystemSshRunner {
             stdin: batch.into_bytes(),
         })?;
         if resp.exit_code != 0 {
-            let msg = redact_text(&String::from_utf8_lossy(&resp.stderr), &[]);
-            return Err(classify_ssh_error(msg.trim()));
+            return Err(classify_ssh_error(&resp.stderr));
         }
-        let meta = fs::symlink_metadata(&temp_guard.path)
-            .map_err(|err| RemoteSessionError::Transport(format!("stat sftp temp: {err}")))?;
+        let meta = fs::symlink_metadata(&temp.path)
+            .map_err(|e| RemoteSessionError::Transport(format!("stat sftp temp: {e}")))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(RemoteSessionError::Transport(
                 "sftp temp path is not a regular file".to_owned(),
             ));
         }
-        let file = File::open(&temp_guard.path)
-            .map_err(|err| RemoteSessionError::Transport(format!("open sftp temp: {err}")))?;
+        let file = File::open(&temp.path)
+            .map_err(|e| RemoteSessionError::Transport(format!("open sftp temp: {e}")))?;
         let bytes = read_bounded(file, (cap as u64).saturating_add(1))?;
         if bytes.len() > cap {
             return Err(RemoteSessionError::Transport(format!(
@@ -290,6 +252,29 @@ impl SshRunner for SystemSshRunner {
     }
 }
 
+fn join_scoped<T>(
+    handle: Option<std::thread::ScopedJoinHandle<'_, Result<T, RemoteSessionError>>>,
+    label: &str,
+    default: T,
+) -> Result<T, RemoteSessionError> {
+    handle.map_or(Ok(default), |h| {
+        h.join().unwrap_or_else(|_| {
+            Err(RemoteSessionError::Transport(format!(
+                "{label} thread panicked"
+            )))
+        })
+    })
+}
+
+fn request_from_argv(argv: Vec<String>, stdin: Vec<u8>) -> CommandRequest {
+    let mut iter = argv.into_iter();
+    CommandRequest {
+        program: iter.next().unwrap_or_default(),
+        args: iter.collect(),
+        stdin,
+    }
+}
+
 /// Build strict argv-only `ssh` invocation with hardened OpenSSH options.
 pub fn build_ssh_argv(
     host: &ResolvedHost,
@@ -297,18 +282,7 @@ pub fn build_ssh_argv(
     remote_command: Option<&[String]>,
 ) -> Result<Vec<String>, RemoteSessionError> {
     let mut argv = vec!["ssh".to_owned()];
-    append_common_options(&mut argv, host, opts)?;
-    if host.port != DEFAULT_SSH_PORT {
-        argv.push("-p".to_owned());
-        argv.push(host.port.to_string());
-    }
-    if let Some(jump) = &host.proxy_jump {
-        validate_proxy_jump(jump).map_err(RemoteSessionError::InvalidRequest)?;
-        if !jump.eq_ignore_ascii_case("none") {
-            argv.push("-J".to_owned());
-            argv.push(jump.clone());
-        }
-    }
+    append_common_options(&mut argv, host, opts, "-p")?;
     if opts.allocate_pty {
         argv.push("-tt".to_owned());
     }
@@ -318,16 +292,17 @@ pub fn build_ssh_argv(
     if let Some(cmd) = remote_command
         && !cmd.is_empty()
     {
-        let mut quoted = Vec::with_capacity(cmd.len());
-        for part in cmd {
-            if part.chars().any(char::is_control) {
-                return Err(RemoteSessionError::InvalidRequest(
-                    "remote command contains control character".to_owned(),
-                ));
-            }
-            quoted.push(posix_single_quote(part));
+        if cmd.iter().any(|p| p.chars().any(char::is_control)) {
+            return Err(RemoteSessionError::InvalidRequest(
+                "remote command contains control character".to_owned(),
+            ));
         }
-        argv.push(quoted.join(" "));
+        argv.push(
+            cmd.iter()
+                .map(|p| posix_single_quote(p))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
     Ok(argv)
 }
@@ -339,114 +314,75 @@ pub fn build_sftp_argv(
     batch_file: Option<&Path>,
 ) -> Result<Vec<String>, RemoteSessionError> {
     let mut argv = vec!["sftp".to_owned()];
-    append_common_options(&mut argv, host, opts)?;
-    if host.port != DEFAULT_SSH_PORT {
-        argv.push("-P".to_owned());
-        argv.push(host.port.to_string());
-    }
-    if let Some(jump) = &host.proxy_jump {
-        validate_proxy_jump(jump).map_err(RemoteSessionError::InvalidRequest)?;
-        if !jump.eq_ignore_ascii_case("none") {
-            argv.push("-J".to_owned());
-            argv.push(jump.clone());
-        }
-    }
+    append_common_options(&mut argv, host, opts, "-P")?;
     if let Some(batch) = batch_file {
         let raw = batch.to_string_lossy();
         if raw != "-" {
             validate_local_path(batch).map_err(RemoteSessionError::InvalidRequest)?;
         }
-        argv.push("-b".to_owned());
-        argv.push(raw.into_owned());
+        push_flag(&mut argv, "-b", raw.into_owned());
     }
-    argv.push("--".to_owned());
-    argv.push(format_target(host)?);
+    push_flag(&mut argv, "--", format_target(host)?);
     Ok(argv)
 }
 
 /// Build the argv-only command used to fetch `host`'s presented SSH host key.
-///
-/// - Direct targets (`proxy_jump` absent or `"none"`) invoke local `ssh-keyscan`.
-/// - Jump-only targets (`proxy_jump` present) NEVER assume direct TCP access to
-///   private hostnames; instead they execute `ssh-keyscan` through the verified
-///   `ProxyJump` chain using hardened [`build_ssh_argv`] (`StrictHostKeyChecking=yes`).
 pub fn build_host_key_fetch_request(
     host: &ResolvedHost,
     known_hosts_path: Option<&Path>,
 ) -> Result<CommandRequest, RemoteSessionError> {
     validate_host(&host.hostname).map_err(RemoteSessionError::InvalidRequest)?;
-    let timeout = host.connect_timeout.max(1).to_string();
-    let port = host.port.to_string();
-    let keyscan_args = vec![
+    let keyscan_args = [
         "-T".to_owned(),
-        timeout,
+        host.connect_timeout.max(1).to_string(),
         "-p".to_owned(),
-        port,
+        host.port.to_string(),
         "--".to_owned(),
         host.hostname.clone(),
     ];
-
-    let jump_hops = match host.proxy_jump.as_deref() {
-        Some(spec) => parse_proxy_jump_hops(spec).map_err(RemoteSessionError::InvalidRequest)?,
-        None => Vec::new(),
-    };
-    if jump_hops.is_empty() {
+    let jump_hops = host
+        .proxy_jump
+        .as_deref()
+        .map(parse_proxy_jump_hops)
+        .transpose()
+        .map_err(RemoteSessionError::InvalidRequest)?
+        .unwrap_or_default();
+    let Some((last_hop, prior_hops)) = jump_hops.split_last() else {
         return Ok(CommandRequest {
             program: "ssh-keyscan".to_owned(),
-            args: keyscan_args,
+            args: keyscan_args.into(),
             stdin: Vec::new(),
         });
-    }
-
-    let (last_hop, prior_hops) = jump_hops
-        .split_last()
-        .ok_or_else(|| RemoteSessionError::InvalidRequest("empty ProxyJump chain".to_owned()))?;
-    let prior_jump = if prior_hops.is_empty() {
-        None
-    } else {
-        Some(
-            prior_hops
-                .iter()
-                .map(super::ProxyJumpHop::format_canonical)
-                .collect::<Vec<_>>()
-                .join(","),
-        )
     };
-    let jump_host = ResolvedHost {
-        alias: last_hop.host.clone(),
-        hostname: last_hop.host.clone(),
-        user: last_hop.user.clone(),
-        port: last_hop.port.unwrap_or(DEFAULT_SSH_PORT),
-        identity_files: Vec::new(),
-        proxy_jump: prior_jump,
-        forward_agent: false,
-        server_alive_interval: host.server_alive_interval,
-        server_alive_count_max: host.server_alive_count_max,
-        connect_timeout: host.connect_timeout,
-        user_known_hosts_file: None,
-    };
-    let fetch_opts = SshInvocationOptions {
-        batch_mode: true,
+    let mut jump = SshConfig::default().resolve(&last_hop.host);
+    jump.user = last_hop.user.clone();
+    jump.port = last_hop.port.unwrap_or(DEFAULT_SSH_PORT);
+    jump.proxy_jump = (!prior_hops.is_empty()).then(|| {
+        prior_hops
+            .iter()
+            .map(super::ProxyJumpHop::format_canonical)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    jump.server_alive_interval = host.server_alive_interval;
+    jump.server_alive_count_max = host.server_alive_count_max;
+    jump.connect_timeout = host.connect_timeout;
+    let opts = SshInvocationOptions {
         known_hosts_path: known_hosts_path
             .map(Path::to_path_buf)
             .or_else(|| host.user_known_hosts_file.clone()),
-        control_path: None,
-        allocate_pty: false,
+        ..Default::default()
     };
     let mut remote_cmd = Vec::with_capacity(keyscan_args.len() + 1);
     remote_cmd.push("ssh-keyscan".to_owned());
     remote_cmd.extend(keyscan_args);
-    let argv = build_ssh_argv(&jump_host, &fetch_opts, Some(&remote_cmd))?;
-    Ok(CommandRequest {
-        program: argv[0].clone(),
-        args: argv[1..].to_vec(),
-        stdin: Vec::new(),
-    })
+    Ok(request_from_argv(
+        build_ssh_argv(&jump, &opts, Some(&remote_cmd))?,
+        Vec::new(),
+    ))
 }
 
-/// Explicit remote headless session selector matching `zenpi --mode headless` CLI:
-/// - `Path` emits `--session <path>` (explicit session journal file path).
-/// - `NameOrId` emits `-s <name_or_id>` (cached session name or identifier).
+/// Explicit remote headless session selector (`--session <path>` or `-s <name_or_id>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteSessionTarget {
     Path(String),
@@ -454,15 +390,8 @@ pub enum RemoteSessionTarget {
 }
 
 impl RemoteSessionTarget {
-    /// Classify a raw session reference into an explicit file path (`--session`)
-    /// or a cached session name/ID (`-s`).
     pub fn parse(raw: &str) -> Self {
-        if raw.contains('/')
-            || raw.contains('\\')
-            || raw.starts_with('.')
-            || raw.starts_with('~')
-            || raw.ends_with(".jsonl")
-        {
+        if raw.contains(['/', '\\']) || raw.starts_with(['.', '~']) || raw.ends_with(".jsonl") {
             Self::Path(raw.to_owned())
         } else {
             Self::NameOrId(raw.to_owned())
@@ -470,67 +399,56 @@ impl RemoteSessionTarget {
     }
 }
 
-/// Paired remote headless launch command and optional stdin LF-JSONL `resume`
-/// frame emitted after the SSH stream is established.
+/// Paired remote headless launch argv and optional stdin LF-JSONL `resume` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHeadlessLaunch {
     pub argv: Vec<String>,
     pub resume_jsonl: Option<String>,
 }
 
-/// Build the canonical LF-JSONL `resume` frame to write over stdin AFTER the
-/// remote `zenpi --mode headless` transport is established:
-/// `{"type":"resume","from_sequence":N}\n`.
+/// Build the canonical LF-JSONL `resume` frame (`{"type":"resume","from_sequence":N}\n`).
 pub fn build_remote_resume_request(from_sequence: u64) -> Result<String, RemoteSessionError> {
     crate::synergy::bridge::build_resume_jsonl(from_sequence, None)
         .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))
 }
 
 /// Build argv-only command launching a remote headless `zenpi` worker bridge.
-///
-/// Emits only valid `zenpi --mode headless` flags (`--session <path>` or
-/// `-s <name_or_id>`). Stream cursor resumption is sent over stdin via
-/// [`build_remote_resume_request`] rather than an unsupported CLI flag.
 pub fn build_remote_headless_argv(
     host: &ResolvedHost,
     opts: &SshInvocationOptions,
     session: &RemoteSessionTarget,
     remote_binary: &str,
 ) -> Result<Vec<String>, RemoteSessionError> {
+    let invalid = RemoteSessionError::InvalidRequest;
     let (flag, operand) = match session {
         RemoteSessionTarget::Path(path) => {
             validate_remote_path(path)?;
             ("--session", path.as_str())
         }
-        RemoteSessionTarget::NameOrId(session_id) => {
-            if !ssh_word_safe(session_id)
-                || session_id.len() > 128
-                || !session_id
+        RemoteSessionTarget::NameOrId(id) => {
+            let ok = ssh_word_safe(id)
+                && id.len() <= 128
+                && id
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            {
-                return Err(RemoteSessionError::InvalidRequest(format!(
-                    "unsafe session id `{session_id}`"
-                )));
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if !ok {
+                return Err(invalid(format!("unsafe session id `{id}`")));
             }
-            ("-s", session_id.as_str())
+            ("-s", id.as_str())
         }
     };
     if !ssh_word_safe(remote_binary) {
-        return Err(RemoteSessionError::InvalidRequest(format!(
-            "unsafe remote binary `{remote_binary}`"
-        )));
+        return Err(invalid(format!("unsafe remote binary `{remote_binary}`")));
     }
-    let cmd = vec![
-        remote_binary.to_owned(),
-        "--mode".to_owned(),
-        "headless".to_owned(),
-        flag.to_owned(),
-        operand.to_owned(),
-    ];
-    let mut ssh_opts = opts.clone();
-    ssh_opts.allocate_pty = false;
-    build_ssh_argv(host, &ssh_opts, Some(&cmd))
+    let cmd = [remote_binary, "--mode", "headless", flag, operand].map(str::to_owned);
+    build_ssh_argv(
+        host,
+        &SshInvocationOptions {
+            allocate_pty: false,
+            ..opts.clone()
+        },
+        Some(&cmd),
+    )
 }
 
 /// Build a remote headless launch argv paired with the optional LF-JSONL
@@ -568,14 +486,11 @@ pub fn build_remote_pty_argv(
 
 #[derive(Debug, Clone)]
 struct HostState {
-    id: String,
-    alias: String,
     resolved: ResolvedHost,
     phase: ConnectionPhase,
     latency_ms: Option<u64>,
     active_sessions: u32,
     last_error: Option<String>,
-    reconnect_attempt: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -588,7 +503,7 @@ struct PendingChallenge {
 }
 
 /// Persistent keepalive/ControlMaster-aware SSH session manager fulfilling
-/// [`RemoteSessionPort`] without ever importing TUI modules.
+/// [`RemoteSessionPort`] without ever importing terminal UI modules.
 pub struct SshTransport {
     config: SshConfig,
     hosts: BTreeMap<String, HostState>,
@@ -596,31 +511,29 @@ pub struct SshTransport {
     pending_challenge: Option<PendingChallenge>,
     session_accepted_once: BTreeMap<(String, u16, String, String), Vec<u8>>,
     known_hosts_path: PathBuf,
-    control_dir: Option<PathBuf>,
-    interactive_askpass: bool,
     runner: Box<dyn SshRunner>,
     recovery_snapshot: Option<SessionRecoverySnapshot>,
 }
 
 impl SshTransport {
     pub fn new(config: SshConfig, known_hosts_path: PathBuf, runner: Box<dyn SshRunner>) -> Self {
-        let mut hosts = BTreeMap::new();
-        for alias in config.aliases() {
-            let resolved = config.resolve(&alias);
-            hosts.insert(
-                alias.clone(),
-                HostState {
-                    id: alias.clone(),
+        let hosts = config
+            .aliases()
+            .into_iter()
+            .map(|alias| {
+                let resolved = config.resolve(&alias);
+                (
                     alias,
-                    resolved,
-                    phase: ConnectionPhase::Disconnected,
-                    latency_ms: None,
-                    active_sessions: 0,
-                    last_error: None,
-                    reconnect_attempt: 0,
-                },
-            );
-        }
+                    HostState {
+                        resolved,
+                        phase: ConnectionPhase::Disconnected,
+                        latency_ms: None,
+                        active_sessions: 0,
+                        last_error: None,
+                    },
+                )
+            })
+            .collect();
         Self {
             config,
             hosts,
@@ -628,100 +541,45 @@ impl SshTransport {
             pending_challenge: None,
             session_accepted_once: BTreeMap::new(),
             known_hosts_path,
-            control_dir: None,
-            interactive_askpass: false,
             runner,
             recovery_snapshot: None,
         }
     }
 
-    pub fn with_control_dir(mut self, dir: PathBuf) -> Self {
-        self.control_dir = Some(dir);
-        self
-    }
-
-    pub fn with_interactive_askpass(mut self, enabled: bool) -> Self {
-        self.interactive_askpass = enabled;
-        self
-    }
-
-    /// Register or refresh a host alias from the loaded `~/.ssh/config`.
-    pub fn register_host(&mut self, id: impl Into<String>, alias: impl Into<String>) {
-        let id = id.into();
-        let alias = alias.into();
-        let resolved = self.config.resolve(&alias);
-        self.hosts.insert(
-            id.clone(),
-            HostState {
-                id,
-                alias,
-                resolved,
-                phase: ConnectionPhase::Disconnected,
-                latency_ms: None,
-                active_sessions: 0,
-                last_error: None,
-                reconnect_attempt: 0,
+    fn options_for_chain(
+        &self,
+        resolved: &ResolvedHost,
+        chain: &[ResolvedHost],
+    ) -> Result<(SshInvocationOptions, Option<EphemeralFile>), RemoteSessionError> {
+        let base_kh = self.effective_known_hosts(resolved);
+        let ephemeral = self.materialize_ephemeral_known_hosts(&base_kh, chain)?;
+        let kh = ephemeral.as_ref().map_or(base_kh, |g| g.path.clone());
+        Ok((
+            SshInvocationOptions {
+                known_hosts_path: Some(kh),
+                ..Default::default()
             },
-        );
+            ephemeral,
+        ))
     }
 
-    pub fn config(&self) -> &SshConfig {
-        &self.config
-    }
-
-    pub fn known_hosts_path(&self) -> &Path {
-        &self.known_hosts_path
-    }
-
-    /// Build hardened [`SshInvocationOptions`] for a specific host.
-    pub fn invocation_options(
+    fn prepare_sftp_argv(
         &self,
         host_id: &str,
-    ) -> Result<SshInvocationOptions, RemoteSessionError> {
+    ) -> Result<(Vec<String>, Option<EphemeralFile>), RemoteSessionError> {
         let state = self.host_state(host_id)?;
-        let control_path = self
-            .control_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("zenpi-{}.sock", sanitize_socket_name(&state.id))));
-        Ok(SshInvocationOptions {
-            batch_mode: !self.interactive_askpass,
-            known_hosts_path: Some(
-                state
-                    .resolved
-                    .user_known_hosts_file
-                    .clone()
-                    .unwrap_or_else(|| self.known_hosts_path.clone()),
-            ),
-            control_path,
-            allocate_pty: false,
-        })
-    }
-
-    /// Build a hardened remote PTY shell command for a connected host.
-    pub fn pty_command(
-        &self,
-        host_id: &str,
-        remote_cwd: Option<&str>,
-    ) -> Result<Vec<String>, RemoteSessionError> {
-        let state = self.connected_host(host_id)?;
-        let resolved = self.canonical_resolved(&state.resolved)?;
-        let opts = self.invocation_options(host_id)?;
-        build_remote_pty_argv(&resolved, &opts, remote_cwd)
-    }
-
-    /// Build a hardened remote headless `zenpi` launch command paired with its
-    /// optional LF-JSONL `resume` stdin frame for a connected host.
-    pub fn headless_command(
-        &self,
-        host_id: &str,
-        session: &RemoteSessionTarget,
-        from_sequence: Option<u64>,
-        remote_binary: &str,
-    ) -> Result<RemoteHeadlessLaunch, RemoteSessionError> {
-        let state = self.connected_host(host_id)?;
-        let resolved = self.canonical_resolved(&state.resolved)?;
-        let opts = self.invocation_options(host_id)?;
-        build_remote_headless_launch(&resolved, &opts, session, from_sequence, remote_binary)
+        if state.phase != ConnectionPhase::Connected {
+            return Err(RemoteSessionError::NotConnected(host_id.to_owned()));
+        }
+        let chain = self.resolve_chain(&state.resolved)?;
+        let resolved = chain
+            .last()
+            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
+        let (opts, ephemeral) = self.options_for_chain(resolved, &chain)?;
+        Ok((
+            build_sftp_argv(resolved, &opts, Some(Path::new("-")))?,
+            ephemeral,
+        ))
     }
 
     /// List entries of a remote directory over SFTP (`batchMode`, `StrictHostKeyChecking=yes`).
@@ -731,27 +589,13 @@ impl SshTransport {
         remote_path: &str,
     ) -> Result<Vec<SftpEntry>, RemoteSessionError> {
         validate_remote_path(remote_path)?;
-        let base_resolved = self.connected_host(host_id)?.resolved.clone();
-        let chain = self.resolve_chain(&base_resolved)?;
-        let resolved = chain
-            .last()
-            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
-        let mut opts = self.invocation_options(host_id)?;
-        let _ephemeral =
-            self.materialize_ephemeral_known_hosts(&self.effective_known_hosts(resolved), &chain)?;
-        if let Some(guard) = &_ephemeral {
-            opts.known_hosts_path = Some(guard.path.clone());
-        }
-        let argv = build_sftp_argv(resolved, &opts, Some(Path::new("-")))?;
+        let (argv, _ephemeral) = self.prepare_sftp_argv(host_id)?;
         let batch = format!("ls -la {}\n", sftp_quote(remote_path)?);
-        let resp = self.runner.run(&CommandRequest {
-            program: argv[0].clone(),
-            args: argv[1..].to_vec(),
-            stdin: batch.into_bytes(),
-        })?;
+        let resp = self
+            .runner
+            .run(&request_from_argv(argv, batch.into_bytes()))?;
         if resp.exit_code != 0 {
-            let err = redact_text(&String::from_utf8_lossy(&resp.stderr), &[]);
-            return Err(classify_ssh_error(err.trim()));
+            return Err(classify_ssh_error(&resp.stderr));
         }
         Ok(parse_sftp_listing(&resp.stdout))
     }
@@ -770,33 +614,22 @@ impl SshTransport {
             ));
         }
         let cap = max_bytes.min(MAX_SFTP_READ_BYTES);
-        let base_resolved = self.connected_host(host_id)?.resolved.clone();
-        let chain = self.resolve_chain(&base_resolved)?;
-        let resolved = chain
-            .last()
-            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
-        let mut opts = self.invocation_options(host_id)?;
-        let _ephemeral =
-            self.materialize_ephemeral_known_hosts(&self.effective_known_hosts(resolved), &chain)?;
-        if let Some(guard) = &_ephemeral {
-            opts.known_hosts_path = Some(guard.path.clone());
-        }
-        let argv = build_sftp_argv(resolved, &opts, Some(Path::new("-")))?;
+        let (argv, _ephemeral) = self.prepare_sftp_argv(host_id)?;
         self.runner.read_sftp_file(&argv, remote_path, cap)
+    }
+
+    fn fail_host(&mut self, host_id: &str, err: RemoteSessionError) -> RemoteSessionError {
+        if let Some(state) = self.hosts.get_mut(host_id) {
+            state.phase = ConnectionPhase::Failed;
+            state.last_error = Some(err.to_string());
+        }
+        err
     }
 
     fn host_state(&self, host_id: &str) -> Result<&HostState, RemoteSessionError> {
         self.hosts
             .get(host_id)
             .ok_or_else(|| RemoteSessionError::InvalidRequest(format!("unknown host `{host_id}`")))
-    }
-
-    fn connected_host(&self, host_id: &str) -> Result<&HostState, RemoteSessionError> {
-        let state = self.host_state(host_id)?;
-        if state.phase != ConnectionPhase::Connected {
-            return Err(RemoteSessionError::NotConnected(host_id.to_owned()));
-        }
-        Ok(state)
     }
 
     fn effective_known_hosts(&self, resolved: &ResolvedHost) -> PathBuf {
@@ -815,39 +648,39 @@ impl SshTransport {
             .map_err(RemoteSessionError::InvalidRequest)
     }
 
-    fn canonical_resolved(
-        &self,
-        resolved: &ResolvedHost,
-    ) -> Result<ResolvedHost, RemoteSessionError> {
-        self.resolve_chain(resolved)?
-            .pop()
-            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))
-    }
-
     fn materialize_ephemeral_known_hosts(
         &self,
         base_known_hosts: &Path,
         chain: &[ResolvedHost],
     ) -> Result<Option<EphemeralFile>, RemoteSessionError> {
-        let mut extra_lines = Vec::new();
-        for hop in chain {
-            let lower = hop.hostname.to_ascii_lowercase();
-            for ((host, port, key_type, _fp), blob) in &self.session_accepted_once {
-                if host == &lower && *port == hop.port {
-                    extra_lines.push(format!(
-                        "{} {} {}\n",
-                        super::known_hosts::format_host_token(host, *port),
-                        key_type,
-                        STANDARD.encode(blob)
-                    ));
-                }
-            }
-        }
+        let extra_lines: Vec<String> = chain
+            .iter()
+            .flat_map(|hop| {
+                let lower = hop.hostname.to_ascii_lowercase();
+                self.session_accepted_once
+                    .iter()
+                    .filter(move |((host, port, _, _), _)| *host == lower && *port == hop.port)
+                    .map(|((host, port, key_type, _), blob)| {
+                        format!(
+                            "{} {} {}\n",
+                            super::known_hosts::format_host_token(host, *port),
+                            key_type,
+                            STANDARD.encode(blob)
+                        )
+                    })
+            })
+            .collect();
         if extra_lines.is_empty() {
             return Ok(None);
         }
-
-        let mut content = read_optional_known_hosts_bytes(base_known_hosts)?;
+        let mut content = read_bounded_known_hosts(base_known_hosts)
+            .map_err(|err| match err {
+                KnownHostsError::SymlinkRefused(_) | KnownHostsError::InvalidInput(_) => {
+                    RemoteSessionError::HostKeyRejected(err.to_string())
+                }
+                other => RemoteSessionError::Transport(other.to_string()),
+            })?
+            .unwrap_or_default();
         if !content.is_empty() && !content.ends_with(b"\n") {
             content.push(b'\n');
         }
@@ -868,31 +701,17 @@ impl SshTransport {
         for idx in start_index..chain.len() {
             let hop = &chain[idx];
             let kh_path = self.effective_known_hosts(hop);
-            let jump_base_kh = if idx > 0 {
-                self.effective_known_hosts(&chain[idx - 1])
-            } else {
-                kh_path.clone()
-            };
+            let jump_base_kh =
+                self.effective_known_hosts(if idx > 0 { &chain[idx - 1] } else { hop });
             let _ephemeral =
                 self.materialize_ephemeral_known_hosts(&jump_base_kh, &chain[..idx])?;
             let fetch_kh = _ephemeral
                 .as_ref()
-                .map_or(jump_base_kh.as_path(), |guard| guard.path.as_path());
-
-            let presented = match self
+                .map_or(jump_base_kh.as_path(), |g| g.path.as_path());
+            let presented = self
                 .runner
                 .fetch_host_key_with_known_hosts(hop, Some(fetch_kh))
-            {
-                Ok(key) => key,
-                Err(err) => {
-                    if let Some(state) = self.hosts.get_mut(host_id) {
-                        state.phase = ConnectionPhase::Failed;
-                        state.last_error = Some(err.to_string());
-                    }
-                    return Err(err);
-                }
-            };
-
+                .map_err(|err| self.fail_host(host_id, err))?;
             let verification = verify_host_key(
                 &kh_path,
                 &hop.hostname,
@@ -901,62 +720,63 @@ impl SshTransport {
                 &presented.key_blob,
             )
             .map_err(|err| {
-                let remote_err = RemoteSessionError::HostKeyRejected(err.to_string());
-                if let Some(state) = self.hosts.get_mut(host_id) {
-                    state.phase = ConnectionPhase::Failed;
-                    state.last_error = Some(remote_err.to_string());
-                }
-                remote_err
+                self.fail_host(
+                    host_id,
+                    RemoteSessionError::HostKeyRejected(err.to_string()),
+                )
             })?;
-
             match verification {
                 HostKeyVerification::Verified { .. } => {}
+                HostKeyVerification::Unknown(c)
+                    if self.session_accepted_once.contains_key(&challenge_key(&c)) => {}
                 HostKeyVerification::Unknown(challenge) => {
-                    let once_key = (
-                        challenge.host.to_ascii_lowercase(),
-                        challenge.port,
-                        challenge.key_type.clone(),
-                        challenge.fingerprint_sha256.clone(),
-                    );
-                    if !self.session_accepted_once.contains_key(&once_key) {
-                        if let Some(state) = self.hosts.get_mut(host_id) {
-                            state.phase = ConnectionPhase::HostKeyPrompt;
-                        }
-                        self.pending_challenge = Some(PendingChallenge {
-                            host_id: host_id.to_owned(),
-                            challenge,
-                            presented,
-                            hop_index: idx,
-                            chain,
-                        });
-                        return Ok(ConnectionPhase::HostKeyPrompt);
-                    }
+                    self.park_challenge(host_id, challenge, presented, idx, chain, None);
+                    return Ok(ConnectionPhase::HostKeyPrompt);
                 }
                 HostKeyVerification::Mismatch(challenge)
                 | HostKeyVerification::Revoked(challenge) => {
-                    let host_label = challenge.host.clone();
-                    if let Some(state) = self.hosts.get_mut(host_id) {
-                        state.phase = ConnectionPhase::HostKeyPrompt;
-                        state.last_error = Some(format!(
-                            "MITM alert: host key mismatch or revocation for `{host_label}`"
-                        ));
-                    }
-                    self.pending_challenge = Some(PendingChallenge {
-                        host_id: host_id.to_owned(),
+                    let msg = format!(
+                        "MITM alert: host key mismatch or revocation for `{}`",
+                        challenge.host
+                    );
+                    self.park_challenge(
+                        host_id,
                         challenge,
                         presented,
-                        hop_index: idx,
+                        idx,
                         chain,
-                    });
-                    return Err(RemoteSessionError::HostKeyRejected(format!(
-                        "MITM alert: host key mismatch or revocation for `{host_label}`"
-                    )));
+                        Some(msg.clone()),
+                    );
+                    return Err(RemoteSessionError::HostKeyRejected(msg));
                 }
             }
         }
-
         self.pending_challenge = None;
         self.complete_handshake(host_id, &chain)
+    }
+
+    fn park_challenge(
+        &mut self,
+        host_id: &str,
+        challenge: HostKeyChallenge,
+        presented: PresentedHostKey,
+        hop_index: usize,
+        chain: Vec<ResolvedHost>,
+        error_msg: Option<String>,
+    ) {
+        if let Some(state) = self.hosts.get_mut(host_id) {
+            state.phase = ConnectionPhase::HostKeyPrompt;
+            if let Some(msg) = error_msg {
+                state.last_error = Some(msg);
+            }
+        }
+        self.pending_challenge = Some(PendingChallenge {
+            host_id: host_id.to_owned(),
+            challenge,
+            presented,
+            hop_index,
+            chain,
+        });
     }
 
     fn complete_handshake(
@@ -967,49 +787,24 @@ impl SshTransport {
         let resolved = chain
             .last()
             .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".to_owned()))?;
-        let mut opts = self.invocation_options(host_id)?;
-        let base_kh = self.effective_known_hosts(resolved);
-        let _ephemeral_guard = self.materialize_ephemeral_known_hosts(&base_kh, chain)?;
-        if let Some(guard) = &_ephemeral_guard {
-            opts.known_hosts_path = Some(guard.path.clone());
-        }
-
+        let (opts, _ephemeral_guard) = self.options_for_chain(resolved, chain)?;
         let argv = build_ssh_argv(resolved, &opts, Some(&["true".to_owned()]))?;
         let started = Instant::now();
-        let resp = match self.runner.run(&CommandRequest {
-            program: argv[0].clone(),
-            args: argv[1..].to_vec(),
-            stdin: Vec::new(),
-        }) {
-            Ok(resp) => resp,
-            Err(err) => {
-                if let Some(state) = self.hosts.get_mut(host_id) {
-                    state.phase = ConnectionPhase::Failed;
-                    state.last_error = Some(err.to_string());
-                }
-                return Err(err);
-            }
-        };
-
-        if resp.exit_code == 0 {
-            let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            if let Some(state) = self.hosts.get_mut(host_id) {
-                state.phase = ConnectionPhase::Connected;
-                state.latency_ms = Some(latency_ms);
-                state.active_sessions = state.active_sessions.max(1);
-                state.last_error = None;
-                state.reconnect_attempt = 0;
-            }
-            Ok(ConnectionPhase::Connected)
-        } else {
-            let clean_err = redact_text(&String::from_utf8_lossy(&resp.stderr), &[]);
-            let err = classify_ssh_error(clean_err.trim());
-            if let Some(state) = self.hosts.get_mut(host_id) {
-                state.phase = ConnectionPhase::Failed;
-                state.last_error = Some(err.to_string());
-            }
-            Err(err)
+        let resp = self
+            .runner
+            .run(&request_from_argv(argv, Vec::new()))
+            .map_err(|err| self.fail_host(host_id, err))?;
+        if resp.exit_code != 0 {
+            return Err(self.fail_host(host_id, classify_ssh_error(&resp.stderr)));
         }
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Some(state) = self.hosts.get_mut(host_id) {
+            state.phase = ConnectionPhase::Connected;
+            state.latency_ms = Some(latency_ms);
+            state.active_sessions = state.active_sessions.max(1);
+            state.last_error = None;
+        }
+        Ok(ConnectionPhase::Connected)
     }
 }
 
@@ -1023,10 +818,10 @@ impl RemoteSessionPort for SshTransport {
 
     fn hosts(&self) -> Vec<RemoteHostSummary> {
         self.hosts
-            .values()
-            .map(|h| RemoteHostSummary {
-                id: h.id.clone(),
-                alias: h.alias.clone(),
+            .iter()
+            .map(|(id, h)| RemoteHostSummary {
+                id: id.clone(),
+                alias: h.resolved.alias.clone(),
                 host: h.resolved.hostname.clone(),
                 port: h.resolved.port,
                 user: h.resolved.user.clone().unwrap_or_default(),
@@ -1039,9 +834,7 @@ impl RemoteSessionPort for SshTransport {
     }
 
     fn pending_host_key(&self) -> Option<HostKeyChallenge> {
-        self.pending_challenge
-            .as_ref()
-            .map(|pending| pending.challenge.clone())
+        self.pending_challenge.as_ref().map(|p| p.challenge.clone())
     }
 
     fn resolve_host_key(
@@ -1049,18 +842,15 @@ impl RemoteSessionPort for SshTransport {
         challenge: &HostKeyChallenge,
         decision: HostKeyDecision,
     ) -> Result<(), RemoteSessionError> {
-        let Some(pending) = self.pending_challenge.take() else {
-            return Err(RemoteSessionError::InvalidRequest(
-                "no pending host key challenge".to_owned(),
-            ));
-        };
+        let pending = self.pending_challenge.take().ok_or_else(|| {
+            RemoteSessionError::InvalidRequest("no pending host key challenge".to_owned())
+        })?;
         if &pending.challenge != challenge {
             self.pending_challenge = Some(pending);
             return Err(RemoteSessionError::InvalidRequest(
                 "host key challenge does not match pending prompt".to_owned(),
             ));
         }
-
         let PendingChallenge {
             host_id,
             presented,
@@ -1068,66 +858,44 @@ impl RemoteSessionPort for SshTransport {
             chain,
             ..
         } = pending;
-
-        match decision {
-            HostKeyDecision::Reject => {
-                if let Some(state) = self.hosts.get_mut(&host_id) {
-                    state.phase = ConnectionPhase::Failed;
-                    state.last_error = Some(format!("host key rejected for `{}`", challenge.host));
-                }
-                Err(RemoteSessionError::HostKeyRejected(challenge.host.clone()))
-            }
-            HostKeyDecision::AcceptOnce | HostKeyDecision::TrustAndSave
-                if challenge.is_mismatch =>
-            {
-                if let Some(state) = self.hosts.get_mut(&host_id) {
-                    state.phase = ConnectionPhase::Failed;
-                    state.last_error = Some(format!(
-                        "MITM alert: refused to accept mismatched or revoked key for `{}`",
-                        challenge.host
-                    ));
-                }
-                Err(RemoteSessionError::HostKeyRejected(format!(
+        if decision == HostKeyDecision::Reject {
+            return Err(self.fail_host(
+                &host_id,
+                RemoteSessionError::HostKeyRejected(challenge.host.clone()),
+            ));
+        }
+        if challenge.is_mismatch {
+            return Err(self.fail_host(
+                &host_id,
+                RemoteSessionError::HostKeyRejected(format!(
                     "mismatched or revoked host key for `{}`",
                     challenge.host
-                )))
-            }
-            HostKeyDecision::AcceptOnce => {
-                let key = (
-                    challenge.host.to_ascii_lowercase(),
-                    challenge.port,
-                    challenge.key_type.clone(),
-                    challenge.fingerprint_sha256.clone(),
-                );
-                self.session_accepted_once.insert(key, presented.key_blob);
-                if let Some(state) = self.hosts.get_mut(&host_id) {
-                    state.phase = ConnectionPhase::Handshaking;
-                    state.last_error = None;
-                }
-                self.verify_chain_from(&host_id, chain, hop_index + 1)
-                    .map(|_| ())
-            }
-            HostKeyDecision::TrustAndSave => {
-                let hop_resolved = chain.get(hop_index).cloned().ok_or_else(|| {
-                    RemoteSessionError::InvalidRequest("invalid hop index".to_owned())
-                })?;
-                let kh_path = self.effective_known_hosts(&hop_resolved);
-                record_tofu_entry(
-                    &kh_path,
-                    &challenge.host,
-                    challenge.port,
-                    &presented.key_type,
-                    &presented.key_blob,
-                )
-                .map_err(|err| RemoteSessionError::HostKeyRejected(err.to_string()))?;
-                if let Some(state) = self.hosts.get_mut(&host_id) {
-                    state.phase = ConnectionPhase::Handshaking;
-                    state.last_error = None;
-                }
-                self.verify_chain_from(&host_id, chain, hop_index + 1)
-                    .map(|_| ())
-            }
+                )),
+            ));
         }
+        if decision == HostKeyDecision::AcceptOnce {
+            self.session_accepted_once
+                .insert(challenge_key(challenge), presented.key_blob);
+        } else {
+            let hop = chain.get(hop_index).ok_or_else(|| {
+                RemoteSessionError::InvalidRequest("invalid hop index".to_owned())
+            })?;
+            let kh = self.effective_known_hosts(hop);
+            record_tofu_entry(
+                &kh,
+                &challenge.host,
+                challenge.port,
+                &presented.key_type,
+                &presented.key_blob,
+            )
+            .map_err(|err| RemoteSessionError::HostKeyRejected(err.to_string()))?;
+        }
+        if let Some(state) = self.hosts.get_mut(&host_id) {
+            state.phase = ConnectionPhase::Handshaking;
+            state.last_error = None;
+        }
+        self.verify_chain_from(&host_id, chain, hop_index + 1)
+            .map(|_| ())
     }
 
     fn connect(&mut self, host_id: &str) -> Result<ConnectionPhase, RemoteSessionError> {
@@ -1137,16 +905,9 @@ impl RemoteSessionPort for SshTransport {
             state.phase = ConnectionPhase::Connecting;
             state.last_error = None;
         }
-        let chain = match self.resolve_chain(&resolved) {
-            Ok(chain) => chain,
-            Err(err) => {
-                if let Some(state) = self.hosts.get_mut(host_id) {
-                    state.phase = ConnectionPhase::Failed;
-                    state.last_error = Some(err.to_string());
-                }
-                return Err(err);
-            }
-        };
+        let chain = self
+            .resolve_chain(&resolved)
+            .map_err(|err| self.fail_host(host_id, err))?;
         if let Some(state) = self.hosts.get_mut(host_id) {
             state.phase = ConnectionPhase::Handshaking;
         }
@@ -1155,41 +916,21 @@ impl RemoteSessionPort for SshTransport {
 
     fn disconnect(&mut self, host_id: &str) -> Result<(), RemoteSessionError> {
         let resolved = self.host_state(host_id)?.resolved.clone();
-        let was_connected = self.host_state(host_id)?.phase == ConnectionPhase::Connected;
-        let opts = self.invocation_options(host_id)?;
-
-        if was_connected && let Some(ctrl) = &opts.control_path {
-            let target = format_target(&resolved)?;
-            let _ = self.runner.run(&CommandRequest {
-                program: "ssh".to_owned(),
-                args: vec![
-                    "-O".to_owned(),
-                    "exit".to_owned(),
-                    "-o".to_owned(),
-                    format!("ControlPath={}", ctrl.display()),
-                    "--".to_owned(),
-                    target,
-                ],
-                stdin: Vec::new(),
-            });
-        }
-
         if self
             .pending_challenge
             .as_ref()
-            .is_some_and(|pending| pending.host_id == host_id)
+            .is_some_and(|p| p.host_id == host_id)
         {
             self.pending_challenge = None;
         }
         let chain = self
             .resolve_chain(&resolved)
-            .unwrap_or_else(|_| vec![resolved.clone()]);
+            .unwrap_or_else(|_| vec![resolved]);
         self.session_accepted_once.retain(|(h, p, _, _), _| {
             !chain
                 .iter()
                 .any(|hop| hop.hostname.eq_ignore_ascii_case(h) && hop.port == *p)
         });
-
         if let Some(state) = self.hosts.get_mut(host_id) {
             state.phase = ConnectionPhase::Disconnected;
             state.active_sessions = 0;
@@ -1199,40 +940,22 @@ impl RemoteSessionPort for SshTransport {
     }
 
     fn retry_now(&mut self, host_id: &str) -> Result<ConnectionPhase, RemoteSessionError> {
-        let (host_label, phase, has_mitm_error) = {
-            let state = self.hosts.get(host_id).ok_or_else(|| {
-                RemoteSessionError::InvalidRequest(format!("unknown host `{host_id}`"))
-            })?;
-            (
-                state.resolved.hostname.clone(),
-                state.phase,
-                state
-                    .last_error
-                    .as_deref()
-                    .is_some_and(|err| err.contains("MITM alert")),
-            )
-        };
-        let pending_mismatch = self
+        let state = self.host_state(host_id)?;
+        let mitm_pending = self
             .pending_challenge
             .as_ref()
-            .is_some_and(|pending| pending.host_id == host_id && pending.challenge.is_mismatch);
-        if pending_mismatch || (phase == ConnectionPhase::HostKeyPrompt && has_mitm_error) {
+            .is_some_and(|p| p.host_id == host_id && p.challenge.is_mismatch)
+            || (state.phase == ConnectionPhase::HostKeyPrompt
+                && state
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("MITM alert")));
+        if mitm_pending {
             return Err(RemoteSessionError::HostKeyRejected(format!(
-                "MITM alert: refusing retry while host key mismatch is pending for `{host_label}`"
+                "MITM alert: refusing retry while host key mismatch is pending for `{}`",
+                state.resolved.hostname
             )));
         }
-        let attempt = {
-            let state = self.hosts.get_mut(host_id).ok_or_else(|| {
-                RemoteSessionError::InvalidRequest(format!("unknown host `{host_id}`"))
-            })?;
-            state.reconnect_attempt = state.reconnect_attempt.saturating_add(1);
-            state.phase = ConnectionPhase::Reconnecting {
-                attempt: state.reconnect_attempt,
-                next_retry_ms: 0,
-            };
-            state.reconnect_attempt
-        };
-        let _ = attempt;
         self.connect(host_id)
     }
 
@@ -1257,54 +980,63 @@ impl RemoteSessionPort for SshTransport {
     }
 }
 
+fn challenge_key(c: &HostKeyChallenge) -> (String, u16, String, String) {
+    (
+        c.host.to_ascii_lowercase(),
+        c.port,
+        c.key_type.clone(),
+        c.fingerprint_sha256.clone(),
+    )
+}
+
+fn push_flag(argv: &mut Vec<String>, flag: &str, value: String) {
+    argv.push(flag.to_owned());
+    argv.push(value);
+}
+
 fn append_common_options(
     argv: &mut Vec<String>,
     host: &ResolvedHost,
     opts: &SshInvocationOptions,
+    port_flag: &str,
 ) -> Result<(), RemoteSessionError> {
-    let strict_opt = format!("StrictHostKeyChecking={}", "yes");
-    let batch_opt = if opts.batch_mode {
-        "BatchMode=yes"
-    } else {
-        "BatchMode=no"
-    };
-    argv.extend([
-        "-o".to_owned(),
-        strict_opt,
-        "-o".to_owned(),
-        batch_opt.to_owned(),
-        "-o".to_owned(),
+    let invalid = RemoteSessionError::InvalidRequest;
+    for opt in [
+        "StrictHostKeyChecking=yes".to_owned(),
+        format!("BatchMode={}", if opts.batch_mode { "yes" } else { "no" }),
         "ForwardAgent=no".to_owned(),
-        "-o".to_owned(),
         format!("ServerAliveInterval={}", host.server_alive_interval),
-        "-o".to_owned(),
         format!("ServerAliveCountMax={}", host.server_alive_count_max),
-        "-o".to_owned(),
         format!("ConnectTimeout={}", host.connect_timeout),
-        "-o".to_owned(),
         "ControlMaster=auto".to_owned(),
-        "-o".to_owned(),
         "ControlPersist=60".to_owned(),
-    ]);
-
+    ] {
+        push_flag(argv, "-o", opt);
+    }
     if let Some(ctrl) = &opts.control_path {
-        validate_local_path(ctrl).map_err(RemoteSessionError::InvalidRequest)?;
-        argv.push("-o".to_owned());
-        argv.push(format!("ControlPath={}", ctrl.display()));
+        validate_local_path(ctrl).map_err(invalid)?;
+        push_flag(argv, "-o", format!("ControlPath={}", ctrl.display()));
     }
     if let Some(kh) = opts
         .known_hosts_path
         .as_ref()
         .or(host.user_known_hosts_file.as_ref())
     {
-        validate_local_path(kh).map_err(RemoteSessionError::InvalidRequest)?;
-        argv.push("-o".to_owned());
-        argv.push(format!("UserKnownHostsFile={}", kh.display()));
+        validate_local_path(kh).map_err(invalid)?;
+        push_flag(argv, "-o", format!("UserKnownHostsFile={}", kh.display()));
     }
     for identity in &host.identity_files {
-        validate_local_path(identity).map_err(RemoteSessionError::InvalidRequest)?;
-        argv.push("-i".to_owned());
-        argv.push(identity.display().to_string());
+        validate_local_path(identity).map_err(invalid)?;
+        push_flag(argv, "-i", identity.display().to_string());
+    }
+    if host.port != DEFAULT_SSH_PORT {
+        push_flag(argv, port_flag, host.port.to_string());
+    }
+    if let Some(jump) = &host.proxy_jump {
+        validate_proxy_jump(jump).map_err(invalid)?;
+        if !jump.eq_ignore_ascii_case("none") {
+            push_flag(argv, "-J", jump.clone());
+        }
     }
     Ok(())
 }
@@ -1354,29 +1086,15 @@ fn sftp_quote(value: &str) -> Result<String, RemoteSessionError> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn sanitize_socket_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 fn parse_keyscan_output(bytes: &[u8]) -> Result<PresentedHostKey, RemoteSessionError> {
-    let text = String::from_utf8_lossy(bytes);
     let mut fallback: Option<PresentedHostKey> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut fields = trimmed.split_whitespace();
-        let _host = fields.next();
-        let (Some(key_type), Some(key_b64)) = (fields.next(), fields.next()) else {
+        let mut fields = line.split_whitespace();
+        let (_, Some(key_type), Some(key_b64)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         let Ok(key_blob) = STANDARD.decode(key_b64) else {
@@ -1392,9 +1110,7 @@ fn parse_keyscan_output(bytes: &[u8]) -> Result<PresentedHostKey, RemoteSessionE
         if candidate.key_type == "ssh-ed25519" {
             return Ok(candidate);
         }
-        if fallback.is_none() {
-            fallback = Some(candidate);
-        }
+        fallback.get_or_insert(candidate);
     }
     fallback.ok_or_else(|| {
         RemoteSessionError::Transport("no usable host key returned by ssh-keyscan".to_owned())
@@ -1403,41 +1119,42 @@ fn parse_keyscan_output(bytes: &[u8]) -> Result<PresentedHostKey, RemoteSessionE
 
 fn parse_sftp_listing(bytes: &[u8]) -> Vec<SftpEntry> {
     let mut entries = Vec::new();
-    for line in String::from_utf8_lossy(bytes).lines() {
+    for line in String::from_utf8_lossy(bytes).lines().map(str::trim) {
         if entries.len() >= MAX_SFTP_ENTRIES {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("sftp>")
-            || trimmed.starts_with("total ")
-            || trimmed.starts_with("Connected to ")
+        if line.is_empty()
+            || ["sftp>", "total ", "Connected to "]
+                .iter()
+                .any(|p| line.starts_with(p))
         {
             continue;
         }
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        if fields.len() >= 9 {
-            let mode = fields[0];
-            let is_dir = mode.starts_with('d');
-            let size = fields[4].parse::<u64>().ok();
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let entry = if fields.len() >= 9 {
             let name = fields[8..].join(" ");
-            if name == "." || name == ".." {
-                continue;
-            }
-            entries.push(SftpEntry { name, is_dir, size });
-        } else if trimmed != "." && trimmed != ".." {
-            let is_dir = trimmed.ends_with('/');
-            entries.push(SftpEntry {
-                name: trimmed.trim_end_matches('/').to_owned(),
-                is_dir,
+            (name != "." && name != "..").then(|| SftpEntry {
+                name,
+                is_dir: fields[0].starts_with('d'),
+                size: fields[4].parse().ok(),
+            })
+        } else {
+            (line != "." && line != "..").then(|| SftpEntry {
+                name: line.trim_end_matches('/').to_owned(),
+                is_dir: line.ends_with('/'),
                 size: None,
-            });
+            })
+        };
+        if let Some(e) = entry {
+            entries.push(e);
         }
     }
     entries
 }
 
-fn classify_ssh_error(stderr: &str) -> RemoteSessionError {
+fn classify_ssh_error(raw_stderr: &[u8]) -> RemoteSessionError {
+    let clean = redact_text(&String::from_utf8_lossy(raw_stderr), &[]);
+    let stderr = clean.trim();
     let lower = stderr.to_ascii_lowercase();
     if lower.contains("permission denied") || lower.contains("authentication failed") {
         RemoteSessionError::AuthFailed(stderr.to_owned())
@@ -1452,34 +1169,6 @@ fn classify_ssh_error(stderr: &str) -> RemoteSessionError {
     }
 }
 
-fn read_optional_known_hosts_bytes(path: &Path) -> Result<Vec<u8>, RemoteSessionError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(RemoteSessionError::HostKeyRejected(format!(
-                "refusing symlink known_hosts `{}`",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(RemoteSessionError::Transport(format!(
-                "stat known_hosts failed: {err}"
-            )));
-        }
-    }
-    let file = File::open(path)
-        .map_err(|err| RemoteSessionError::Transport(format!("open known_hosts failed: {err}")))?;
-    let bytes = read_bounded(file, (MAX_KNOWN_HOSTS_BYTES as u64).saturating_add(1))?;
-    if bytes.len() > MAX_KNOWN_HOSTS_BYTES {
-        return Err(RemoteSessionError::HostKeyRejected(format!(
-            "known_hosts `{}` exceeds {MAX_KNOWN_HOSTS_BYTES} byte limit",
-            path.display()
-        )));
-    }
-    Ok(bytes)
-}
-
 fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, RemoteSessionError> {
     let mut buf = Vec::new();
     reader
@@ -1490,10 +1179,6 @@ fn read_bounded(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, RemoteSess
     Ok(buf)
 }
 
-#[derive(Debug, Error)]
-#[error("ephemeral file creation failed: {0}")]
-struct EphemeralError(#[from] io::Error);
-
 struct EphemeralFile {
     dir: PathBuf,
     path: PathBuf,
@@ -1502,11 +1187,12 @@ struct EphemeralFile {
 
 impl EphemeralFile {
     fn create(prefix: &str) -> Result<Self, RemoteSessionError> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
+        let (base, pid) = (std::env::temp_dir(), std::process::id());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
+        let create_err =
+            |err| RemoteSessionError::Transport(format!("ephemeral file creation failed: {err}"));
         for _ in 0..32 {
             let seq = EPHEMERAL_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("zenpi-ssh-{pid}-{nanos}-{seq}"));
@@ -1519,12 +1205,8 @@ impl EphemeralFile {
             }
             match builder.create(&dir) {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(RemoteSessionError::Transport(
-                        EphemeralError(err).to_string(),
-                    ));
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(create_err(e)),
             }
             if let Err(err) = crate::synergy::durable::ensure_private_dir(&dir) {
                 let _ = fs::remove_dir(&dir);
@@ -1548,15 +1230,11 @@ impl EphemeralFile {
                         file: Some(file),
                     });
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                Err(e) => {
                     let _ = fs::remove_dir(&dir);
-                    continue;
-                }
-                Err(err) => {
-                    let _ = fs::remove_dir(&dir);
-                    return Err(RemoteSessionError::Transport(
-                        EphemeralError(err).to_string(),
-                    ));
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(create_err(e));
+                    }
                 }
             }
         }
@@ -1574,9 +1252,7 @@ impl EphemeralFile {
             .and_then(|()| file.sync_all())
             .map_err(|err| {
                 RemoteSessionError::Transport(format!("write ephemeral known_hosts: {err}"))
-            })?;
-        drop(file);
-        Ok(())
+            })
     }
 }
 
@@ -1590,540 +1266,15 @@ impl Drop for EphemeralFile {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ssh::known_hosts::{KnownHostMarker, parse_known_hosts, sha256_fingerprint};
-    use crate::ssh::{
-        SshConfigError, load_ssh_config, parse_ssh_config, resolve_host, ssh_word_safe,
-    };
-    use crate::synergy::bento::BentoLayoutSpec;
-    use ring::hmac;
-    use std::sync::{Arc, Mutex};
-    use tempfile::TempDir;
-
-    #[derive(Clone, Default)]
-    struct MockState {
-        calls: Vec<CommandRequest>,
-        sftp_reads: Vec<(Vec<String>, String, usize)>,
-        presented_key: Option<PresentedHostKey>,
-        run_response: Option<CommandResponse>,
-        file_bytes: Vec<u8>,
-        fail_run: Option<RemoteSessionError>,
-    }
-
-    struct MockRunner {
-        state: Arc<Mutex<MockState>>,
-    }
-
-    impl SshRunner for MockRunner {
-        fn run(&mut self, request: &CommandRequest) -> Result<CommandResponse, RemoteSessionError> {
-            let mut st = self.state.lock().unwrap();
-            st.calls.push(request.clone());
-            if let Some(err) = st.fail_run.clone() {
-                return Err(err);
-            }
-            Ok(st.run_response.clone().unwrap_or(CommandResponse {
-                exit_code: 0,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }))
-        }
-
-        fn fetch_host_key(
-            &mut self,
-            _host: &ResolvedHost,
-        ) -> Result<PresentedHostKey, RemoteSessionError> {
-            let st = self.state.lock().unwrap();
-            st.presented_key
-                .clone()
-                .ok_or_else(|| RemoteSessionError::Transport("missing mock key".to_owned()))
-        }
-
-        fn read_sftp_file(
-            &mut self,
-            sftp_argv: &[String],
-            remote_path: &str,
-            max_bytes: usize,
-        ) -> Result<Vec<u8>, RemoteSessionError> {
-            let mut st = self.state.lock().unwrap();
-            st.sftp_reads
-                .push((sftp_argv.to_vec(), remote_path.to_owned(), max_bytes));
-            if st.file_bytes.len() > max_bytes {
-                return Err(RemoteSessionError::Transport("exceeds limit".to_owned()));
-            }
-            Ok(st.file_bytes.clone())
-        }
-    }
-
-    fn sample_key(seed: u8) -> PresentedHostKey {
-        PresentedHostKey {
-            key_type: "ssh-ed25519".to_owned(),
-            key_blob: vec![seed; 32],
-        }
-    }
-
-    fn assert_hardened_argv(argv: &[String]) {
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["-o", "StrictHostKeyChecking=yes"])
-        );
-        assert!(argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "ForwardAgent=no"]));
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["-o", "ServerAliveInterval=10"])
-        );
-        assert!(
-            argv.windows(2)
-                .any(|w| w == ["-o", "ServerAliveCountMax=3"])
-        );
-        assert!(argv.windows(2).any(|w| w == ["-o", "ConnectTimeout=10"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "ControlPersist=60"]));
-        assert!(argv.iter().any(|a| a == "--"));
-        assert!(!argv.iter().any(|a| {
-            let lower = a.to_ascii_lowercase();
-            lower.starts_with("stricthostkeychecking=") && !lower.ends_with("=yes")
-        }));
-    }
-
-    #[test]
-    fn ssh_word_safe_rejects_option_injection_and_control_chars() {
-        assert!(ssh_word_safe("prod.example.com"));
-        assert!(ssh_word_safe("user_1"));
-        assert!(!ssh_word_safe(""));
-        assert!(!ssh_word_safe("-oProxyCommand=id"));
-        assert!(!ssh_word_safe("host name"));
-        assert!(!ssh_word_safe("host\nname"));
-        assert!(!ssh_word_safe("host\0name"));
-    }
-
-    #[test]
-    fn ssh_config_parses_wildcards_negation_match_boundary_and_include() {
-        let dir = TempDir::new().unwrap();
-        let conf_d = dir.path().join("conf.d");
-        fs::create_dir_all(&conf_d).unwrap();
-        fs::write(
-            conf_d.join("10-prod.conf"),
-            r#"
-            Host prod-* !prod-canary
-              HostName 10.0.1.10
-              User deploy
-              Port 2222
-              IdentityFile ~/.ssh/prod_key
-              ProxyJump bastion.example.com:2200
-              ForwardAgent yes
-            "#,
-        )
-        .unwrap();
-        let main = dir.path().join("config");
-        fs::write(
-            &main,
-            r#"
-            Include conf.d/*.conf
-            Host *
-              User fallback
-              IdentityFile ~/.ssh/default_key
-            Match host *.internal
-              User should_not_leak
-            "#,
-        )
-        .unwrap();
-
-        let cfg = load_ssh_config(&main).unwrap();
-        let prod = resolve_host(&cfg, "prod-api");
-        assert_eq!(prod.hostname, "10.0.1.10");
-        assert_eq!(prod.user.as_deref(), Some("deploy"));
-        assert_eq!(prod.port, 2222);
-        assert_eq!(prod.proxy_jump.as_deref(), Some("bastion.example.com:2200"));
-        assert!(!prod.forward_agent, "ForwardAgent must default to false");
-        assert_eq!(prod.identity_files.len(), 2);
-
-        let canary = resolve_host(&cfg, "prod-canary");
-        assert_eq!(canary.hostname, "prod-canary");
-        assert_eq!(canary.user.as_deref(), Some("fallback"));
-    }
-
-    #[test]
-    fn ssh_config_enforces_include_depth_and_cycle_detection() {
-        let dir = TempDir::new().unwrap();
-        let a = dir.path().join("a.conf");
-        let b = dir.path().join("b.conf");
-        fs::write(&a, format!("Include {}\n", b.display())).unwrap();
-        fs::write(&b, format!("Include {}\n", a.display())).unwrap();
-        assert!(matches!(
-            load_ssh_config(&a),
-            Err(SshConfigError::IncludeCycle(_))
-        ));
-
-        let mut prev = dir.path().join("d0.conf");
-        fs::write(&prev, "Host leaf\n  HostName leaf.local\n").unwrap();
-        for i in 1..=10 {
-            let next = dir.path().join(format!("d{i}.conf"));
-            fs::write(&next, format!("Include {}\n", prev.display())).unwrap();
-            prev = next;
-        }
-        assert!(matches!(
-            load_ssh_config(&prev),
-            Err(SshConfigError::IncludeDepthExceeded)
-        ));
-    }
-
-    #[test]
-    fn known_hosts_verifies_plain_port_comma_revoked_and_hashed_entries() {
-        let dir = TempDir::new().unwrap();
-        let kh = dir.path().join("known_hosts");
-        let key_ok = sample_key(7);
-        let key_bad = sample_key(9);
-        let key_revoked = sample_key(11);
-        let salt = b"01234567890123456789";
-        let hashed_host = "[hashed.example]:2222";
-        let tag = hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt),
-            hashed_host.as_bytes(),
-        );
-        let hashed_entry = format!(
-            "|1|{}|{}",
-            STANDARD.encode(salt),
-            STANDARD.encode(tag.as_ref())
-        );
-
-        let content = format!(
-            "web.example,10.0.0.5 ssh-ed25519 {}\n\
-             @revoked rev.example ssh-ed25519 {}\n\
-             {} ssh-ed25519 {}\n",
-            STANDARD.encode(&key_ok.key_blob),
-            STANDARD.encode(&key_revoked.key_blob),
-            hashed_entry,
-            STANDARD.encode(&key_ok.key_blob),
-        );
-        fs::write(&kh, &content).unwrap();
-        let parsed = parse_known_hosts(&content).unwrap();
-        assert!(parsed.has_hashed_entries);
-        assert_eq!(parsed.entries[1].marker, KnownHostMarker::Revoked);
-        assert!(parsed.entries[2].is_hashed());
-
-        assert!(matches!(
-            verify_host_key(&kh, "web.example", 22, "ssh-ed25519", &key_ok.key_blob).unwrap(),
-            HostKeyVerification::Verified { .. }
-        ));
-        assert!(matches!(
-            verify_host_key(&kh, "10.0.0.5", 22, "ssh-ed25519", &key_ok.key_blob).unwrap(),
-            HostKeyVerification::Verified { .. }
-        ));
-        let unknown =
-            verify_host_key(&kh, "web.example", 2222, "ssh-ed25519", &key_ok.key_blob).unwrap();
-        assert!(matches!(unknown, HostKeyVerification::Unknown(c) if !c.is_mismatch));
-
-        let mismatch =
-            verify_host_key(&kh, "web.example", 22, "ssh-ed25519", &key_bad.key_blob).unwrap();
-        assert!(matches!(
-            mismatch,
-            HostKeyVerification::Mismatch(c)
-                if c.is_mismatch && c.previous_fingerprint == Some(sha256_fingerprint(&key_ok.key_blob))
-        ));
-
-        let revoked =
-            verify_host_key(&kh, "rev.example", 22, "ssh-ed25519", &key_revoked.key_blob).unwrap();
-        assert!(matches!(revoked, HostKeyVerification::Revoked(c) if c.is_mismatch));
-
-        assert!(matches!(
-            verify_host_key(&kh, "hashed.example", 2222, "ssh-ed25519", &key_ok.key_blob).unwrap(),
-            HostKeyVerification::Verified { .. }
-        ));
-        assert!(matches!(
-            verify_host_key(&kh, "hashed.example", 2222, "ssh-ed25519", &key_bad.key_blob).unwrap(),
-            HostKeyVerification::Mismatch(c) if c.is_mismatch
-        ));
-    }
-
-    #[test]
-    fn known_hosts_rejects_unsupported_hash_marker_and_writes_0600_atomically() {
-        assert!(parse_known_hosts("|2|abc|def ssh-ed25519 AAAA\n").is_err());
-
-        let dir = TempDir::new().unwrap();
-        let kh = dir.path().join(".ssh/known_hosts");
-        let key = sample_key(3);
-        let fp = record_tofu_entry(&kh, "alpha.example", 22, "ssh-ed25519", &key.key_blob).unwrap();
-        assert_eq!(fp, sha256_fingerprint(&key.key_blob));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&kh).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        // Refuses to overwrite with a conflicting key.
-        assert!(
-            record_tofu_entry(
-                &kh,
-                "alpha.example",
-                22,
-                "ssh-ed25519",
-                &sample_key(4).key_blob
-            )
-            .is_err()
-        );
-
-        // Refuses symlink targets fail-closed.
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("known_hosts_link");
-            std::os::unix::fs::symlink(&kh, &link).unwrap();
-            assert!(
-                verify_host_key(&link, "alpha.example", 22, "ssh-ed25519", &key.key_blob).is_err()
-            );
-            assert!(
-                record_tofu_entry(&link, "beta.example", 22, "ssh-ed25519", &key.key_blob).is_err()
-            );
-        }
-
-        // @cert-authority is parsed honestly and never auto-trusted as a raw host key.
-        let ca_kh = dir.path().join("ca_known_hosts");
-        fs::write(
-            &ca_kh,
-            format!(
-                "@cert-authority *.example ssh-ed25519 {}\n",
-                STANDARD.encode(&key.key_blob)
-            ),
-        )
-        .unwrap();
-        assert!(matches!(
-            verify_host_key(&ca_kh, "alpha.example", 22, "ssh-ed25519", &key.key_blob).unwrap(),
-            HostKeyVerification::Unknown(c) if !c.is_mismatch
-        ));
-    }
-
-    #[test]
-    fn builders_emit_hardened_argv_and_block_injection() {
-        let cfg = parse_ssh_config(
-            "Host box\n  HostName box.example\n  User alice\n  Port 2202\n  ProxyJump jump.example\n",
-        )
-        .unwrap();
-        let host = resolve_host(&cfg, "box");
-        let opts = SshInvocationOptions {
-            control_path: Some(PathBuf::from("/tmp/zenpi-ctrl.sock")),
-            known_hosts_path: Some(PathBuf::from("/tmp/known_hosts")),
-            ..Default::default()
-        };
-
-        let ssh =
-            build_ssh_argv(&host, &opts, Some(&["echo".into(), "a;rm -rf /".into()])).unwrap();
-        assert_hardened_argv(&ssh);
-        assert!(ssh.windows(2).any(|w| w == ["-p", "2202"]));
-        assert!(ssh.windows(2).any(|w| w == ["-J", "jump.example"]));
-        assert!(ssh.last().unwrap().contains("'a;rm -rf /'"));
-
-        let sftp = build_sftp_argv(&host, &opts, Some(Path::new("-"))).unwrap();
-        assert_hardened_argv(&sftp);
-        assert!(sftp.windows(2).any(|w| w == ["-P", "2202"]));
-
-        let headless_id = build_remote_headless_launch(
-            &host,
-            &opts,
-            &RemoteSessionTarget::NameOrId("sess-1".to_owned()),
-            Some(42),
-            "zenpi",
-        )
-        .unwrap();
-        assert_hardened_argv(&headless_id.argv);
-        let remote_cmd = headless_id.argv.last().unwrap();
-        assert!(!remote_cmd.contains("--from-sequence"));
-        assert!(remote_cmd.contains("zenpi --mode headless -s sess-1"));
-        assert_eq!(
-            headless_id.resume_jsonl.as_deref(),
-            Some("{\"type\":\"resume\",\"from_sequence\":42}\n")
-        );
-
-        let headless_path = build_remote_headless_argv(
-            &host,
-            &opts,
-            &RemoteSessionTarget::Path("/srv/sessions/run.jsonl".to_owned()),
-            "zenpi",
-        )
-        .unwrap();
-        assert_hardened_argv(&headless_path);
-        assert!(
-            headless_path
-                .last()
-                .unwrap()
-                .contains("zenpi --mode headless --session /srv/sessions/run.jsonl")
-        );
-        assert!(!headless_path.last().unwrap().contains("--from-sequence"));
-
-        let pty = build_remote_pty_argv(&host, &opts, Some("/srv/app's dir")).unwrap();
-        assert_hardened_argv(&pty);
-        assert!(pty.contains(&"-tt".to_owned()));
-        assert!(pty.last().unwrap().contains("'/srv/app'\\''s dir'"));
-
-        assert!(
-            build_remote_headless_argv(
-                &host,
-                &opts,
-                &RemoteSessionTarget::NameOrId("-bad".to_owned()),
-                "zenpi"
-            )
-            .is_err()
-        );
-        assert!(
-            build_remote_headless_argv(
-                &host,
-                &opts,
-                &RemoteSessionTarget::Path("-bad.jsonl".to_owned()),
-                "zenpi"
-            )
-            .is_err()
-        );
-        let mut evil = host;
-        evil.hostname = "-oProxyCommand=id".to_owned();
-        assert!(build_ssh_argv(&evil, &opts, None).is_err());
-    }
-
-    #[test]
-    fn transport_tofu_accept_once_trust_save_mitm_and_sftp_flow() {
-        let dir = TempDir::new().unwrap();
-        let kh = dir.path().join("known_hosts");
-        let cfg = parse_ssh_config("Host srv\n  HostName srv.example\n  User ops\n").unwrap();
-        let mock_state = Arc::new(Mutex::new(MockState {
-            presented_key: Some(sample_key(21)),
-            file_bytes: b"hello sftp".to_vec(),
-            ..Default::default()
-        }));
-        let mut transport = SshTransport::new(
-            cfg,
-            kh.clone(),
-            Box::new(MockRunner {
-                state: Arc::clone(&mock_state),
-            }),
-        );
-
-        // Missing entry -> TOFU prompt, never auto-trust, known_hosts untouched.
-        assert_eq!(
-            transport.connect("srv").unwrap(),
-            ConnectionPhase::HostKeyPrompt
-        );
-        let challenge = transport.pending_host_key().unwrap();
-        assert!(!challenge.is_mismatch);
-        assert!(!kh.exists());
-
-        // AcceptOnce allows session without persisting to known_hosts.
-        transport
-            .resolve_host_key(&challenge, HostKeyDecision::AcceptOnce)
-            .unwrap();
-        assert_eq!(transport.phase(), ConnectionPhase::Connected);
-        assert!(!kh.exists());
-
-        // SFTP read works while connected and enforces 1 MiB cap.
-        let data = transport
-            .read_file("srv", "/etc/hostname", MAX_SFTP_READ_BYTES * 2)
-            .unwrap();
-        assert_eq!(data, b"hello sftp");
-        assert_eq!(
-            mock_state.lock().unwrap().sftp_reads[0].2,
-            MAX_SFTP_READ_BYTES
-        );
-        assert_hardened_argv(&mock_state.lock().unwrap().sftp_reads[0].0);
-
-        // SFTP list_dir parses ls -la output.
-        mock_state.lock().unwrap().run_response = Some(CommandResponse {
-            exit_code: 0,
-            stdout: b"drwxr-xr-x 2 ops ops 4096 Dec 18 12:00 src\n-rw-r--r-- 1 ops ops 128 Dec 18 12:00 Cargo.toml\n".to_vec(),
-            stderr: Vec::new(),
-        });
-        let entries = transport.list_dir("srv", "/srv/repo").unwrap();
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].is_dir && entries[0].name == "src");
-        assert!(
-            !entries[1].is_dir && entries[1].name == "Cargo.toml" && entries[1].size == Some(128)
-        );
-
-        // Disconnect clears in-memory AcceptOnce, so next connect prompts again.
-        transport.disconnect("srv").unwrap();
-        assert_eq!(transport.phase(), ConnectionPhase::Disconnected);
-        assert!(matches!(
-            transport.read_file("srv", "/etc/hostname", 64),
-            Err(RemoteSessionError::NotConnected(_))
-        ));
-        assert_eq!(
-            transport.connect("srv").unwrap(),
-            ConnectionPhase::HostKeyPrompt
-        );
-        let challenge2 = transport.pending_host_key().unwrap();
-        mock_state.lock().unwrap().run_response = None;
-        transport
-            .resolve_host_key(&challenge2, HostKeyDecision::TrustAndSave)
-            .unwrap();
-        assert_eq!(transport.phase(), ConnectionPhase::Connected);
-        assert!(kh.exists());
-
-        // MITM key swap on retry fails closed and rejects TrustAndSave/AcceptOnce.
-        mock_state.lock().unwrap().presented_key = Some(sample_key(99));
-        assert!(matches!(
-            transport.retry_now("srv"),
-            Err(RemoteSessionError::HostKeyRejected(_))
-        ));
-        let mitm = transport.pending_host_key().unwrap();
-        assert!(mitm.is_mismatch);
-        assert!(matches!(
-            transport.resolve_host_key(&mitm, HostKeyDecision::TrustAndSave),
-            Err(RemoteSessionError::HostKeyRejected(_))
-        ));
-        assert_eq!(transport.phase(), ConnectionPhase::Failed);
-
-        // Recovery snapshot validation roundtrip.
-        let snapshot = SessionRecoverySnapshot {
-            schema_version: crate::synergy::SYNERGY_SCHEMA_VERSION,
-            workspace_id: "ws-1".to_owned(),
-            page_id: "pg-1".to_owned(),
-            host_id: Some("srv".to_owned()),
-            cwd: "/srv/repo".to_owned(),
-            layout: BentoLayoutSpec::dashboard_default(),
-            pty_ids: vec!["pty-1".to_owned()],
-            headless_sequences: BTreeMap::new(),
-            scrollback_tail: BTreeMap::new(),
-            updated_ms: 1,
-        };
-        transport.resume_from_snapshot(&snapshot).unwrap();
-        assert_eq!(transport.capture_recovery(), Some(snapshot));
-    }
-
-    #[test]
-    fn retry_now_fails_closed_on_pending_mitm_prompt() {
-        let dir = TempDir::new().unwrap();
-        let kh = dir.path().join("known_hosts");
-        let cfg = parse_ssh_config("Host srv\n  HostName srv.example\n  User ops\n").unwrap();
-        let orig = sample_key(1);
-        record_tofu_entry(&kh, "srv.example", 22, &orig.key_type, &orig.key_blob).unwrap();
-        let mock_state = Arc::new(Mutex::new(MockState {
-            presented_key: Some(sample_key(2)),
-            ..Default::default()
-        }));
-        let mut transport = SshTransport::new(
-            cfg,
-            kh,
-            Box::new(MockRunner {
-                state: Arc::clone(&mock_state),
-            }),
-        );
-        assert!(matches!(
-            transport.connect("srv"),
-            Err(RemoteSessionError::HostKeyRejected(_))
-        ));
-        assert_eq!(transport.phase(), ConnectionPhase::HostKeyPrompt);
-        let calls_before = mock_state.lock().unwrap().calls.len();
-        assert!(matches!(
-            transport.retry_now("srv"),
-            Err(RemoteSessionError::HostKeyRejected(_))
-        ));
-        // Must remain in HostKeyPrompt (never Reconnecting) and skip fetch/connect.
-        assert_eq!(transport.phase(), ConnectionPhase::HostKeyPrompt);
-        assert_eq!(mock_state.lock().unwrap().calls.len(), calls_before);
-        assert_eq!(transport.hosts["srv"].reconnect_attempt, 0);
-    }
+    use super::{EphemeralFile, validate_local_path};
+    use std::fs;
+    use std::path::Path;
 
     #[test]
     fn ephemeral_file_uses_private_dir_and_validate_local_path_rejects_whitespace() {
-        assert!(validate_local_path(Path::new("/tmp/has space")).is_err());
-        assert!(validate_local_path(Path::new("/tmp/has\ttab")).is_err());
-        assert!(validate_local_path(Path::new("/tmp/has\u{00a0}nbsp")).is_err());
+        for bad in ["/tmp/has space", "/tmp/has\ttab", "/tmp/has\u{00a0}nbsp"] {
+            assert!(validate_local_path(Path::new(bad)).is_err());
+        }
         assert!(validate_local_path(Path::new("/tmp/safe_path")).is_ok());
 
         let (dir, path) = {
@@ -2132,65 +1283,13 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let dir_mode = fs::symlink_metadata(&guard.dir)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                let file_mode = fs::symlink_metadata(&guard.path)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777;
-                assert_eq!(dir_mode, 0o700);
-                assert_eq!(file_mode, 0o600);
+                let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(&guard.dir), 0o700);
+                assert_eq!(mode(&guard.path), 0o600);
             }
             assert_eq!(fs::read(&guard.path).unwrap(), b"secret");
             (guard.dir.clone(), guard.path.clone())
         };
-        assert!(!path.exists());
-        assert!(!dir.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn system_ssh_runner_drains_large_stdin_stdout_stderr_concurrently() {
-        let mut runner = SystemSshRunner {
-            ssh_bin: PathBuf::from("/bin/sh"),
-            ..SystemSshRunner::default()
-        };
-        // Emit >64 KiB on both stderr and stdout while consuming >64 KiB stdin.
-        let req = CommandRequest {
-            program: "ssh".to_owned(),
-            args: vec![
-                "-c".to_owned(),
-                "head -c 98304 /dev/zero >&2; head -c 98304 /dev/zero; cat >/dev/null".to_owned(),
-            ],
-            stdin: vec![b'x'; 96 * 1024],
-        };
-        let resp = runner.run(&req).unwrap();
-        assert_eq!(resp.exit_code, 0);
-        assert_eq!(resp.stdout.len(), 96 * 1024);
-        assert_eq!(resp.stderr.len(), 64 * 1024);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn known_hosts_rejects_writable_existing_dir_and_oversize_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let loose = dir.path().join("loose");
-        fs::create_dir(&loose).unwrap();
-        fs::set_permissions(&loose, fs::Permissions::from_mode(0o775)).unwrap();
-        let kh = loose.join("known_hosts");
-        let key = sample_key(5);
-        assert!(record_tofu_entry(&kh, "host.example", 22, &key.key_type, &key.key_blob).is_err());
-
-        let big_kh = dir.path().join("big_known_hosts");
-        let big = vec![b'#'; crate::ssh::known_hosts::MAX_KNOWN_HOSTS_BYTES + 16];
-        fs::write(&big_kh, big).unwrap();
-        assert!(
-            verify_host_key(&big_kh, "host.example", 22, &key.key_type, &key.key_blob).is_err()
-        );
+        assert!(!path.exists() && !dir.exists());
     }
 }

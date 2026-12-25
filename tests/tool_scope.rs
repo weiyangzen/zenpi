@@ -77,6 +77,7 @@ fn dag_and_websearch_flags_add_their_tools() {
     let registry = ToolRegistry::with_builtin_selection(&BuiltinSelection {
         dag: true,
         websearch: true,
+        session_mail: false,
         only: None,
     })
     .unwrap();
@@ -97,6 +98,7 @@ fn tools_flag_advertises_exactly_the_named_builtins() {
     let registry = ToolRegistry::with_builtin_selection(&BuiltinSelection {
         dag: false,
         websearch: false,
+        session_mail: false,
         only: Some(only),
     })
     .unwrap();

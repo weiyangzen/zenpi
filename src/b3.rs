@@ -395,7 +395,7 @@ impl HandoffRecord {
         Self::from_wire(value)
     }
 
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, B3Error> {
+    fn canonical_bytes(&self) -> Result<Vec<u8>, B3Error> {
         serde_json::to_vec(&HandoffUnsigned {
             schema_version: self.schema_version,
             from: &self.from,
@@ -735,20 +735,6 @@ impl RuntimeIntent {
         };
         intent.validate()?;
         Ok(intent)
-    }
-
-    /// Associate this inert intent with one durable headless idempotency key.
-    /// Both values are validated together so a partially keyed record can
-    /// never enter a session journal.
-    pub fn with_source_request(
-        mut self,
-        request_id: impl Into<String>,
-        fingerprint: impl Into<String>,
-    ) -> Result<Self, B3Error> {
-        self.source_request_id = Some(request_id.into());
-        self.request_fingerprint = Some(fingerprint.into());
-        self.validate()?;
-        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), B3Error> {

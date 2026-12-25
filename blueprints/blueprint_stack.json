@@ -56,7 +56,14 @@
     "unified-bento-engine",
     "headless-agent-bridge-v1",
     "herdr-adaptive-tui",
-    "trajectory-kv-cache"
+    "trajectory-kv-cache",
+    "v5-occam-teardown",
+    "v5-perf-streaming",
+    "tiered-memory-blob-offload",
+    "pi-gpt-responses-parity",
+    "subagent-session-bus",
+    "solo-minimal-tui",
+    "antislop-theme-render"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

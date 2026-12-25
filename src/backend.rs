@@ -27,15 +27,22 @@ use crate::security::{SecretError, SecretHandle, SecretScope};
 use crate::tools::{ToolCall, ToolDefinition};
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/backend_explicit.rs"]
 mod explicit_tests;
 pub(crate) mod transport;
 
+pub use crate::protocols::blob_store::{
+    BlobGcReport, BlobRef, BlobSpliceTable, BlobSplicingReader, DEFAULT_BLOB_TTL_MS,
+    DEFAULT_MAX_BLOB_STORE_BYTES, INLINE_MEDIA_THRESHOLD_BYTES, MAX_MAILBOX_INLINE_SPILL_BYTES,
+    MAX_SESSION_MEDIA_RAM_BYTES, MediaBlobStore,
+};
+
 /// Keep provider responses bounded even when an endpoint omits a content
 /// length.  The core applies the smaller per-turn text limit afterwards.
-pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ATTACHMENTS_PER_TURN: usize = 8;
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 /// Maximum time a blocking Responses body read may hide a cancellation
 /// request. `ureq` has no external abort handle, so the synchronous adapter
 /// uses short receive-body slices and resumes after ordinary slice expiry.
@@ -286,6 +293,14 @@ fn validate_content_reference(
     Ok(())
 }
 
+/// Storage backing for a materialized [`RequestAttachment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentPayload<'a> {
+    Inline(&'a [u8]),
+    SpilledBlob { sha256: &'a str, size_bytes: u64 },
+    External,
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestAttachment {
     pub turn_id: String,
@@ -294,6 +309,43 @@ pub struct RequestAttachment {
     pub data: Option<Vec<u8>>,
     pub size_bytes: Option<u64>,
     pub sha256: Option<String>,
+}
+
+impl RequestAttachment {
+    /// Construct an attachment whose bytes live in `MediaBlobStore` (`data: None` in RAM).
+    pub fn spilled(
+        turn_id: impl Into<String>,
+        input: InputAttachment,
+        filename: Option<String>,
+        sha256: String,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            input,
+            filename,
+            data: None,
+            size_bytes: Some(size_bytes),
+            sha256: Some(sha256),
+        }
+    }
+
+    pub fn payload(&self) -> AttachmentPayload<'_> {
+        if let Some(data) = self.data.as_deref() {
+            AttachmentPayload::Inline(data)
+        } else if self.input.url.is_none()
+            && self.input.file_id.is_none()
+            && let (Some(sha256), Some(size_bytes)) = (self.sha256.as_deref(), self.size_bytes)
+        {
+            AttachmentPayload::SpilledBlob { sha256, size_bytes }
+        } else {
+            AttachmentPayload::External
+        }
+    }
+
+    pub fn is_spilled_blob(&self) -> bool {
+        matches!(self.payload(), AttachmentPayload::SpilledBlob { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -668,6 +720,21 @@ pub enum BackendError {
     Configuration(String),
     #[error("backend transport: {0}")]
     Transport(String),
+    #[error("backend header timeout: {0}")]
+    HeaderTimeout(String),
+    #[error("backend response stream error: {0}")]
+    ResponseStreamError(String),
+    #[error("backend transient stream error: {message}")]
+    StreamTransient {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    #[error("backend usage limit: {message}")]
+    UsageLimit {
+        message: String,
+        plan_type: Option<String>,
+        resets_at: Option<u64>,
+    },
     #[error("backend HTTP status: {status}{}", error_suffix(.body.as_deref()))]
     HttpStatus {
         status: u16,
@@ -704,7 +771,7 @@ impl BackendError {
     /// turn may be retried without parsing display text.
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(_) | Self::HeaderTimeout(_) | Self::StreamTransient { .. } => true,
             Self::HttpStatus { status, .. } => {
                 *status == 408
                     || *status == 409
@@ -713,6 +780,8 @@ impl BackendError {
                     || (*status >= 500 && *status <= 599)
             }
             Self::Configuration(_)
+            | Self::ResponseStreamError(_)
+            | Self::UsageLimit { .. }
             | Self::ContextOverflow { .. }
             | Self::CircuitOpen { .. }
             | Self::InvalidResponse(_)
@@ -729,6 +798,10 @@ impl BackendError {
         match self {
             Self::Configuration(_) => "backend_configuration",
             Self::Transport(_) => "backend_transport",
+            Self::HeaderTimeout(_) => "backend_header_timeout",
+            Self::ResponseStreamError(_) => "backend_response_stream_error",
+            Self::StreamTransient { .. } => "backend_stream_transient",
+            Self::UsageLimit { .. } => "provider_usage_limit",
             // Refine the statuses a host must act on differently.  A 401 is
             // the credential being refused, a 403 is the account not being
             // allowed to do this, and a 429 is a quota the operator can wait
@@ -798,6 +871,71 @@ pub(crate) fn is_context_overflow_text(text: &str) -> bool {
         || (text.contains("input token count") && text.contains("exceeds the maximum"))
 }
 
+/// Transient provider-stream error markers that may be retried when zero
+/// visible deltas or tool calls have been emitted (`OC-007`).
+pub(crate) fn is_stream_transient_text(text: &str) -> bool {
+    const MARKERS: [&str; 9] = [
+        "overloaded_error",
+        "overloaded",
+        "server_error",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "service_unavailable",
+        "temporarily unavailable",
+        "internal_error",
+        "529",
+    ];
+    let lower = text.to_ascii_lowercase();
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Parse ChatGPT / Codex `usage_limit_reached` or `usage_not_included` JSON
+/// error bodies into a crisp non-retried [`BackendError::UsageLimit`].
+fn parse_chatgpt_usage_limit(body: &str) -> Option<BackendError> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let err = parsed.get("error").unwrap_or(&parsed);
+    let kind = err
+        .get("type")
+        .or_else(|| err.get("code"))
+        .and_then(Value::as_str)?;
+    if !matches!(kind, "usage_limit_reached" | "usage_not_included") {
+        return None;
+    }
+    let plan_type = err
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resets_at = err.get("resets_at").and_then(Value::as_u64);
+    let resets_in_secs = err.get("resets_in_seconds").and_then(Value::as_u64);
+    let mut parts = Vec::new();
+    if kind == "usage_not_included" {
+        parts.push("ChatGPT usage not included in current plan".to_owned());
+    } else {
+        parts.push("ChatGPT usage limit reached".to_owned());
+    }
+    if let Some(plan) = &plan_type {
+        parts.push(format!("plan={plan}"));
+    }
+    if let Some(secs) = resets_in_secs {
+        let mins = secs.div_ceil(60);
+        parts.push(format!("resets in {mins}m"));
+    } else if let Some(ts) = resets_at {
+        parts.push(format!("resets_at={ts}"));
+    }
+    if let Some(detail) = err
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        parts.push(bounded_error_text(detail));
+    }
+    Some(BackendError::UsageLimit {
+        message: parts.join(" · "),
+        plan_type,
+        resets_at,
+    })
+}
+
 impl BackendError {
     /// Classifies a non-success HTTP response from its bounded body.
     pub(crate) fn http_status(
@@ -808,6 +946,12 @@ impl BackendError {
         let body = body
             .map(|body| bounded_error_text(&body))
             .filter(|body| !body.is_empty());
+        if (400..500).contains(&status)
+            && let Some(raw) = body.as_deref()
+            && let Some(limit_err) = parse_chatgpt_usage_limit(raw)
+        {
+            return limit_err;
+        }
         let overflow = (400..500).contains(&status)
             && (body.as_deref().is_some_and(is_context_overflow_text)
                 || (status == 413 && body.is_none()));
@@ -828,6 +972,11 @@ impl BackendError {
         let text = bounded_error_text(text);
         if is_context_overflow_text(&text) {
             Self::ContextOverflow { message: text }
+        } else if is_stream_transient_text(&text) {
+            Self::StreamTransient {
+                message: format!("{wire} provider error: {text}"),
+                retry_after_ms: None,
+            }
         } else {
             Self::InvalidResponse(format!("{wire} provider error: {text}"))
         }
@@ -1099,6 +1248,21 @@ impl std::fmt::Debug for OpenAiCompatibleBackend {
             .field("explicit_connection", &self.explicit.is_some())
             .field("capabilities", &self.capabilities())
             .finish()
+    }
+}
+
+/// Maximum length accepted by OpenAI Responses / Codex `prompt_cache_key`
+/// (`pi-mono` `OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64`).
+pub const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
+
+/// Clamp an arbitrary session identifier to `<= 64` ASCII bytes deterministically
+/// (returning it verbatim when already bounded, else its 64-hex SHA-256 digest).
+pub fn clamp_prompt_cache_key(key: &str) -> String {
+    if key.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH && !key.chars().any(char::is_control) {
+        key.to_owned()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(key.as_bytes()))
     }
 }
 
@@ -1591,10 +1755,12 @@ impl OpenAiCompatibleBackend {
             capabilities,
             descriptor: descriptor.as_ref(),
         };
-        let mut body = match &route {
-            Some(route) => protocols::encode_request_for_route(&request, &options, route)?,
-            None => protocols::encode_request(&request, &options)?,
-        };
+        let (encoded, blob_splices) =
+            protocols::blob_store::with_blob_splice_context(|| match &route {
+                Some(route) => protocols::encode_request_for_route(&request, &options, route),
+                None => protocols::encode_request(&request, &options),
+            });
+        let mut body = encoded?;
         // ZE-225: Responses and Codex key their prompt cache by session, so a
         // session's turns land on the same cache shard. Ad-hoc calls outside a
         // session (the `legacy` scope) and DeepSeek's dialect send no key.
@@ -1605,7 +1771,7 @@ impl OpenAiCompatibleBackend {
                 .as_ref()
                 .is_none_or(|route| route.dialect() != crate::providers::Dialect::DeepSeek)
         {
-            body["prompt_cache_key"] = json!(control.scope.session_id);
+            body["prompt_cache_key"] = json!(clamp_prompt_cache_key(&control.scope.session_id));
         }
         let endpoint = if let Some(route) = &route {
             route.url().to_owned()
@@ -1674,18 +1840,22 @@ impl OpenAiCompatibleBackend {
         if request_timeout.is_zero() {
             return Err(BackendError::DeadlineExceeded);
         }
+        let request_idempotency = idempotency_key(&endpoint, request.turn_id, &body)?;
         let mut request_builder = self
             .client
             .post(&endpoint)
             .header("content-type", "application/json")
-            .header(
-                "x-idempotency-key",
-                idempotency_key(&endpoint, request.turn_id, &body)?,
-            );
+            .header("x-idempotency-key", &request_idempotency);
         if wire_api == OpenAiWireApi::AnthropicMessages {
             request_builder = request_builder.header("anthropic-version", "2023-06-01");
         }
         if let (Some(route), Some(auth)) = (&route, auth.as_ref()) {
+            let codex_session_id = if !control.scope.session_id.is_empty() {
+                clamp_prompt_cache_key(&control.scope.session_id)
+            } else {
+                clamp_prompt_cache_key(&control.scope.operation_id)
+            };
+            let client_request_id = clamp_prompt_cache_key(&request_idempotency);
             request_builder = auth
                 .with_secret(auth.policy_digest(), &secret_scope, |secret| {
                     match (route.header_policy(), secret) {
@@ -1708,6 +1878,8 @@ impl OpenAiCompatibleBackend {
                             Ok(request_builder
                                 .header("authorization", format!("Bearer {token}"))
                                 .header("chatgpt-account-id", account)
+                                .header("session-id", &codex_session_id)
+                                .header("x-client-request-id", &client_request_id)
                                 .header("accept", "text/event-stream")
                                 .header("openai-beta", "responses=experimental")
                                 .header("originator", crate::providers::codex::ORIGINATOR)
@@ -1780,7 +1952,17 @@ impl OpenAiCompatibleBackend {
                 // (`transport::with_cancellation`), not a receive timeout.
                 .build();
         }
-        let response = transport::send_json(request_builder, &body, &cancelled);
+        let response = if blob_splices.is_empty() {
+            transport::send_json(request_builder, &body, &cancelled)
+        } else {
+            transport::send_json_with_blobs(
+                request_builder,
+                &body,
+                &blob_splices,
+                protocols::blob_store::MediaBlobStore::default_store(),
+                &cancelled,
+            )
+        };
         control.check_cancelled()?;
         let mut response = response?;
         let status = response.status().as_u16();
@@ -1995,6 +2177,7 @@ impl Backend for OpenAiCompatibleBackend {
                 wire: wire_api,
                 provider,
                 model,
+                identity_scope: route.as_ref().map(|r| r.identity_scope()),
             },
         );
         for turn in transformed.as_deref().unwrap_or(turns) {
@@ -2096,6 +2279,12 @@ impl Backend for OpenAiCompatibleBackend {
         let mut recovered_unauthorized = false;
         loop {
             let mut emitted = false;
+            let mut deferred_failed: Option<ProviderEvent> = None;
+            let can_retry_attempt = attempt < self.max_retries
+                && control.scope.purpose != RequestPurpose::SemanticCompaction
+                && !request
+                    .metadata
+                    .is_some_and(|v| v["purpose"] == "semantic_compaction");
             let result = self.complete_openai(
                 CompletionRequest {
                     turn_id: request.turn_id,
@@ -2122,18 +2311,37 @@ impl Backend for OpenAiCompatibleBackend {
                             "selected model returned an unsupported tool call".into(),
                         ));
                     }
-                    emitted = true;
+                    if matches!(
+                        event,
+                        ProviderEvent::Failed {
+                            retryable: true,
+                            ..
+                        }
+                    ) && !emitted
+                        && can_retry_attempt
+                    {
+                        deferred_failed = Some(event);
+                        return Ok(());
+                    }
+                    if matches!(
+                        event,
+                        ProviderEvent::TextDelta { .. }
+                            | ProviderEvent::ReasoningDelta { .. }
+                            | ProviderEvent::TextDone { .. }
+                            | ProviderEvent::Refusal { .. }
+                            | ProviderEvent::ToolCallDelta { .. }
+                            | ProviderEvent::ToolCallDone { .. }
+                            | ProviderEvent::Completed { .. }
+                    ) {
+                        emitted = true;
+                    }
                     sink(event)
                 },
             );
             if matches!(result, Err(BackendError::HttpStatus { status: 401, .. }))
                 && !emitted
                 && !recovered_unauthorized
-                && attempt < self.max_retries
-                && control.scope.purpose != RequestPurpose::SemanticCompaction
-                && !request
-                    .metadata
-                    .is_some_and(|value| value["purpose"] == "semantic_compaction")
+                && can_retry_attempt
                 && let Some(state) = &self.explicit
                 && matches!(state.connection.auth, AuthBinding::CodexOAuth { .. })
             {
@@ -2158,16 +2366,13 @@ impl Backend for OpenAiCompatibleBackend {
                 attempt = attempt.saturating_add(1);
                 continue;
             }
-            let should_retry = result.as_ref().is_err_and(|error| {
-                !emitted
-                    && error.is_retryable()
-                    && attempt < self.max_retries
-                    && control.scope.purpose != RequestPurpose::SemanticCompaction
-                    && !request
-                        .metadata
-                        .is_some_and(|v| v["purpose"] == "semantic_compaction")
-            });
+            let should_retry = result
+                .as_ref()
+                .is_err_and(|error| !emitted && error.is_retryable() && can_retry_attempt);
             if !should_retry {
+                if let Some(failed) = deferred_failed {
+                    let _ = sink(failed);
+                }
                 let mut circuit = self.circuit.lock().map_err(|_| {
                     BackendError::Transport("provider circuit lock poisoned".into())
                 })?;
@@ -2198,10 +2403,16 @@ impl Backend for OpenAiCompatibleBackend {
                 100_u64.saturating_mul(1_u64 << attempt.saturating_sub(1).min(5)),
             );
             let retry_after = match &result {
-                Err(BackendError::HttpStatus {
-                    retry_after_ms: Some(milliseconds),
-                    ..
-                }) => Duration::from_millis(*milliseconds),
+                Err(
+                    BackendError::HttpStatus {
+                        retry_after_ms: Some(milliseconds),
+                        ..
+                    }
+                    | BackendError::StreamTransient {
+                        retry_after_ms: Some(milliseconds),
+                        ..
+                    },
+                ) => Duration::from_millis(*milliseconds),
                 _ => Duration::ZERO,
             };
             // Add bounded jitter so a large swarm does not retry in lockstep
@@ -2247,34 +2458,142 @@ fn legacy_request_binding(value: &Value) -> Result<BackendRequestBinding, Backen
 }
 
 fn idempotency_key(endpoint: &str, turn_id: &str, body: &Value) -> Result<String, BackendError> {
-    use sha2::{Digest, Sha256};
-
-    let payload = serde_json::to_vec(body).map_err(|_| {
-        BackendError::Configuration("cannot encode provider request identity".into())
-    })?;
-    let mut digest = Sha256::new();
+    let mut writer = crate::protocols::blob_store::HashWriter::new();
     // Retries of identical payloads share an identity; tool continuations in
     // the same outer turn do not. Length prefixes separate arbitrary inputs.
-    digest.update(b"zenpi-provider-request-v2\0");
-    digest.update((endpoint.len() as u64).to_be_bytes());
-    digest.update(endpoint.as_bytes());
-    digest.update((turn_id.len() as u64).to_be_bytes());
-    digest.update(turn_id.as_bytes());
-    digest.update(payload);
-    Ok(format!("zenpi-{:x}", digest.finalize()))
+    // Stream directly into SHA-256 so large bodies never allocate a second copy.
+    writer.update(b"zenpi-provider-request-v2\0");
+    writer.update(&(endpoint.len() as u64).to_be_bytes());
+    writer.update(endpoint.as_bytes());
+    writer.update(&(turn_id.len() as u64).to_be_bytes());
+    writer.update(turn_id.as_bytes());
+    serde_json::to_writer(&mut writer, body).map_err(|_| {
+        BackendError::Configuration("cannot encode provider request identity".into())
+    })?;
+    Ok(format!("zenpi-{}", writer.finalize_hex()))
 }
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn parse_retry_after(value: &str) -> Option<u64> {
-    let delay = if let Ok(seconds) = value.trim().parse::<u64>() {
+/// Parse an RFC-7231 `Retry-After` header value (delta-seconds or HTTP-date)
+/// into bounded milliseconds without an external date-parsing crate.
+pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
+    parse_retry_after_at(value, std::time::SystemTime::now())
+}
+
+pub fn parse_retry_after_at(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let trimmed = value.trim();
+    let delay = if let Ok(seconds) = trimmed.parse::<u64>() {
         Duration::from_secs(seconds)
     } else {
-        let deadline = httpdate::parse_http_date(value.trim()).ok()?;
-        deadline.duration_since(std::time::SystemTime::now()).ok()?
+        let deadline_secs = parse_http_date_unix_secs(trimmed)?;
+        let deadline = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(deadline_secs))?;
+        deadline.duration_since(now).ok()?
     }
     .min(MAX_RETRY_AFTER);
     Some(duration_ms_ceil(delay))
+}
+
+/// Dependency-free RFC-7231 HTTP-date parser supporting `IMF-fixdate`
+/// (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC-850 (`Sunday, 06-Nov-94 08:49:37 GMT`),
+/// and ANSI C `asctime()` (`Sun Nov  6 08:49:37 1994`).
+fn parse_http_date_unix_secs(input: &str) -> Option<u64> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let (day, month, year, time_str) = match tokens.as_slice() {
+        // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+        [_wkday, day, mon, year, time, "GMT"] => (
+            day.parse::<u32>().ok()?,
+            parse_http_month(mon)?,
+            year.parse::<i64>().ok()?,
+            *time,
+        ),
+        // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+        [_wkday, date, time, "GMT"] => {
+            let mut parts = date.split('-');
+            let day = parts.next()?.parse::<u32>().ok()?;
+            let mon = parse_http_month(parts.next()?)?;
+            let yy = parts.next()?.parse::<i64>().ok()?;
+            if parts.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (day, mon, year, *time)
+        }
+        // asctime: "Sun Nov  6 08:49:37 1994"
+        [_wkday, mon, day, time, year] => (
+            day.parse::<u32>().ok()?,
+            parse_http_month(mon)?,
+            year.parse::<i64>().ok()?,
+            *time,
+        ),
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hour = hms.next()?.parse::<u64>().ok()?;
+    let min = hms.next()?.parse::<u64>().ok()?;
+    let sec = hms.next()?.parse::<u64>().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    if day > days_in_month(year, month) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)
+}
+
+fn parse_http_month(mon: &str) -> Option<u32> {
+    match mon {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian days-since-1970-01-01 conversion.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
 }
 
 fn duration_ms_ceil(duration: Duration) -> u64 {
@@ -2326,6 +2645,12 @@ fn validate_route_reasoning(
 fn map_ureq_error(error: ureq::Error) -> BackendError {
     match error {
         ureq::Error::StatusCode(status) => BackendError::http_status(status, None, None),
+        ureq::Error::Timeout(
+            reason @ (ureq::Timeout::RecvResponse
+            | ureq::Timeout::Connect
+            | ureq::Timeout::Resolve
+            | ureq::Timeout::SendRequest),
+        ) => BackendError::HeaderTimeout(format!("{reason:?}")),
         other => BackendError::Transport(other.to_string()),
     }
 }
