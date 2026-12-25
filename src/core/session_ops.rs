@@ -260,7 +260,6 @@ impl Agent {
             active_turn_id: None,
             active_steerable: true,
             model,
-            zone_models: crate::view_model::ZoneModels::default(),
             max_tool_iterations: 1000,
             last_error: None,
             last_request_fingerprint: None,
@@ -1326,19 +1325,34 @@ pub(super) fn restore_resource_state(
         crate::resource_loader::ResourceLoader::new(paths).map_err(resource_agent_error)?;
     let snapshot = loader.reload(cancelled).map_err(resource_agent_error)?;
     let mut expected = BTreeMap::<String, String>::new();
+    let mut events_iter = session.events().iter();
+    let mut turns_iter = session.turns().iter();
     for record in session.records() {
-        let event = &record.value()["event"];
-        if event["type"] == "resources_selected" {
-            expected = serde_json::from_value(event["skill_hashes"].clone()).map_err(|error| {
-                AgentError::InvalidTurn(format!("invalid resource hash checkpoint: {error}"))
-            })?;
-        }
-        let resource = &record.value()["turn"]["metadata"]["resource"];
-        if resource["kind"] == "skill"
-            && let (Some(name), Some(hash)) =
-                (resource["name"].as_str(), resource["source_hash"].as_str())
-        {
-            expected.insert(name.to_owned(), hash.to_owned());
+        match record.kind.as_str() {
+            "event" => {
+                if let Some(event) = events_iter.next()
+                    && event["type"] == "resources_selected"
+                {
+                    expected =
+                        serde_json::from_value(event["skill_hashes"].clone()).map_err(|error| {
+                            AgentError::InvalidTurn(format!(
+                                "invalid resource hash checkpoint: {error}"
+                            ))
+                        })?;
+                }
+            }
+            "turn" => {
+                if let Some(turn) = turns_iter.next()
+                    && let Some(resource) =
+                        turn.metadata.as_ref().and_then(|meta| meta.get("resource"))
+                    && resource["kind"] == "skill"
+                    && let (Some(name), Some(hash)) =
+                        (resource["name"].as_str(), resource["source_hash"].as_str())
+                {
+                    expected.insert(name.to_owned(), hash.to_owned());
+                }
+            }
+            _ => {}
         }
     }
     let stale = snapshot
@@ -1368,9 +1382,8 @@ fn trusted_output_reference(
     use crate::tool_output::{ArtifactRef, OutputError, OutputLimits};
     request.validate()?;
     let mut found: Option<ArtifactRef> = None;
-    for record in session.records() {
-        let event = &record.value()["event"];
-        if record.kind != "event" || event["type"] != "tool_output_captured" {
+    for (sequence, event) in session.event_records() {
+        if event["type"] != "tool_output_captured" {
             continue;
         }
         let Some(artifacts) = event["output_capture"]["artifacts"].as_array() else {
@@ -1393,13 +1406,10 @@ fn trusted_output_reference(
                 return Err(OutputError::Integrity);
             }
             let dispatched = session
-                .records()
-                .iter()
-                .take_while(|prior| prior.sequence < record.sequence)
-                .any(|prior| {
-                    let prior_event = &prior.value()["event"];
-                    prior.kind == "event"
-                        && prior_event["type"] == "tool_execution_started"
+                .event_records()
+                .take_while(|(prior_seq, _)| *prior_seq < sequence)
+                .any(|(_, prior_event)| {
+                    prior_event["type"] == "tool_execution_started"
                         && prior_event["operation_id"] == operation
                         && prior_event["turn_id"] == turn
                         && prior_event["call_id"] == request.call_id

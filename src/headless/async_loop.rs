@@ -463,6 +463,7 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     let mut stopping_since: Option<Instant> = None;
     let mut shutdown_sent = false;
     let mut pending_shutdown: Option<(Option<String>, String, u16)> = None;
+    let mut had_active_jobs = false;
     // An explicit shutdown (request or SIGTERM) cancels after a short grace;
     // EOF lets admitted work finish, bounded by the configured drain.
     let drain_deadline = |explicit: bool| {
@@ -572,9 +573,18 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
             // error instead of silently dropping it.
             let steer_grace_elapsed = stopping_since
                 .is_some_and(|started| started.elapsed() >= drain_deadline(explicit_shutdown));
+            if !jobs.is_empty() {
+                had_active_jobs = true;
+            }
             if jobs.is_empty() && pending_steers.is_empty() && pending_inputs.is_empty() {
                 pending_steers.shrink_to(0);
                 pending_inputs.shrink_to(0);
+                if had_active_jobs {
+                    had_active_jobs = false;
+                    jobs.shrink_to(0);
+                    request_to_job.shrink_to(0);
+                    release_idle_allocator_pages();
+                }
             }
             promote_pending_steers(
                 &runner,
@@ -1379,4 +1389,33 @@ where
         }
     }
     Ok(())
+}
+
+/// Ask the platform allocator to return freed empty magazines/pages to the OS
+/// when a headless worker transitions from active turn execution back to idle.
+/// Keeps post-task fleet RSS compact without affecting active throughput.
+fn release_idle_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL for `zone` and `0` for `goal` is Apple's
+        // documented `<malloc/malloc.h>` API to release as many unused pages as
+        // possible across all registered malloc zones.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is glibc's documented API to release free
+        // heap pages back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }

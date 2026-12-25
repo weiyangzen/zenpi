@@ -131,11 +131,17 @@ impl SeenSequenceTracker {
     }
 }
 
-/// Wire command matching `zenpi`'s headless JSONL resume contract:
-/// `{"type":"resume","from_sequence":N}`.
+const fn default_resume_schema_version() -> u16 {
+    crate::protocol::PROTOCOL_VERSION
+}
+
+/// Wire command matching `zenpi`'s headless JSONL v2 resume contract:
+/// `{"schema_version":2,"type":"resume","from_sequence":N}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeadlessResumeCommand {
+    #[serde(default = "default_resume_schema_version")]
+    pub schema_version: u16,
     #[serde(rename = "type")]
     pub kind: String,
     pub from_sequence: u64,
@@ -144,6 +150,7 @@ pub struct HeadlessResumeCommand {
 impl HeadlessResumeCommand {
     pub fn new(from_sequence: u64) -> Self {
         Self {
+            schema_version: default_resume_schema_version(),
             kind: "resume".to_owned(),
             from_sequence,
         }

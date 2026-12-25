@@ -3037,7 +3037,7 @@ fn files_list_is_selected_read_only_bounded_and_revoke_fenced() {
     std::fs::create_dir(child.join("credentials")).unwrap();
     std::fs::File::create(child.join("large.bin"))
         .unwrap()
-        .set_len(10 * 1024 * 1024 + 1)
+        .set_len(zenpi::backend::MAX_ATTACHMENT_BYTES as u64 + 1)
         .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("PRIMARY_ONLY"), child.join("link")).unwrap();

@@ -5,6 +5,7 @@
 //! malformed trailing line, and append again without rewriting the transcript.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -131,31 +132,49 @@ impl SessionError {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DecodedRecord {
-    #[serde(alias = "header")]
-    Session {
-        version: u32,
-        session_id: String,
-        created_at_ms: u64,
-        cwd: String,
-    },
-    Turn {
-        turn: Turn,
-    },
-    Handoff {
-        handoff: Handoff,
-    },
-    HandoffRecord {
-        handoff: HandoffRecord,
-    },
-    RuntimeIntent {
-        intent: Box<RuntimeIntent>,
-    },
-    Event {
-        event: Value,
-    },
+#[derive(Debug, Default)]
+enum Present<T> {
+    #[default]
+    Absent,
+    Present(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Present<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::Present)
+    }
+}
+
+/// Single-pass deserialization envelope for journal recovery (`ZPP-010`/`ZPM-010`).
+/// Avoids serde's internally-tagged `Content` buffering and double JSON parsing.
+#[derive(Deserialize)]
+struct SinglePassLine<'a> {
+    #[serde(default)]
+    schema_version: Option<u64>,
+    #[serde(default, borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default, borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    tree_entry: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
+    created_at_ms: Option<u64>,
+    #[serde(default, borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default)]
+    turn: Present<Turn>,
+    #[serde(default)]
+    handoff: Present<Value>,
+    #[serde(default)]
+    intent: Present<Box<RuntimeIntent>>,
+    #[serde(default)]
+    event: Present<Value>,
 }
 
 /// A recoverable session and its in-memory projection.
@@ -450,10 +469,6 @@ struct LineEnvelope<'a> {
     seq: Option<u64>,
     #[serde(default)]
     kind: Option<&'a str>,
-    #[serde(default)]
-    timestamp_ms: Option<u64>,
-    #[serde(default)]
-    tree_entry: Option<serde::de::IgnoredAny>,
 }
 
 impl SessionStore {
@@ -793,11 +808,44 @@ impl SessionStore {
                     continue;
                 }
 
-                // Single-pass borrowed envelope check before deserializing payload.
-                let envelope = match serde_json::from_slice::<LineEnvelope<'_>>(line) {
-                    Ok(env) => env,
+                // Single-pass borrowed decode (zero serde Content buffering, zero double parse).
+                let parsed = match serde_json::from_slice::<SinglePassLine<'_>>(line) {
+                    Ok(parsed) => parsed,
                     Err(error) => {
-                        torn_tail |= !has_nl;
+                        // Preserve exact envelope-first warnings (e.g. unsupported future schema
+                        // with unknown payload shape) without slowing down valid records.
+                        if let Ok(env) = serde_json::from_slice::<LineEnvelope<'_>>(line) {
+                            if let Some(version) = env.schema_version
+                                && version != u64::from(SESSION_VERSION)
+                            {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: "ignored unsupported session schema".into(),
+                                });
+                                continue;
+                            }
+                            if let Some(expected) =
+                                header.as_ref().map(|item| item.session_id.as_str())
+                                && env.session_id.is_some_and(|actual| actual != expected)
+                            {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: "ignored record from another session".into(),
+                                });
+                                continue;
+                            }
+                            if let Some(sequence) = env.seq
+                                && last_seq.is_some_and(|last| sequence <= last)
+                            {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: "ignored non-monotonic sequence".into(),
+                                });
+                                continue;
+                            }
+                        } else {
+                            torn_tail |= !has_nl;
+                        }
                         warnings.push(RecoveryWarning {
                             line: line_number,
                             reason: format!("ignored malformed record: {error}"),
@@ -805,7 +853,7 @@ impl SessionStore {
                         continue;
                     }
                 };
-                if let Some(version) = envelope.schema_version
+                if let Some(version) = parsed.schema_version
                     && version != u64::from(SESSION_VERSION)
                 {
                     warnings.push(RecoveryWarning {
@@ -815,7 +863,10 @@ impl SessionStore {
                     continue;
                 }
                 if let Some(expected) = header.as_ref().map(|item| item.session_id.as_str())
-                    && envelope.session_id.is_some_and(|actual| actual != expected)
+                    && parsed
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|actual| actual != expected)
                 {
                     warnings.push(RecoveryWarning {
                         line: line_number,
@@ -823,7 +874,7 @@ impl SessionStore {
                     });
                     continue;
                 }
-                let sequence = envelope.seq;
+                let sequence = parsed.seq;
                 if let Some(sequence) = sequence
                     && last_seq.is_some_and(|last| sequence <= last)
                 {
@@ -833,17 +884,34 @@ impl SessionStore {
                     });
                     continue;
                 }
-                let record = match serde_json::from_slice::<DecodedRecord>(line) {
-                    Ok(record) => record,
-                    Err(error) => {
+                let kind_str = match parsed.kind.as_deref() {
+                    Some(
+                        k @ ("session" | "header" | "turn" | "handoff" | "handoff_record"
+                        | "runtime_intent" | "event"),
+                    ) => k,
+                    _ => {
                         warnings.push(RecoveryWarning {
                             line: line_number,
-                            reason: format!("ignored malformed record: {error}"),
+                            reason: "ignored malformed record: missing or unknown record kind"
+                                .into(),
                         });
                         continue;
                     }
                 };
-                if header.is_none() && !matches!(&record, DecodedRecord::Session { .. }) {
+                let is_session = matches!(kind_str, "session" | "header");
+                if is_session
+                    && (parsed.version.is_none()
+                        || parsed.session_id.is_none()
+                        || parsed.created_at_ms.is_none()
+                        || parsed.cwd.is_none())
+                {
+                    warnings.push(RecoveryWarning {
+                        line: line_number,
+                        reason: "ignored malformed record: incomplete session header".into(),
+                    });
+                    continue;
+                }
+                if header.is_none() && !is_session {
                     warnings.push(RecoveryWarning {
                         line: line_number,
                         reason: "ignored record before session header".into(),
@@ -858,17 +926,16 @@ impl SessionStore {
                     });
                     continue;
                 };
-                let envelope_kind = envelope.kind.unwrap_or("unknown").to_owned();
-                let envelope_ts = envelope.timestamp_ms;
-                let envelope_has_tree = envelope.tree_entry.is_some();
+                let envelope_kind = kind_str.to_owned();
+                let envelope_ts = parsed.timestamp_ms;
+                let envelope_has_tree = parsed.tree_entry.is_some();
 
-                let accepted = match record {
-                    DecodedRecord::Session {
-                        version,
-                        session_id,
-                        created_at_ms,
-                        cwd,
-                    } => {
+                let accepted = match kind_str {
+                    "session" | "header" => {
+                        let version = parsed.version.unwrap();
+                        let session_id = parsed.session_id.unwrap().into_owned();
+                        let created_at_ms = parsed.created_at_ms.unwrap();
+                        let cwd = parsed.cwd.unwrap().into_owned();
                         if version != SESSION_VERSION {
                             warnings.push(RecoveryWarning {
                                 line: line_number,
@@ -891,72 +958,137 @@ impl SessionStore {
                             true
                         }
                     }
-                    DecodedRecord::Turn { turn } => match turn.validate() {
-                        Ok(()) => {
-                            turns.push(turn);
-                            true
-                        }
-                        Err(error) => {
+                    "turn" => match parsed.turn {
+                        Present::Present(turn) => match turn.validate() {
+                            Ok(()) => {
+                                turns.push(turn);
+                                true
+                            }
+                            Err(error) => {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: format!("ignored invalid turn: {error}"),
+                                });
+                                false
+                            }
+                        },
+                        Present::Absent => {
                             warnings.push(RecoveryWarning {
                                 line: line_number,
-                                reason: format!("ignored invalid turn: {error}"),
+                                reason: "ignored malformed record: missing field `turn`".into(),
                             });
                             false
                         }
                     },
-                    DecodedRecord::Handoff { handoff } => {
-                        if handoff.validate().is_err() {
+                    "handoff" => match parsed.handoff {
+                        Present::Present(raw) => match serde_json::from_value::<Handoff>(raw) {
+                            Ok(handoff) if handoff.validate().is_ok() => {
+                                handoffs.push(handoff);
+                                true
+                            }
+                            Ok(_) => {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: "ignored invalid handoff".into(),
+                                });
+                                false
+                            }
+                            Err(error) => {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: format!("ignored malformed record: {error}"),
+                                });
+                                false
+                            }
+                        },
+                        Present::Absent => {
                             warnings.push(RecoveryWarning {
                                 line: line_number,
-                                reason: "ignored invalid handoff".into(),
+                                reason: "ignored malformed record: missing field `handoff`".into(),
                             });
                             false
-                        } else {
-                            handoffs.push(handoff);
-                            true
                         }
-                    }
-                    DecodedRecord::HandoffRecord { handoff } => {
-                        if handoff.validate().is_err()
-                            || header
-                                .as_ref()
-                                .is_some_and(|item| item.session_id != handoff.session_id)
-                        {
+                    },
+                    "handoff_record" => match parsed.handoff {
+                        Present::Present(raw) => {
+                            match serde_json::from_value::<HandoffRecord>(raw) {
+                                Ok(handoff)
+                                    if handoff.validate().is_ok()
+                                        && !header.as_ref().is_some_and(|item| {
+                                            item.session_id != handoff.session_id
+                                        }) =>
+                                {
+                                    handoff_records.push(handoff);
+                                    true
+                                }
+                                Ok(_) => {
+                                    warnings.push(RecoveryWarning {
+                                        line: line_number,
+                                        reason: "ignored invalid handoff record".into(),
+                                    });
+                                    false
+                                }
+                                Err(error) => {
+                                    warnings.push(RecoveryWarning {
+                                        line: line_number,
+                                        reason: format!("ignored malformed record: {error}"),
+                                    });
+                                    false
+                                }
+                            }
+                        }
+                        Present::Absent => {
                             warnings.push(RecoveryWarning {
                                 line: line_number,
-                                reason: "ignored invalid handoff record".into(),
+                                reason: "ignored malformed record: missing field `handoff`".into(),
                             });
                             false
-                        } else {
-                            handoff_records.push(handoff);
-                            true
                         }
-                    }
-                    DecodedRecord::RuntimeIntent { intent } => {
-                        let intent = *intent;
-                        if intent.validate().is_err()
-                            || header
-                                .as_ref()
-                                .is_some_and(|item| item.session_id != intent.session_id)
-                        {
+                    },
+                    "runtime_intent" => match parsed.intent {
+                        Present::Present(intent) => {
+                            let intent = *intent;
+                            if intent.validate().is_err()
+                                || header
+                                    .as_ref()
+                                    .is_some_and(|item| item.session_id != intent.session_id)
+                            {
+                                warnings.push(RecoveryWarning {
+                                    line: line_number,
+                                    reason: "ignored invalid runtime intent".into(),
+                                });
+                                false
+                            } else {
+                                runtime_intents.push(intent);
+                                true
+                            }
+                        }
+                        Present::Absent => {
                             warnings.push(RecoveryWarning {
                                 line: line_number,
-                                reason: "ignored invalid runtime intent".into(),
+                                reason: "ignored malformed record: missing field `intent`".into(),
                             });
                             false
-                        } else {
-                            runtime_intents.push(intent);
+                        }
+                    },
+                    "event" => match parsed.event {
+                        Present::Present(event) => {
+                            if event.get("type").and_then(Value::as_str) == Some("session_tree") {
+                                has_tree_records = true;
+                            }
+                            event_values.push(event);
+                            events += 1;
                             true
                         }
-                    }
-                    DecodedRecord::Event { event } => {
-                        if event.get("type").and_then(Value::as_str) == Some("session_tree") {
-                            has_tree_records = true;
+                        Present::Absent => {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored malformed record: missing field `event`".into(),
+                            });
+                            false
                         }
-                        event_values.push(event);
-                        events += 1;
-                        true
-                    }
+                    },
+                    _ => false,
                 };
                 if accepted {
                     last_seq = Some(record_sequence);
@@ -1482,6 +1614,27 @@ impl SessionStore {
 
     pub fn events(&self) -> &[Value] {
         &self.event_values
+    }
+
+    /// Chronological `(sequence, &event)` pairs backed directly by in-memory
+    /// `event_values` (zero disk re-reads through `RecordSlot::value`).
+    pub fn event_records(&self) -> impl Iterator<Item = (u64, &Value)> {
+        self.records
+            .iter()
+            .filter(|record| record.kind == "event")
+            .map(|record| record.sequence)
+            .zip(self.event_values.iter())
+    }
+
+    /// Reverse-chronological `(sequence, &event)` pairs backed directly by
+    /// in-memory `event_values` (zero disk re-reads).
+    pub fn event_records_rev(&self) -> impl Iterator<Item = (u64, &Value)> {
+        self.records
+            .iter()
+            .rev()
+            .filter(|record| record.kind == "event")
+            .map(|record| record.sequence)
+            .zip(self.event_values.iter().rev())
     }
 
     /// Commit a validated semantic summary through this journal's sole writer.

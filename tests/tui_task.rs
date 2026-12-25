@@ -298,17 +298,19 @@ fn production_loop_streams_an_answer_and_exits() {
     let transcript = wait_for(&screen, "the streamed answer", |buffer| {
         transcript_lines(buffer).iter().any(|l| l.contains(ANSWER))
     });
+    // v5 anti-slop (ZPT-013): compact inline `› ` user prompt and indented assistant body
+    // without standalone "You" / "Agent" header rows.
     assert!(
-        transcript.iter().any(|l| l.trim() == "You"),
+        transcript
+            .iter()
+            .any(|l| l.contains("› ") && l.contains(PROMPT)),
         "{transcript:?}"
     );
     assert!(
-        transcript.iter().any(|l| l.contains(PROMPT)),
-        "{transcript:?}"
-    );
-    assert!(
-        transcript.iter().any(|l| l.trim() == "Agent"),
-        "{transcript:?}"
+        !transcript
+            .iter()
+            .any(|l| matches!(l.trim(), "You" | "Agent")),
+        "standalone You/Agent rows must remain retired: {transcript:?}"
     );
     assert!(
         transcript.iter().any(|l| l.contains(ANSWER)),
