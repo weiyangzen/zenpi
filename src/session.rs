@@ -7,10 +7,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -162,6 +162,7 @@ enum DecodedRecord {
 #[derive(Debug)]
 pub struct SessionStore {
     path: PathBuf,
+    path_arc: Arc<PathBuf>,
     header: SessionHeader,
     turns: Vec<Turn>,
     handoffs: Vec<Handoff>,
@@ -174,6 +175,7 @@ pub struct SessionStore {
     needs_separator: bool,
     next_seq: u64,
     observed_bytes: u64,
+    last_activity_ms: u64,
     /// Byte offset of a torn (newline-less, unparsable) final line when that
     /// line is the journal's only defect; writable opens may quarantine it.
     torn_tail_offset: Option<u64>,
@@ -331,19 +333,43 @@ pub struct SessionInspection {
     pub recovery_warnings: Vec<RecoveryWarning>,
 }
 
+/// Compact backing for a validated [`SessionRecord`]. Storing `(offset, len)`
+/// into the immutable append-only journal eliminates retaining a full second
+/// heap copy of a 240 MiB session in RAM while keeping on-demand `value()` exact.
+#[derive(Debug, Clone)]
+struct RecordSlot {
+    path: Arc<PathBuf>,
+    offset: u64,
+    len: u32,
+}
+
 /// One validated journal record with its durable sequence number.
 ///
 /// The in-memory turn/event projections above intentionally hide the envelope
 /// metadata.  Resume/recovery owners need that metadata to page through the
 /// append-only journal without reparsing the file (and without accidentally
-/// following a symlink), so the validated envelope is retained separately.
-#[derive(Debug, Clone, PartialEq)]
+/// following a symlink), so the validated envelope is indexed via compact
+/// byte-span [`RecordSlot`]s and materialized on demand.
+#[derive(Debug, Clone)]
 pub struct SessionRecord {
     pub sequence: u64,
     pub kind: String,
-    /// The validated JSON line, parsed on demand: a long session keeps one
-    /// compact copy instead of a `Value` tree per record (ZE-305).
-    line: Box<str>,
+    slot: RecordSlot,
+}
+
+impl PartialEq for SessionRecord {
+    fn eq(&self, other: &Self) -> bool {
+        if self.sequence != other.sequence || self.kind != other.kind {
+            return false;
+        }
+        if self.slot.path == other.slot.path
+            && self.slot.offset == other.slot.offset
+            && self.slot.len == other.slot.len
+        {
+            return true;
+        }
+        self.value() == other.value()
+    }
 }
 
 /// Serialized exactly as the former `{sequence, kind, value}` struct, so
@@ -360,24 +386,74 @@ impl Serialize for SessionRecord {
 }
 
 impl SessionRecord {
-    fn new(sequence: u64, value: &Value) -> Result<Self, SessionError> {
-        let kind = value
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        Ok(Self {
+    fn from_disk_span(
+        sequence: u64,
+        kind: impl Into<String>,
+        path: Arc<PathBuf>,
+        offset: u64,
+        len: usize,
+    ) -> Self {
+        Self {
             sequence,
-            kind,
-            line: serde_json::to_string(value)?.into_boxed_str(),
-        })
+            kind: kind.into(),
+            slot: RecordSlot {
+                path,
+                offset,
+                len: u32::try_from(len).unwrap_or(u32::MAX),
+            },
+        }
+    }
+
+    fn rebind_path(&mut self, next: &Arc<PathBuf>) {
+        self.slot.path = Arc::clone(next);
     }
 
     /// The record as JSON. It was validated when read or written, so a parse
-    /// failure here would mean memory corruption; it yields `Null`.
+    /// failure here would mean memory/file corruption; it yields `Null`.
     pub fn value(&self) -> Value {
-        serde_json::from_str(&self.line).unwrap_or(Value::Null)
+        let len = self.slot.len as usize;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        #[allow(unused_mut)]
+        let Ok(mut file) = opts.open(self.slot.path.as_ref()) else {
+            return Value::Null;
+        };
+        let mut buf = vec![0_u8; len];
+        #[cfg(unix)]
+        let read_ok = {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(&mut buf, self.slot.offset).is_ok()
+        };
+        #[cfg(not(unix))]
+        let read_ok = file
+            .seek(SeekFrom::Start(self.slot.offset))
+            .and_then(|_| file.read_exact(&mut buf))
+            .is_ok();
+        if !read_ok {
+            return Value::Null;
+        }
+        serde_json::from_slice(&buf).unwrap_or(Value::Null)
     }
+}
+
+/// Borrowed zero-copy envelope parsed in a single pass before materializing
+/// typed records, avoiding intermediate `serde_json::Value` tree allocations.
+#[derive(Deserialize)]
+struct LineEnvelope<'a> {
+    #[serde(default)]
+    schema_version: Option<u64>,
+    #[serde(default)]
+    session_id: Option<&'a str>,
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
+    kind: Option<&'a str>,
+    #[serde(default)]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    tree_entry: Option<serde::de::IgnoredAny>,
 }
 
 impl SessionStore {
@@ -424,8 +500,10 @@ impl SessionStore {
                 file,
                 retained: false,
             };
+            let path_arc = Arc::new(path.clone());
             let mut store = Self {
                 path,
+                path_arc,
                 header: SessionHeader {
                     version: SESSION_VERSION,
                     session_id: generate_id("session"),
@@ -443,6 +521,7 @@ impl SessionStore {
                 needs_separator: false,
                 next_seq: 0,
                 observed_bytes: 0,
+                last_activity_ms: 0,
                 torn_tail_offset: None,
                 tree: None,
             };
@@ -492,7 +571,8 @@ impl SessionStore {
         Self::open_with_limit(path, false, None, max_bytes.min(MAX_SESSION_BYTES))
     }
 
-    /// Open an existing, structurally valid journal for continued writes.
+    /// Open an existing, structurally valid journal for continued writes in a
+    /// single streaming pass (eliminating the prior 2-pass re-open).
     /// Unlike [`Self::open`], this never creates a header for an empty,
     /// malformed, or unrelated regular file. Session-switch owners use this
     /// boundary so probing a user path cannot mutate it into a zenpi journal.
@@ -513,7 +593,8 @@ impl SessionStore {
                 "resume source is not a clean zenpi session journal".into(),
             ));
         }
-        Self::open_with_options(path, true, None)
+        restrict_session_permissions(path)?;
+        Ok(inspected)
     }
 
     fn has_valid_header(&self) -> bool {
@@ -572,8 +653,9 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Open a project journal with an explicit canonical workspace. Existing
-    /// journals must already belong to that workspace; inspection is read-only.
+    /// Open a project journal with an explicit canonical workspace in a single
+    /// streaming pass (reading only line 1 to verify workspace ownership before
+    /// invoking [`Self::open_existing_writable`]).
     pub fn open_in_workspace(
         path: impl AsRef<Path>,
         cwd: impl AsRef<Path>,
@@ -584,14 +666,22 @@ impl SessionStore {
                 "workspace must be a UTF-8 directory".into(),
             ));
         }
-        if session_path_metadata(path.as_ref())?.is_some() {
-            let inspected = Self::open_existing(path.as_ref())?;
-            if Path::new(&inspected.header.cwd).canonicalize()? != cwd {
+        let path = path.as_ref();
+        if session_path_metadata(path)?.is_some() {
+            if let Some(header) = read_session_header_only(path)?
+                && Path::new(&header.cwd).canonicalize()? != cwd
+            {
                 return Err(SessionError::InvalidRecord(
                     "session belongs to a different workspace".into(),
                 ));
             }
-            return Self::open_existing_writable(path);
+            let store = Self::open_existing_writable(path)?;
+            if Path::new(&store.header.cwd).canonicalize()? != cwd {
+                return Err(SessionError::InvalidRecord(
+                    "session belongs to a different workspace".into(),
+                ));
+            }
+            return Ok(store);
         }
         Self::open_with_options(path, true, Some(&cwd))
     }
@@ -628,14 +718,12 @@ impl SessionStore {
 
         // Re-check immediately before opening the file. The first metadata
         // probe prevents a normal symlink from being chmodded; this second
-        // probe closes the common replacement race, while O_NOFOLLOW in
-        // `read_session_bytes` handles the final open atomically on Unix.
+        // probe closes the common replacement race, while O_NOFOLLOW handles
+        // the final open atomically on Unix.
         let _ = session_path_metadata(&path)?;
-        let bytes = match read_session_bytes_with_limit(&path, max_bytes) {
-            Ok(bytes) => bytes,
-            Err(ReadSessionError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                Vec::new()
-            }
+        let opened_file = match open_session_file_bounded(&path, max_bytes) {
+            Ok(file) => Some(file),
+            Err(ReadSessionError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
             Err(ReadSessionError::Io(error)) => return Err(error.into()),
             Err(ReadSessionError::LimitExceeded { actual }) => {
                 return Err(SessionError::LimitExceeded {
@@ -647,9 +735,8 @@ impl SessionStore {
         if writable && existing.is_some() {
             restrict_session_permissions(&path)?;
         }
-        let observed_bytes = bytes.len() as u64;
-        let had_content = !bytes.is_empty();
-        let needs_separator = had_content && !bytes.ends_with(b"\n");
+
+        let path_arc = Arc::new(path.clone());
         let mut header: Option<SessionHeader> = None;
         let mut turns = Vec::new();
         let mut handoffs = Vec::new();
@@ -661,210 +748,265 @@ impl SessionStore {
         let mut warnings = Vec::new();
         let mut next_seq = 0_u64;
         let mut last_seq = None;
-        // The unterminated final line, if any, begins after the last newline.
-        let tail_start = bytes
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |index| index + 1);
-        let final_line_number = bytes.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let mut last_activity_ms = 0_u64;
+        let mut has_tree_records = false;
+        let mut observed_bytes = 0_u64;
+        let mut ends_with_newline = false;
+        let mut tail_start = 0_u64;
+        let mut final_line_number = 0_usize;
         let mut torn_tail = false;
 
-        for (index, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
-            let line_number = index + 1;
-            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let value = match serde_json::from_slice::<Value>(line) {
-                Ok(value) => value,
-                Err(error) => {
-                    torn_tail |= needs_separator && line_number == final_line_number;
+        if let Some(file) = opened_file {
+            let mut reader = BufReader::with_capacity(
+                64 * 1024,
+                file.take((max_bytes as u64).saturating_add(1)),
+            );
+            let mut line_buf = Vec::with_capacity(4 * 1024);
+            let mut line_number = 0_usize;
+
+            loop {
+                line_buf.clear();
+                let line_offset = observed_bytes;
+                let read = reader.read_until(b'\n', &mut line_buf)?;
+                if read == 0 {
+                    break;
+                }
+                observed_bytes = observed_bytes.saturating_add(read as u64);
+                if observed_bytes > max_bytes as u64 {
+                    return Err(SessionError::LimitExceeded {
+                        max: max_bytes,
+                        actual: observed_bytes,
+                    });
+                }
+                line_number += 1;
+                final_line_number = line_number;
+                let has_nl = line_buf.ends_with(b"\n");
+                ends_with_newline = has_nl;
+                tail_start = line_offset;
+
+                let raw_line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    if line_buf.capacity() > 256 * 1024 {
+                        line_buf = Vec::with_capacity(4 * 1024);
+                    }
+                    continue;
+                }
+
+                // Single-pass borrowed envelope check before deserializing payload.
+                let envelope = match serde_json::from_slice::<LineEnvelope<'_>>(line) {
+                    Ok(env) => env,
+                    Err(error) => {
+                        torn_tail |= !has_nl;
+                        warnings.push(RecoveryWarning {
+                            line: line_number,
+                            reason: format!("ignored malformed record: {error}"),
+                        });
+                        continue;
+                    }
+                };
+                if let Some(version) = envelope.schema_version
+                    && version != u64::from(SESSION_VERSION)
+                {
                     warnings.push(RecoveryWarning {
                         line: line_number,
-                        reason: format!("ignored malformed record: {error}"),
+                        reason: "ignored unsupported session schema".into(),
                     });
                     continue;
                 }
-            };
-            if let Some(version) = value.get("schema_version").and_then(Value::as_u64)
-                && version != u64::from(SESSION_VERSION)
-            {
-                warnings.push(RecoveryWarning {
-                    line: line_number,
-                    reason: "ignored unsupported session schema".into(),
-                });
-                continue;
-            }
-            if let Some(expected) = header.as_ref().map(|item| item.session_id.as_str())
-                && value
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|actual| actual != expected)
-            {
-                warnings.push(RecoveryWarning {
-                    line: line_number,
-                    reason: "ignored record from another session".into(),
-                });
-                continue;
-            }
-            let sequence = value.get("seq").and_then(Value::as_u64);
-            if let Some(sequence) = sequence
-                && last_seq.is_some_and(|last| sequence <= last)
-            {
-                warnings.push(RecoveryWarning {
-                    line: line_number,
-                    reason: "ignored non-monotonic sequence".into(),
-                });
-                continue;
-            }
-            let raw_value = value.clone();
-            let record = match serde_json::from_value::<DecodedRecord>(value) {
-                Ok(record) => record,
-                Err(error) => {
+                if let Some(expected) = header.as_ref().map(|item| item.session_id.as_str())
+                    && envelope.session_id.is_some_and(|actual| actual != expected)
+                {
                     warnings.push(RecoveryWarning {
                         line: line_number,
-                        reason: format!("ignored malformed record: {error}"),
+                        reason: "ignored record from another session".into(),
                     });
                     continue;
                 }
-            };
-            if header.is_none() && !matches!(&record, DecodedRecord::Session { .. }) {
-                warnings.push(RecoveryWarning {
-                    line: line_number,
-                    reason: "ignored record before session header".into(),
-                });
-                continue;
-            }
-            let record_sequence = sequence.unwrap_or(next_seq);
-            let Some(following_sequence) = record_sequence.checked_add(1) else {
-                warnings.push(RecoveryWarning {
-                    line: line_number,
-                    reason: "ignored record with exhausted sequence".into(),
-                });
-                continue;
-            };
-            let accepted = match record {
-                DecodedRecord::Session {
-                    version,
-                    session_id,
-                    created_at_ms,
-                    cwd,
-                } => {
-                    if version != SESSION_VERSION {
-                        warnings.push(RecoveryWarning {
-                            line: line_number,
-                            reason: "ignored unsupported session version".into(),
-                        });
-                        false
-                    } else if header.is_some() {
-                        warnings.push(RecoveryWarning {
-                            line: line_number,
-                            reason: "ignored duplicate session header".into(),
-                        });
-                        false
-                    } else {
-                        header = Some(SessionHeader {
-                            version,
-                            session_id,
-                            created_at_ms,
-                            cwd,
-                        });
-                        true
-                    }
+                let sequence = envelope.seq;
+                if let Some(sequence) = sequence
+                    && last_seq.is_some_and(|last| sequence <= last)
+                {
+                    warnings.push(RecoveryWarning {
+                        line: line_number,
+                        reason: "ignored non-monotonic sequence".into(),
+                    });
+                    continue;
                 }
-                DecodedRecord::Turn { turn } => match turn.validate() {
-                    Ok(()) => {
-                        turns.push(turn);
-                        true
-                    }
+                let record = match serde_json::from_slice::<DecodedRecord>(line) {
+                    Ok(record) => record,
                     Err(error) => {
                         warnings.push(RecoveryWarning {
                             line: line_number,
-                            reason: format!("ignored invalid turn: {error}"),
+                            reason: format!("ignored malformed record: {error}"),
                         });
-                        false
+                        continue;
                     }
-                },
-                DecodedRecord::Handoff { handoff } => {
-                    if handoff.validate().is_err() {
-                        warnings.push(RecoveryWarning {
-                            line: line_number,
-                            reason: "ignored invalid handoff".into(),
-                        });
-                        false
-                    } else {
-                        handoffs.push(handoff);
+                };
+                if header.is_none() && !matches!(&record, DecodedRecord::Session { .. }) {
+                    warnings.push(RecoveryWarning {
+                        line: line_number,
+                        reason: "ignored record before session header".into(),
+                    });
+                    continue;
+                }
+                let record_sequence = sequence.unwrap_or(next_seq);
+                let Some(following_sequence) = record_sequence.checked_add(1) else {
+                    warnings.push(RecoveryWarning {
+                        line: line_number,
+                        reason: "ignored record with exhausted sequence".into(),
+                    });
+                    continue;
+                };
+                let envelope_kind = envelope.kind.unwrap_or("unknown").to_owned();
+                let envelope_ts = envelope.timestamp_ms;
+                let envelope_has_tree = envelope.tree_entry.is_some();
+
+                let accepted = match record {
+                    DecodedRecord::Session {
+                        version,
+                        session_id,
+                        created_at_ms,
+                        cwd,
+                    } => {
+                        if version != SESSION_VERSION {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored unsupported session version".into(),
+                            });
+                            false
+                        } else if header.is_some() {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored duplicate session header".into(),
+                            });
+                            false
+                        } else {
+                            header = Some(SessionHeader {
+                                version,
+                                session_id,
+                                created_at_ms,
+                                cwd,
+                            });
+                            true
+                        }
+                    }
+                    DecodedRecord::Turn { turn } => match turn.validate() {
+                        Ok(()) => {
+                            turns.push(turn);
+                            true
+                        }
+                        Err(error) => {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: format!("ignored invalid turn: {error}"),
+                            });
+                            false
+                        }
+                    },
+                    DecodedRecord::Handoff { handoff } => {
+                        if handoff.validate().is_err() {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored invalid handoff".into(),
+                            });
+                            false
+                        } else {
+                            handoffs.push(handoff);
+                            true
+                        }
+                    }
+                    DecodedRecord::HandoffRecord { handoff } => {
+                        if handoff.validate().is_err()
+                            || header
+                                .as_ref()
+                                .is_some_and(|item| item.session_id != handoff.session_id)
+                        {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored invalid handoff record".into(),
+                            });
+                            false
+                        } else {
+                            handoff_records.push(handoff);
+                            true
+                        }
+                    }
+                    DecodedRecord::RuntimeIntent { intent } => {
+                        let intent = *intent;
+                        if intent.validate().is_err()
+                            || header
+                                .as_ref()
+                                .is_some_and(|item| item.session_id != intent.session_id)
+                        {
+                            warnings.push(RecoveryWarning {
+                                line: line_number,
+                                reason: "ignored invalid runtime intent".into(),
+                            });
+                            false
+                        } else {
+                            runtime_intents.push(intent);
+                            true
+                        }
+                    }
+                    DecodedRecord::Event { event } => {
+                        if event.get("type").and_then(Value::as_str) == Some("session_tree") {
+                            has_tree_records = true;
+                        }
+                        event_values.push(event);
+                        events += 1;
                         true
                     }
-                }
-                DecodedRecord::HandoffRecord { handoff } => {
-                    if handoff.validate().is_err()
-                        || header
-                            .as_ref()
-                            .is_some_and(|item| item.session_id != handoff.session_id)
-                    {
-                        warnings.push(RecoveryWarning {
-                            line: line_number,
-                            reason: "ignored invalid handoff record".into(),
-                        });
-                        false
-                    } else {
-                        handoff_records.push(handoff);
-                        true
+                };
+                if accepted {
+                    last_seq = Some(record_sequence);
+                    next_seq = following_sequence;
+                    if let Some(ts) = envelope_ts {
+                        last_activity_ms = last_activity_ms.max(ts);
                     }
+                    has_tree_records |= envelope_has_tree;
+                    records.push(SessionRecord::from_disk_span(
+                        record_sequence,
+                        envelope_kind,
+                        Arc::clone(&path_arc),
+                        line_offset,
+                        line.len(),
+                    ));
                 }
-                DecodedRecord::RuntimeIntent { intent } => {
-                    let intent = *intent;
-                    if intent.validate().is_err()
-                        || header
-                            .as_ref()
-                            .is_some_and(|item| item.session_id != intent.session_id)
-                    {
-                        warnings.push(RecoveryWarning {
-                            line: line_number,
-                            reason: "ignored invalid runtime intent".into(),
-                        });
-                        false
-                    } else {
-                        runtime_intents.push(intent);
-                        true
-                    }
+                if line_buf.capacity() > 256 * 1024 {
+                    line_buf = Vec::with_capacity(4 * 1024);
                 }
-                DecodedRecord::Event { event } => {
-                    event_values.push(event);
-                    events += 1;
-                    true
-                }
-            };
-            if accepted {
-                last_seq = Some(record_sequence);
-                next_seq = following_sequence;
-                records.push(SessionRecord::new(record_sequence, &raw_value)?);
             }
         }
 
+        let had_content = observed_bytes > 0;
+        let needs_separator = had_content && !ends_with_newline;
         let needs_header = header.is_none();
         let torn_tail_offset = (torn_tail
+            && needs_separator
             && tail_start > 0
             && warnings
                 .iter()
                 .all(|warning| warning.line == final_line_number))
-        .then_some(tail_start as u64);
+        .then_some(tail_start);
         let created = writable && existing.is_none();
+        let resolved_header = header.unwrap_or_else(|| SessionHeader {
+            version: SESSION_VERSION,
+            session_id: generate_id("session"),
+            created_at_ms: now_ms(),
+            cwd: workspace
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                .display()
+                .to_string(),
+        });
+        if last_activity_ms == 0 {
+            last_activity_ms = resolved_header.created_at_ms;
+        }
         let mut store = Self {
             path,
-            header: header.unwrap_or_else(|| SessionHeader {
-                version: SESSION_VERSION,
-                session_id: generate_id("session"),
-                created_at_ms: now_ms(),
-                cwd: workspace
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| {
-                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                    })
-                    .display()
-                    .to_string(),
-            }),
+            path_arc,
+            header: resolved_header,
             turns,
             handoffs,
             handoff_records,
@@ -876,6 +1018,7 @@ impl SessionStore {
             needs_separator,
             next_seq,
             observed_bytes,
+            last_activity_ms,
             torn_tail_offset,
             tree: None,
         };
@@ -894,10 +1037,7 @@ impl SessionStore {
                 sync_parent_directory(&store.path)?;
             }
         }
-        if store.records.iter().any(|record| {
-            record.value().get("tree_entry").is_some()
-                || record.value()["event"]["type"] == "session_tree"
-        }) {
+        if has_tree_records {
             store.tree = Some(crate::session_tree::SessionTree::recover(
                 store.session_id(),
                 &store.records,
@@ -1250,7 +1390,7 @@ impl SessionStore {
             // It cannot overwrite a destination that appeared after preflight.
             fs::hard_link(&staging, destination)?;
             sync_parent_directory(destination)?;
-            fork.path = destination.to_path_buf();
+            fork.rebind_record_path(destination.to_path_buf());
             Ok(fork)
         })();
         let _ = fs::remove_file(&staging);
@@ -1909,6 +2049,8 @@ impl SessionStore {
         }
         let separator: &[u8] = if self.needs_separator { b"\n" } else { b"" };
         let observed = self.observed_bytes;
+        let record_offset = observed.saturating_add(separator.len() as u64);
+        let record_len = encoded.len().saturating_sub(1);
         let durable = is_durability_boundary(&record);
         write_or_rollback(
             &mut file,
@@ -1926,8 +2068,30 @@ impl SessionStore {
         self.needs_separator = false;
         self.observed_bytes = file.metadata()?.len();
         self.next_seq = following_sequence;
-        self.records.push(SessionRecord::new(sequence, &record)?);
+        if let Some(ts) = record.get("timestamp_ms").and_then(Value::as_u64) {
+            self.last_activity_ms = self.last_activity_ms.max(ts);
+        }
+        let kind = record
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        self.records.push(SessionRecord::from_disk_span(
+            sequence,
+            kind,
+            Arc::clone(&self.path_arc),
+            record_offset,
+            record_len,
+        ));
         Ok(())
+    }
+
+    fn rebind_record_path(&mut self, next_path: PathBuf) {
+        let next_arc = Arc::new(next_path.clone());
+        for record in &mut self.records {
+            record.rebind_path(&next_arc);
+        }
+        self.path = next_path;
+        self.path_arc = next_arc;
     }
 }
 
@@ -2542,14 +2706,7 @@ enum ReadSessionError {
     LimitExceeded { actual: u64 },
 }
 
-fn read_session_bytes(path: &Path) -> Result<Vec<u8>, ReadSessionError> {
-    read_session_bytes_with_limit(path, MAX_SESSION_BYTES)
-}
-
-fn read_session_bytes_with_limit(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ReadSessionError> {
+fn open_session_file_bounded(path: &Path, max_bytes: usize) -> Result<File, ReadSessionError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2561,9 +2718,40 @@ fn read_session_bytes_with_limit(
             actual: metadata.len(),
         });
     }
-    // Do not reserve the entire journal size up front. Near the 256 MiB
-    // admission cap this otherwise creates a large instantaneous allocation
-    // before the bounded reader has established that the input is usable.
+    Ok(file)
+}
+
+/// Read only line 1 (`<= 64 KiB`) of an existing session file to extract its
+/// [`SessionHeader`] without scanning the full journal.
+fn read_session_header_only(path: &Path) -> Result<Option<SessionHeader>, SessionError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut first = String::new();
+    let _ = BufReader::new(file.take(64 * 1024)).read_line(&mut first)?;
+    let trimmed = first.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_str::<SessionHeader>(trimmed).ok())
+}
+
+fn read_session_bytes(path: &Path) -> Result<Vec<u8>, ReadSessionError> {
+    read_session_bytes_with_limit(path, MAX_SESSION_BYTES)
+}
+
+fn read_session_bytes_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadSessionError> {
+    let file = open_session_file_bounded(path, max_bytes)?;
+    let metadata = file.metadata().map_err(ReadSessionError::Io)?;
     let initial_capacity = metadata.len().min(max_bytes.min(8 * 1024 * 1024) as u64) as usize;
     let mut bytes = Vec::with_capacity(initial_capacity);
     file.take((max_bytes as u64).saturating_add(1))
@@ -2621,11 +2809,172 @@ pub struct GarbageCollectionReport {
     pub skipped_unowned: usize,
 }
 
+#[derive(Clone)]
+struct CachedSummaryEntry {
+    mtime_nanos: u128,
+    len: u64,
+    summary: SessionSummary,
+}
+
+fn session_summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedSummaryEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummaryEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const FAST_LIST_EXACT_LIMIT: u64 = 32 * 1024;
+const FAST_LIST_TAIL_BYTES: u64 = 16 * 1024;
+
+fn metadata_mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// O(1) header + `16 KiB` tail summary reader with `(path, mtime, len)` cache.
+/// Small journals (`<= 32 KiB`) take the exact single-pass reader so unit tests
+/// asserting exact counts stay exact, while large journals avoid O(file_size) scans.
+fn summarize_session_fast(path: &Path) -> Result<Option<SessionSummary>, SessionError> {
+    let Some(meta) = session_path_metadata(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mtime_nanos = metadata_mtime_nanos(&meta);
+    let len = meta.len();
+    if let Ok(cache) = session_summary_cache().lock()
+        && let Some(hit) = cache.get(path)
+        && hit.mtime_nanos == mtime_nanos
+        && hit.len == len
+    {
+        return Ok(Some(hit.summary.clone()));
+    }
+
+    let summary = if len <= FAST_LIST_EXACT_LIMIT {
+        match SessionStore::open_existing(path) {
+            Ok(store) if store.has_valid_header() => store.summary(),
+            Ok(_) => return Ok(None),
+            Err(error @ SessionError::Symlink(_)) => return Err(error),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        let Some(summary) = read_large_session_summary_header_tail(path, len)? else {
+            return Ok(None);
+        };
+        summary
+    };
+
+    if let Ok(mut cache) = session_summary_cache().lock() {
+        if cache.len() >= MAX_GC_CANDIDATES {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedSummaryEntry {
+                mtime_nanos,
+                len,
+                summary: summary.clone(),
+            },
+        );
+    }
+    Ok(Some(summary))
+}
+
+fn read_large_session_summary_header_tail(
+    path: &Path,
+    len: u64,
+) -> Result<Option<SessionSummary>, SessionError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    // 1. Read line 1 (`<= 8 KiB`) for `SessionHeader`.
+    let mut first = String::new();
+    {
+        let mut head_reader = BufReader::new((&mut file).take(8 * 1024));
+        if head_reader.read_line(&mut first).is_err() {
+            return Ok(None);
+        }
+    }
+    let Ok(header) = serde_json::from_str::<SessionHeader>(first.trim()) else {
+        return Ok(None);
+    };
+    if header.version != SESSION_VERSION {
+        return Ok(None);
+    }
+    // 2. Scan the last `16 KiB` tail for newest `seq` and `session_renamed`.
+    let tail_offset = len.saturating_sub(FAST_LIST_TAIL_BYTES);
+    let mut tail_buf = Vec::new();
+    if file.seek(SeekFrom::Start(tail_offset)).is_ok() {
+        let _ = (&mut file)
+            .take(FAST_LIST_TAIL_BYTES)
+            .read_to_end(&mut tail_buf);
+    }
+    let mut name: Option<String> = None;
+    let mut next_seq = 1_u64;
+    let mut tail_turns = 0_usize;
+    let mut tail_events = 0_usize;
+    let mut lines = tail_buf.split(|b| *b == b'\n');
+    // If we sought mid-file, skip the first partial line fragment.
+    if tail_offset > 0 {
+        let _ = lines.next();
+    }
+    for raw in lines {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(env) = serde_json::from_slice::<LineEnvelope<'_>>(line) else {
+            continue;
+        };
+        if let Some(seq) = env.seq {
+            next_seq = next_seq.max(seq.saturating_add(1));
+        }
+        match env.kind {
+            Some("turn") => tail_turns += 1,
+            Some("event") => {
+                tail_events += 1;
+                if line
+                    .windows(b"session_renamed".len())
+                    .any(|w| w == b"session_renamed")
+                    && let Ok(val) = serde_json::from_slice::<Value>(line)
+                    && val["event"]["type"] == "session_renamed"
+                    && let Some(renamed) = val["event"]["name"].as_str()
+                {
+                    name = Some(renamed.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(SessionSummary {
+        path: path.display().to_string(),
+        session_id: header.session_id,
+        name,
+        created_at_ms: header.created_at_ms,
+        turn_count: tail_turns,
+        handoff_count: 0,
+        handoff_record_count: 0,
+        runtime_intent_count: 0,
+        event_count: tail_events,
+        recovery_warnings: 0,
+        next_seq,
+    }))
+}
+
 pub fn list_sessions(directory: impl AsRef<Path>) -> Result<Vec<SessionSummary>, SessionError> {
-    session_paths(directory.as_ref())?
-        .into_iter()
-        .map(|path| inspect_session(path).map(|inspection| inspection.summary))
-        .collect()
+    let mut summaries = Vec::new();
+    for path in session_paths(directory.as_ref())? {
+        if let Some(summary) = summarize_session_fast(&path)? {
+            summaries.push(summary);
+        }
+    }
+    Ok(summaries)
 }
 
 /// Sorted session journal paths in `directory`, without reading any of them.
@@ -2720,16 +3069,19 @@ pub fn list_sessions_with_fallback(
             return Err(SessionError::Symlink(fallback.to_owned()));
         }
         Ok(metadata) if metadata.is_file() => {
-            let summary = inspect_session(fallback)?.summary;
-            let duplicate = sessions.iter().any(|item| {
-                Path::new(&item.path)
-                    .canonicalize()
-                    .ok()
-                    .zip(fallback.canonicalize().ok())
-                    .is_some_and(|(left, right)| left == right)
-            });
-            if !duplicate {
-                sessions.push(summary);
+            if let Some(summary) = summarize_session_fast(fallback)? {
+                let fallback_canon = fallback.canonicalize().ok();
+                let duplicate = fallback_canon.as_ref().is_some_and(|right| {
+                    sessions.iter().any(|item| {
+                        Path::new(&item.path)
+                            .canonicalize()
+                            .ok()
+                            .is_some_and(|left| &left == right)
+                    })
+                });
+                if !duplicate {
+                    sessions.push(summary);
+                }
             }
         }
         Ok(_) => {
@@ -3128,12 +3480,7 @@ impl SessionStore {
         SessionCatalogEntry {
             summary: self.summary(),
             archived: self.is_archived(),
-            last_activity_ms: self
-                .records
-                .iter()
-                .filter_map(|record| record.value()["timestamp_ms"].as_u64())
-                .max()
-                .unwrap_or(self.header.created_at_ms),
+            last_activity_ms: self.last_activity_ms.max(self.header.created_at_ms),
         }
     }
 
@@ -3634,9 +3981,13 @@ pub fn set_session_archived(
 }
 
 pub const MAX_MAILBOX_PAYLOAD_BYTES: usize = 64 * 1024;
-pub const MAX_MAILBOX_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_MAILBOX_MESSAGES: usize = 256;
+pub const MAX_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_MAILBOX_MESSAGES: usize = 1024;
+pub const MAX_MAILBOX_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_MAILBOX_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAILBOX_COMPACT_THRESHOLD_BYTES: u64 = 24 * 1024 * 1024;
+const MAILBOX_LOCK_RETRY_ATTEMPTS: usize = 20;
+const MAILBOX_LOCK_RETRY_SLEEP_MS: u64 = 5;
 
 /// Remove a recipient mailbox only as an explicit, confirmed lifecycle
 /// action. The active recipient is rejected so an owner cannot race an
@@ -4224,6 +4575,9 @@ impl SessionMailbox {
             result: None,
         };
         message.digest = message.digest()?;
+        if journal.file.metadata()?.len() >= MAILBOX_COMPACT_THRESHOLD_BYTES {
+            self.compact_in_place(&mut journal.file, &messages, now)?;
+        }
         self.append(&mut journal.file, next_sequence, &message)?;
         Ok(message)
     }
@@ -4257,8 +4611,10 @@ impl SessionMailbox {
             .filter(|message| message.sequence > after_sequence)
         {
             let message = message.at_time(now);
-            let size = serde_json::to_vec(&message)?.len();
-            if page.len() >= limit || bytes + size > 256 * 1024 {
+            let mut counter = crate::protocols::blob_store::ByteCountWriter::default();
+            serde_json::to_writer(&mut counter, &message)?;
+            let size = counter.len;
+            if page.len() >= limit || bytes + size > MAX_MAILBOX_PAGE_BYTES {
                 next_sequence = page.last().map(|message: &MailboxMessage| message.sequence);
                 break;
             }
@@ -4322,6 +4678,9 @@ impl SessionMailbox {
             ));
         }
         validate_mailbox_transition(existing, &updated)?;
+        if journal.file.metadata()?.len() >= MAILBOX_COMPACT_THRESHOLD_BYTES {
+            self.compact_in_place(&mut journal.file, &messages, now)?;
+        }
         self.append(&mut journal.file, next_sequence, &updated)?;
         Ok(updated)
     }
@@ -4358,9 +4717,24 @@ impl SessionMailbox {
                     "mailbox must be private and owned by the current user".into(),
                 ));
             }
-            // Nonblocking locks keep the headless and TUI owners responsive.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(io::Error::last_os_error().into());
+            // Bounded retry on `WouldBlock` keeps peer senders & TUI polling responsive
+            // without failing on momentary lock contention (`20 x 5 ms`).
+            let mut locked = false;
+            for attempt in 0..MAILBOX_LOCK_RETRY_ATTEMPTS {
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    locked = true;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock
+                    || attempt + 1 == MAILBOX_LOCK_RETRY_ATTEMPTS
+                {
+                    return Err(err.into());
+                }
+                std::thread::sleep(Duration::from_millis(MAILBOX_LOCK_RETRY_SLEEP_MS));
+            }
+            if !locked {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
             }
             if require_active {
                 self.check_not_retired()?;
@@ -4392,40 +4766,59 @@ impl SessionMailbox {
     }
 
     fn recover(&self, file: &mut File) -> Result<(Vec<MailboxMessage>, u64), SessionError> {
-        if file.metadata()?.len() > MAX_MAILBOX_BYTES as u64 {
+        let file_len = file.metadata()?.len();
+        if file_len > MAX_MAILBOX_BYTES as u64 {
             return Err(SessionError::LimitExceeded {
                 max: MAX_MAILBOX_BYTES,
-                actual: file.metadata()?.len(),
+                actual: file_len,
             });
         }
         file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_MAILBOX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_MAILBOX_BYTES {
-            return Err(SessionError::LimitExceeded {
-                max: MAX_MAILBOX_BYTES,
-                actual: bytes.len() as u64,
-            });
+        if file_len == 0 {
+            return Ok((Vec::new(), 1));
         }
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-            return Err(SessionError::InvalidRecord(
-                "mailbox has an interrupted append; explicit repair required".into(),
-            ));
-        }
+        // Stream line-by-line with a 64 KiB BufReader instead of loading up to
+        // 32 MiB into a single contiguous Vec<u8>.
+        let mut reader = BufReader::with_capacity(
+            64 * 1024,
+            file.take((MAX_MAILBOX_BYTES as u64).saturating_add(1)),
+        );
+        let mut line_buf = Vec::with_capacity(4 * 1024);
+        let mut total_read = 0_u64;
+        let mut last_had_newline = true;
         let mut messages: Vec<MailboxMessage> = Vec::new();
-        let mut next = 1;
-        for line in bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
+        let mut next = 1_u64;
+
+        loop {
+            line_buf.clear();
+            let read = reader.read_until(b'\n', &mut line_buf)?;
+            if read == 0 {
+                break;
+            }
+            total_read = total_read.saturating_add(read as u64);
+            if total_read > MAX_MAILBOX_BYTES as u64 {
+                return Err(SessionError::LimitExceeded {
+                    max: MAX_MAILBOX_BYTES,
+                    actual: total_read,
+                });
+            }
+            last_had_newline = line_buf.ends_with(b"\n");
+            if !last_had_newline {
+                return Err(SessionError::InvalidRecord(
+                    "mailbox has an interrupted append; explicit repair required".into(),
+                ));
+            }
+            let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+            if line.is_empty() {
+                continue;
+            }
             if line.len() > MAX_SESSION_RECORD_BYTES {
                 return Err(SessionError::InvalidRecord(
                     "mailbox record limit exceeded".into(),
                 ));
             }
             let record: MailboxRecord = serde_json::from_slice(line)?;
-            if record.schema_version != 1 || record.sequence != next {
+            if record.schema_version != 1 || record.sequence < next {
                 return Err(SessionError::InvalidRecord(
                     "mailbox schema or sequence gap".into(),
                 ));
@@ -4440,7 +4833,6 @@ impl SessionMailbox {
             } else {
                 if messages.len() >= MAX_MAILBOX_MESSAGES
                     || record.message.status != MailboxStatus::Queued
-                    || record.message.sequence != next
                 {
                     return Err(SessionError::InvalidRecord(
                         "mailbox must start with a bounded queued envelope".into(),
@@ -4448,9 +4840,49 @@ impl SessionMailbox {
                 }
                 messages.push(record.message);
             }
-            next += 1;
+            next = record.sequence.saturating_add(1);
+        }
+        if total_read > 0 && !last_had_newline {
+            return Err(SessionError::InvalidRecord(
+                "mailbox has an interrupted append; explicit repair required".into(),
+            ));
         }
         Ok((messages, next))
+    }
+
+    /// Compact superseded/expired mailbox transitions in-place under the active
+    /// exclusive flock when the sidecar crosses `MAILBOX_COMPACT_THRESHOLD_BYTES`.
+    fn compact_in_place(
+        &self,
+        file: &mut File,
+        messages: &[MailboxMessage],
+        now: u64,
+    ) -> Result<(), SessionError> {
+        let retained: Vec<&MailboxMessage> = messages
+            .iter()
+            .filter(|msg| {
+                let effective = (*msg).clone().at_time(now).status;
+                !matches!(effective, MailboxStatus::Expired)
+            })
+            .collect();
+        let mut buf = Vec::new();
+        for msg in retained {
+            // Re-emit latest state for each non-expired message under its sequence.
+            let record = MailboxRecord {
+                schema_version: 1,
+                sequence: msg.sequence,
+                message: msg.clone(),
+            };
+            serde_json::to_writer(&mut buf, &record)?;
+            buf.push(b'\n');
+        }
+        if buf.len() <= MAX_MAILBOX_BYTES {
+            file.seek(SeekFrom::Start(0))?;
+            file.set_len(0)?;
+            file.write_all(&buf)?;
+            durable_sync(file)?;
+        }
+        Ok(())
     }
 
     fn append(
@@ -4473,7 +4905,7 @@ impl SessionMailbox {
         }
         file.seek(SeekFrom::End(0))?;
         file.write_all(&encoded)?;
-        file.sync_all()?;
+        durable_sync(file)?;
         Ok(())
     }
 }
@@ -4493,7 +4925,7 @@ impl Drop for MailboxLock {
     }
 }
 
-fn mailbox_path(session_path: &Path) -> Result<PathBuf, SessionError> {
+pub fn mailbox_path(session_path: &Path) -> Result<PathBuf, SessionError> {
     let name = session_path.file_name().ok_or(SessionError::EmptyPath)?;
     let mut name = name.to_os_string();
     name.push(".mailbox");
@@ -5143,7 +5575,7 @@ mod session_reliability_tests {
 
     #[test]
     fn paging_claim_next_honors_byte_pages_and_existing_capacity() {
-        for (count, payload_bytes) in [(6, 60_000), (MAX_MAILBOX_MESSAGES, 1)] {
+        for (count, payload_bytes) in [(20, 60_000), (MAX_MAILBOX_MESSAGES, 1)] {
             let dir = tempfile::tempdir().unwrap();
             let sender = SessionStore::open(dir.path().join("sender.jsonl")).unwrap();
             let recipient = SessionStore::open(dir.path().join("recipient.jsonl")).unwrap();

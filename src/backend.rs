@@ -31,12 +31,18 @@ use crate::tools::{ToolCall, ToolDefinition};
 mod explicit_tests;
 pub(crate) mod transport;
 
+pub use crate::protocols::blob_store::{
+    BlobGcReport, BlobRef, BlobSpliceTable, BlobSplicingReader, DEFAULT_BLOB_TTL_MS,
+    DEFAULT_MAX_BLOB_STORE_BYTES, INLINE_MEDIA_THRESHOLD_BYTES, MAX_MAILBOX_INLINE_SPILL_BYTES,
+    MAX_SESSION_MEDIA_RAM_BYTES, MediaBlobStore,
+};
+
 /// Keep provider responses bounded even when an endpoint omits a content
 /// length.  The core applies the smaller per-turn text limit afterwards.
-pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ATTACHMENTS_PER_TURN: usize = 8;
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 /// Maximum time a blocking Responses body read may hide a cancellation
 /// request. `ureq` has no external abort handle, so the synchronous adapter
 /// uses short receive-body slices and resumes after ordinary slice expiry.
@@ -287,6 +293,14 @@ fn validate_content_reference(
     Ok(())
 }
 
+/// Storage backing for a materialized [`RequestAttachment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentPayload<'a> {
+    Inline(&'a [u8]),
+    SpilledBlob { sha256: &'a str, size_bytes: u64 },
+    External,
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestAttachment {
     pub turn_id: String,
@@ -295,6 +309,43 @@ pub struct RequestAttachment {
     pub data: Option<Vec<u8>>,
     pub size_bytes: Option<u64>,
     pub sha256: Option<String>,
+}
+
+impl RequestAttachment {
+    /// Construct an attachment whose bytes live in `MediaBlobStore` (`data: None` in RAM).
+    pub fn spilled(
+        turn_id: impl Into<String>,
+        input: InputAttachment,
+        filename: Option<String>,
+        sha256: String,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            turn_id: turn_id.into(),
+            input,
+            filename,
+            data: None,
+            size_bytes: Some(size_bytes),
+            sha256: Some(sha256),
+        }
+    }
+
+    pub fn payload(&self) -> AttachmentPayload<'_> {
+        if let Some(data) = self.data.as_deref() {
+            AttachmentPayload::Inline(data)
+        } else if self.input.url.is_none()
+            && self.input.file_id.is_none()
+            && let (Some(sha256), Some(size_bytes)) = (self.sha256.as_deref(), self.size_bytes)
+        {
+            AttachmentPayload::SpilledBlob { sha256, size_bytes }
+        } else {
+            AttachmentPayload::External
+        }
+    }
+
+    pub fn is_spilled_blob(&self) -> bool {
+        matches!(self.payload(), AttachmentPayload::SpilledBlob { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1592,10 +1643,12 @@ impl OpenAiCompatibleBackend {
             capabilities,
             descriptor: descriptor.as_ref(),
         };
-        let mut body = match &route {
-            Some(route) => protocols::encode_request_for_route(&request, &options, route)?,
-            None => protocols::encode_request(&request, &options)?,
-        };
+        let (encoded, blob_splices) =
+            protocols::blob_store::with_blob_splice_context(|| match &route {
+                Some(route) => protocols::encode_request_for_route(&request, &options, route),
+                None => protocols::encode_request(&request, &options),
+            });
+        let mut body = encoded?;
         // ZE-225: Responses and Codex key their prompt cache by session, so a
         // session's turns land on the same cache shard. Ad-hoc calls outside a
         // session (the `legacy` scope) and DeepSeek's dialect send no key.
@@ -1781,7 +1834,17 @@ impl OpenAiCompatibleBackend {
                 // (`transport::with_cancellation`), not a receive timeout.
                 .build();
         }
-        let response = transport::send_json(request_builder, &body, &cancelled);
+        let response = if blob_splices.is_empty() {
+            transport::send_json(request_builder, &body, &cancelled)
+        } else {
+            transport::send_json_with_blobs(
+                request_builder,
+                &body,
+                &blob_splices,
+                protocols::blob_store::MediaBlobStore::default_store(),
+                &cancelled,
+            )
+        };
         control.check_cancelled()?;
         let mut response = response?;
         let status = response.status().as_u16();
@@ -2248,21 +2311,19 @@ fn legacy_request_binding(value: &Value) -> Result<BackendRequestBinding, Backen
 }
 
 fn idempotency_key(endpoint: &str, turn_id: &str, body: &Value) -> Result<String, BackendError> {
-    use sha2::{Digest, Sha256};
-
-    let payload = serde_json::to_vec(body).map_err(|_| {
-        BackendError::Configuration("cannot encode provider request identity".into())
-    })?;
-    let mut digest = Sha256::new();
+    let mut writer = crate::protocols::blob_store::HashWriter::new();
     // Retries of identical payloads share an identity; tool continuations in
     // the same outer turn do not. Length prefixes separate arbitrary inputs.
-    digest.update(b"zenpi-provider-request-v2\0");
-    digest.update((endpoint.len() as u64).to_be_bytes());
-    digest.update(endpoint.as_bytes());
-    digest.update((turn_id.len() as u64).to_be_bytes());
-    digest.update(turn_id.as_bytes());
-    digest.update(payload);
-    Ok(format!("zenpi-{:x}", digest.finalize()))
+    // Stream directly into SHA-256 so large bodies never allocate a second copy.
+    writer.update(b"zenpi-provider-request-v2\0");
+    writer.update(&(endpoint.len() as u64).to_be_bytes());
+    writer.update(endpoint.as_bytes());
+    writer.update(&(turn_id.len() as u64).to_be_bytes());
+    writer.update(turn_id.as_bytes());
+    serde_json::to_writer(&mut writer, body).map_err(|_| {
+        BackendError::Configuration("cannot encode provider request identity".into())
+    })?;
+    Ok(format!("zenpi-{}", writer.finalize_hex()))
 }
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);

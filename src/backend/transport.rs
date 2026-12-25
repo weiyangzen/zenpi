@@ -85,6 +85,25 @@ pub(crate) fn send_json(
     send_with_control(move || builder.send_json(body), cancelled)
 }
 
+/// Stream a JSON body containing nonce-scoped spilled-blob sentinels directly
+/// from [`crate::protocols::blob_store::MediaBlobStore`] in `64 KiB` chunks.
+pub(crate) fn send_json_with_blobs(
+    builder: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    body: &Value,
+    splices: &crate::protocols::blob_store::BlobSpliceTable,
+    store: crate::protocols::blob_store::MediaBlobStore,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ureq::http::Response<ureq::Body>, BackendError> {
+    let encoded = serde_json::to_vec(body).map_err(|error| {
+        BackendError::Configuration(format!("cannot encode provider request body: {error}"))
+    })?;
+    let mut reader = crate::protocols::blob_store::BlobSplicingReader::new(encoded, splices, store);
+    send_with_control(
+        move || builder.send(ureq::SendBody::from_reader(&mut reader)),
+        cancelled,
+    )
+}
+
 pub(crate) fn send_bytes(
     builder: ureq::RequestBuilder<ureq::typestate::WithBody>,
     body: &[u8],

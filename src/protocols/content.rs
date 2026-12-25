@@ -72,6 +72,11 @@ pub(crate) enum MediaSource {
         file_id: String,
         media_scope: MediaScope,
     },
+    /// Content-addressed disk blob spilled to `MediaBlobStore` (`<zenpi_home>/blobs/`).
+    SpilledBlob {
+        sha256: String,
+        size_bytes: u64,
+    },
     Ephemeral {
         handle_id: String,
     },
@@ -274,6 +279,9 @@ fn media_source(
             handle_id: id.to_owned(),
         });
     }
+    if let (Some(sha256), Some(size_bytes)) = (attachment.sha256.clone(), attachment.size_bytes) {
+        return Ok(MediaSource::SpilledBlob { sha256, size_bytes });
+    }
     Err(invalid("attachment source was not materialized".into()))
 }
 
@@ -318,6 +326,19 @@ fn validate_media(media: &MediaRef, kind: AttachmentKind) -> Result<(), BackendE
         } => {
             validate_provider_file_id(file_id)?;
             validate_scope(media_scope)?;
+        }
+        MediaSource::SpilledBlob { sha256, size_bytes } => {
+            if *size_bytes == 0
+                || sha256.len() != SHA256_HEX_LEN
+                || !sha256
+                    .chars()
+                    .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
+            {
+                return Err(invalid(
+                    "stored spilled blob requires a non-zero size and lowercase sha256 digest"
+                        .into(),
+                ));
+            }
         }
         // An ephemeral handle never names a workspace path, so a restart leaves
         // it unavailable rather than pointing at some other file.
@@ -373,6 +394,43 @@ pub(super) fn attachment_source(attachment: &RequestAttachment) -> Result<String
     }
     if let Some(file_id) = &attachment.input.file_id {
         return Ok(file_id.clone());
+    }
+    if let Some(sha256) = &attachment.sha256 {
+        if let Some(sentinel) =
+            super::blob_store::try_register_data_url_sentinel(&attachment.input.mime_type, sha256)
+        {
+            return Ok(sentinel);
+        }
+        let bytes = super::blob_store::MediaBlobStore::default_store()
+            .read_blob_bounded(sha256, crate::backend::MAX_ATTACHMENT_BYTES)
+            .map_err(|err| {
+                BackendError::Configuration(format!("cannot read spilled attachment blob: {err}"))
+            })?;
+        return Ok(data_url(&attachment.input.mime_type, &bytes));
+    }
+    Err(BackendError::Configuration(
+        "attachment source was not materialized".into(),
+    ))
+}
+
+#[allow(dead_code)]
+pub(super) fn attachment_raw_base64(
+    attachment: &RequestAttachment,
+) -> Result<String, BackendError> {
+    use base64::Engine;
+    if let Some(data) = &attachment.data {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(data));
+    }
+    if let Some(sha256) = &attachment.sha256 {
+        if let Some(sentinel) = super::blob_store::try_register_raw_base64_sentinel(sha256) {
+            return Ok(sentinel);
+        }
+        let bytes = super::blob_store::MediaBlobStore::default_store()
+            .read_blob_bounded(sha256, crate::backend::MAX_ATTACHMENT_BYTES)
+            .map_err(|err| {
+                BackendError::Configuration(format!("cannot read spilled attachment blob: {err}"))
+            })?;
+        return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
     }
     Err(BackendError::Configuration(
         "attachment source was not materialized".into(),
