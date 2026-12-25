@@ -27,6 +27,7 @@ use crate::security::{SecretError, SecretHandle, SecretScope};
 use crate::tools::{ToolCall, ToolDefinition};
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/backend_explicit.rs"]
 mod explicit_tests;
 pub(crate) mod transport;
 
@@ -2266,15 +2267,125 @@ fn idempotency_key(endpoint: &str, turn_id: &str, body: &Value) -> Result<String
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn parse_retry_after(value: &str) -> Option<u64> {
-    let delay = if let Ok(seconds) = value.trim().parse::<u64>() {
+/// Parse an RFC-7231 `Retry-After` header value (delta-seconds or HTTP-date)
+/// into bounded milliseconds without an external date-parsing crate.
+pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
+    parse_retry_after_at(value, std::time::SystemTime::now())
+}
+
+pub fn parse_retry_after_at(value: &str, now: std::time::SystemTime) -> Option<u64> {
+    let trimmed = value.trim();
+    let delay = if let Ok(seconds) = trimmed.parse::<u64>() {
         Duration::from_secs(seconds)
     } else {
-        let deadline = httpdate::parse_http_date(value.trim()).ok()?;
-        deadline.duration_since(std::time::SystemTime::now()).ok()?
+        let deadline_secs = parse_http_date_unix_secs(trimmed)?;
+        let deadline = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(deadline_secs))?;
+        deadline.duration_since(now).ok()?
     }
     .min(MAX_RETRY_AFTER);
     Some(duration_ms_ceil(delay))
+}
+
+/// Dependency-free RFC-7231 HTTP-date parser supporting `IMF-fixdate`
+/// (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC-850 (`Sunday, 06-Nov-94 08:49:37 GMT`),
+/// and ANSI C `asctime()` (`Sun Nov  6 08:49:37 1994`).
+fn parse_http_date_unix_secs(input: &str) -> Option<u64> {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let (day, month, year, time_str) = match tokens.as_slice() {
+        // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+        [_wkday, day, mon, year, time, "GMT"] => (
+            day.parse::<u32>().ok()?,
+            parse_http_month(mon)?,
+            year.parse::<i64>().ok()?,
+            *time,
+        ),
+        // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+        [_wkday, date, time, "GMT"] => {
+            let mut parts = date.split('-');
+            let day = parts.next()?.parse::<u32>().ok()?;
+            let mon = parse_http_month(parts.next()?)?;
+            let yy = parts.next()?.parse::<i64>().ok()?;
+            if parts.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (day, mon, year, *time)
+        }
+        // asctime: "Sun Nov  6 08:49:37 1994"
+        [_wkday, mon, day, time, year] => (
+            day.parse::<u32>().ok()?,
+            parse_http_month(mon)?,
+            year.parse::<i64>().ok()?,
+            *time,
+        ),
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hour = hms.next()?.parse::<u64>().ok()?;
+    let min = hms.next()?.parse::<u64>().ok()?;
+    let sec = hms.next()?.parse::<u64>().ok()?;
+    if hms.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    if day > days_in_month(year, month) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)
+}
+
+fn parse_http_month(mon: &str) -> Option<u32> {
+    match mon {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian days-since-1970-01-01 conversion.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
 }
 
 fn duration_ms_ceil(duration: Duration) -> u64 {

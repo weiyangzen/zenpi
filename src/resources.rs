@@ -6,7 +6,6 @@
 //! portable operating-system API. Callers that need to keep an interactive
 //! provider loop responsive should run `ResourceCollector::collect` on a
 //! background worker (the work itself has explicit node/file/byte limits).
-#![allow(dead_code)] // Public resource/budget/lease surface for hosts and embedders.
 
 use std::{
     fs, io,
@@ -85,25 +84,11 @@ pub enum ResourceError {
     #[error("resource root is not a directory: {0}")]
     NotDirectory(PathBuf),
     #[error("resource path is denied: {0}")]
-    #[allow(dead_code)]
     PathDenied(PathBuf),
     #[error("resource policy is invalid: {0}")]
     InvalidPolicy(String),
     #[error("resource I/O: {0}")]
     Io(#[from] io::Error),
-}
-
-impl ResourceError {
-    #[allow(dead_code)]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::NotFound(_) => "resource_not_found",
-            Self::NotDirectory(_) => "resource_not_directory",
-            Self::PathDenied(_) => "resource_path_denied",
-            Self::InvalidPolicy(_) => "resource_invalid_policy",
-            Self::Io(_) => "resource_io",
-        }
-    }
 }
 
 /// Limits for a single workspace walk. Values are deliberately bounded even
@@ -230,38 +215,6 @@ pub enum ProcessClass {
 }
 
 impl ProcessClass {
-    #[allow(dead_code)]
-    pub const ALL: [Self; 11] = [
-        Self::Zenpi,
-        Self::OpenCode,
-        Self::Agent,
-        Self::Lsp,
-        Self::Mcp,
-        Self::Node,
-        Self::Rust,
-        Self::Shell,
-        Self::Git,
-        Self::Search,
-        Self::Other,
-    ];
-
-    #[allow(dead_code)]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Zenpi => "zenpi",
-            Self::OpenCode => "opencode",
-            Self::Agent => "agent",
-            Self::Lsp => "lsp",
-            Self::Mcp => "mcp",
-            Self::Node => "node",
-            Self::Rust => "rust",
-            Self::Shell => "shell",
-            Self::Git => "git",
-            Self::Search => "search",
-            Self::Other => "other",
-        }
-    }
-
     /// Classify a raw process command/path (e.g. `comm` from `ps`). The matcher
     /// is case-insensitive and ordered so language servers and MCP bridges are
     /// never mistaken for a generic worker.
@@ -358,16 +311,6 @@ impl ProcessSummary {
             ..Self::default()
         }
     }
-
-    #[allow(dead_code)]
-    pub fn row(&self, class: ProcessClass) -> Option<&ProcessClassRow> {
-        self.rows.iter().find(|row| row.class == class)
-    }
-
-    #[allow(dead_code)]
-    pub fn count_for(&self, class: ProcessClass) -> usize {
-        self.row(class).map_or(0, |row| row.count)
-    }
 }
 
 /// Whether a headless process is waiting (idle) or executing a provider turn or
@@ -379,16 +322,6 @@ impl ProcessSummary {
 pub enum FootprintPhase {
     Idle,
     Busy,
-}
-
-impl FootprintPhase {
-    #[allow(dead_code)]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Busy => "busy",
-        }
-    }
 }
 
 /// Outcome of evaluating one footprint against its phase budget. Kept as a
@@ -405,22 +338,6 @@ pub enum HeadlessFootprintVerdict {
 }
 
 impl HeadlessFootprintVerdict {
-    #[allow(dead_code)]
-    pub const fn within_budget(self) -> bool {
-        matches!(self, Self::Within)
-    }
-
-    #[allow(dead_code)]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Within => "footprint_within_budget",
-            Self::CpuExceeded => "footprint_cpu_exceeded",
-            Self::RssExceeded => "footprint_rss_exceeded",
-            Self::CpuAndRssExceeded => "footprint_cpu_and_rss_exceeded",
-            Self::Unavailable => "footprint_unavailable",
-        }
-    }
-
     pub const fn denied(self) -> bool {
         matches!(
             self,
@@ -597,12 +514,10 @@ impl HeadlessFootprintSummary {
         }
     }
 
-    #[allow(dead_code)]
     pub fn row(&self, pid: u32) -> Option<&HeadlessProcessFootprint> {
         self.rows.iter().find(|row| row.pid == pid)
     }
 
-    #[allow(dead_code)]
     pub fn exceeded_pids(&self) -> Vec<u32> {
         self.rows
             .iter()
@@ -821,34 +736,6 @@ impl ResourceCollector {
             policy,
             headless_budget: HeadlessFootprintBudget::default(),
         })
-    }
-
-    /// Override the per-headless-process CPU/RSS ceilings used by
-    /// [`collect`](Self::collect). Invalid limits are rejected before any
-    /// sampling so a host cannot silently disable the gate.
-    #[allow(dead_code)]
-    pub fn with_headless_budget(
-        mut self,
-        budget: HeadlessFootprintBudget,
-    ) -> Result<Self, ResourceError> {
-        budget.validate()?;
-        self.headless_budget = budget;
-        Ok(self)
-    }
-
-    #[allow(dead_code)]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[allow(dead_code)]
-    pub fn policy(&self) -> WorkspaceScanPolicy {
-        self.policy
-    }
-
-    #[allow(dead_code)]
-    pub fn headless_budget(&self) -> HeadlessFootprintBudget {
-        self.headless_budget
     }
 
     pub fn workspace_summary(&self) -> Result<WorkspaceSummary, ResourceError> {

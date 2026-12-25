@@ -532,22 +532,6 @@ impl WorkerBudgetLedger {
         }
         Ok(lease)
     }
-    /// Product acceptance cannot race a worker still holding a reservation.
-    pub fn require_settled_item(&self, lease_id: &str) -> Result<(), GovernanceError> {
-        let lease = self
-            .snapshot
-            .leases
-            .get(lease_id)
-            .ok_or_else(|| GovernanceError::LeaseUnavailable(lease_id.into()))?;
-        if self.snapshot.operations.values().any(|op| {
-            op.settlement.is_none()
-                && self.snapshot.leases[&op.reservation.lease_id].blueprint_item
-                    == lease.blueprint_item
-        }) {
-            return Err(GovernanceError::RecoveryRequired);
-        }
-        Ok(())
-    }
 
     /// A restarted host restores exactly the previously journaled limits.
     pub fn restore_existing(session: &mut SessionStore) -> Result<Self, GovernanceError> {

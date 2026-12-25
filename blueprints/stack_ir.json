@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "b580e6d976b44653937779952a0a54e5f86b73bdc7ba4ecaf88e495367ae31ba"
+      "sha256": "a787957a74fddcdcabdd8f3340ea9a02f4d8216118f64b98baed4ef3ce9c0648"
     },
     {
       "blueprint_id": "zpt",
@@ -1648,7 +1648,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
