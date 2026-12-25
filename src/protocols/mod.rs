@@ -1,5 +1,6 @@
 //! Shared provider wire encoding and bounded response decoding.
 pub(crate) mod anthropic;
+pub(crate) mod blob_store;
 pub(crate) mod chat;
 pub(crate) mod content;
 pub(crate) mod google;

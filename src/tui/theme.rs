@@ -843,6 +843,75 @@ impl TuiTheme {
         style
     }
 
+    /// Build a terminal-independent [`crate::render::RenderStyleSheet`] from
+    /// this theme's resolved tokens (zero hardcoded ANSI 8-color literals).
+    pub fn render_style_sheet(&self, unicode: bool) -> crate::render::RenderStyleSheet {
+        let base = Style::default();
+        if self.depth == ColorDepth::Mono {
+            return crate::render::RenderStyleSheet {
+                unicode,
+                text: base.fg(self.adaptive.text_fg),
+                muted: self.dim_style(),
+                ..Default::default()
+            };
+        }
+        let code_bg = if self.adaptive.native_canvas {
+            self.resolve_color(blend_rgb(
+                self.adaptive.host_bg_rgb,
+                self.adaptive.host_fg_rgb,
+                8,
+            ))
+        } else {
+            self.resolve_color(self.tokens.bg_surface)
+        };
+        crate::render::RenderStyleSheet {
+            unicode,
+            text: base.fg(self.adaptive.text_fg),
+            muted: self.dim_style(),
+            h1: base.fg(self.adaptive.accent).add_modifier(Modifier::BOLD),
+            h2: base.fg(self.adaptive.text_fg).add_modifier(Modifier::BOLD),
+            h3: base.fg(self.adaptive.overlay1).add_modifier(Modifier::BOLD),
+            bold: base.add_modifier(Modifier::BOLD),
+            italic: base.add_modifier(Modifier::ITALIC),
+            strike: base
+                .fg(self.adaptive.overlay0)
+                .add_modifier(Modifier::CROSSED_OUT),
+            inline_code: base
+                .fg(self.accent_token_color(AccentToken::Amber))
+                .bg(code_bg),
+            code_block: base.fg(self.adaptive.text_fg).bg(code_bg),
+            code_border: base.fg(self.adaptive.surface_dim),
+            quote_bar: base.fg(self.adaptive.accent),
+            quote_text: base
+                .fg(self.adaptive.overlay1)
+                .add_modifier(Modifier::ITALIC),
+            bullet: base.fg(self.adaptive.accent),
+            link: base
+                .fg(self.resolve_color(self.tokens.info))
+                .add_modifier(Modifier::UNDERLINED),
+            rule: base.fg(self.adaptive.surface_dim),
+            diff_add: base
+                .fg(self.resolve_color(self.tokens.ok))
+                .bg(self.resolve_color(self.tokens.ok_bg)),
+            diff_del: base
+                .fg(self.resolve_color(self.tokens.error))
+                .bg(self.resolve_color(self.tokens.error_bg)),
+            diff_hunk: base
+                .fg(self.accent_token_color(AccentToken::Teal))
+                .add_modifier(Modifier::BOLD),
+            syntax_keyword: base
+                .fg(self.accent_token_color(AccentToken::Orchid))
+                .add_modifier(Modifier::BOLD),
+            syntax_string: base.fg(self.accent_token_color(AccentToken::Sage)),
+            syntax_comment: base
+                .fg(self.adaptive.overlay0)
+                .add_modifier(Modifier::ITALIC),
+            syntax_number: base.fg(self.accent_token_color(AccentToken::Coral)),
+            table_border: base.fg(self.adaptive.surface_dim),
+            table_header: base.fg(self.adaptive.text_fg).add_modifier(Modifier::BOLD),
+        }
+    }
+
     /// Select the appropriate pane border set for focus and Unicode capability.
     pub const fn pane_border_set(focused: bool, unicode: bool) -> border::Set<'static> {
         if !unicode {

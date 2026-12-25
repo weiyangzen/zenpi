@@ -10,19 +10,19 @@
       "blueprint_id": "zpo",
       "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
       "role": "leaf",
-      "sha256": "2f241d412c4c69843797fe75af935be1d77e5f4bd4b3d00ae166a206c00974ae"
+      "sha256": "8e24091d5534bd713654f5ad67e3c232c4fa73f95b0c2b4c66ffb8813d9ebc6c"
     },
     {
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "a787957a74fddcdcabdd8f3340ea9a02f4d8216118f64b98baed4ef3ce9c0648"
+      "sha256": "10e266ca1664f3cb820525add2e4faef7547d26b7f68990bd03491666febaf8b"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "45b9405ab957767c633636307335cf583e70438447255e94a03e9eec18a7eedf"
+      "sha256": "e8efdff3714c457cb06cc5f6aa97dd16fc9a94dd6342816211753d2ce8dd6634"
     }
   ],
   "budget_enforcement": "empirical",
@@ -1132,7 +1132,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
@@ -1704,7 +1704,7 @@
       ],
       "role": "platform",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpp",
@@ -2488,7 +2488,7 @@
       ],
       "role": "leaf",
       "source_files": null,
-      "state": "open"
+      "state": "accepted"
     },
     {
       "blueprint_id": "zpt",

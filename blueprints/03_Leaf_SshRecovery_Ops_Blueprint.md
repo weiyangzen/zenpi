@@ -69,7 +69,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
   - capability: [ssh-disconnect-recovery, remote-fleet-ops]
   - canon: [C-ZPI-V4-REFACTOR-SPEC]
 
-- [ ] [ZPO-005] Slim `src/ssh/` Dead Wrappers & Relocate Inline Tests While Preserving 100% SSH Recovery & Interop (`teardown`): prune uncalled builders and duplicated helper wrappers across `src/ssh/{fleet,reconnect,transport,mod}.rs` (`7,440 -> <= 5,200` LOC, every file `<= 1,500` prod LOC) and relocate large inline test blocks to `tests/ssh_unit_relocated.rs`; preserve 100% of `known_hosts` TOFU/MITM verification (`ring::hmac`), `~/.ssh/config` + `ProxyJump`, `ReconnectPolicy`, `SceneRestorer`, `SeenSequenceTracker`, `RemoteFleet`, `tests/ssh_disconnect_recovery.rs`, and `tests/synergy_interop.rs` with zero sibling-leaf string tokens
+- [x] [ZPO-005] Slim `src/ssh/` Dead Wrappers & Relocate Inline Tests While Preserving 100% SSH Recovery & Interop (`teardown`): prune uncalled builders and duplicated helper wrappers across `src/ssh/{fleet,reconnect,transport,mod}.rs` (`7,440 -> <= 5,200` LOC, every file `<= 1,500` prod LOC) and relocate large inline test blocks to `tests/ssh_unit_relocated.rs`; preserve 100% of `known_hosts` TOFU/MITM verification (`ring::hmac`), `~/.ssh/config` + `ProxyJump`, `ReconnectPolicy`, `SceneRestorer`, `SeenSequenceTracker`, `RemoteFleet`, `tests/ssh_disconnect_recovery.rs`, and `tests/synergy_interop.rs` with zero sibling-leaf string tokens
   - layer: L3
   - teardown: true
   - depends_on: [zpm#ZPM-009, zpp#ZPP-009, ZPO-004]

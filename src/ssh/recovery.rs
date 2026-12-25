@@ -48,19 +48,14 @@ pub enum RecoveryError {
     Json(String),
 }
 
-/// Strict contiguous advancement decision returned by
-/// [`SeenSequenceTracker::accept_event`].
+/// Strict contiguous advancement decision returned by [`SeenSequenceTracker::accept_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceDecision {
-    /// Event matches the exact next expected sequence (`last_applied + 1`, or
-    /// the initial expected start sequence); watermark was advanced.
+    /// Matches exact next expected sequence (`last_applied + 1` or initial start); watermark advanced.
     Apply,
-    /// Event was already applied (`seq <= last_applied`); ignore safely without
-    /// re-running any tool or modifying the watermark.
+    /// Already applied (`seq <= last_applied`); ignore safely without modifying watermark.
     Duplicate,
-    /// Non-contiguous jump detected (`seq > expected`). Watermark is NOT
-    /// advanced past missing events; caller must request the missing suffix
-    /// starting at `expected` (or an authoritative snapshot).
+    /// Non-contiguous jump (`seq > expected`); watermark NOT advanced.
     Gap { expected: u64, observed: u64 },
 }
 
@@ -68,20 +63,9 @@ impl SequenceDecision {
     pub const fn should_apply(self) -> bool {
         matches!(self, Self::Apply)
     }
-
-    pub const fn is_duplicate(self) -> bool {
-        matches!(self, Self::Duplicate)
-    }
-
-    pub const fn is_gap(self) -> bool {
-        matches!(self, Self::Gap { .. })
-    }
 }
 
-/// Strict contiguous per-agent sequence guard enforcing:
-/// - `seq <= last_applied` -> [`SequenceDecision::Duplicate`]
-/// - `seq == last_applied + 1` (or initial expected start) -> [`SequenceDecision::Apply`]
-/// - `seq > expected` -> [`SequenceDecision::Gap`] without advancing watermark.
+/// Strict contiguous per-agent sequence guard (`Duplicate` / `Apply` / `Gap`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeenSequenceTracker {
     last_applied: BTreeMap<String, u64>,
@@ -93,20 +77,10 @@ impl SeenSequenceTracker {
         Self::default()
     }
 
-    pub fn from_watermarks(watermarks: &BTreeMap<String, u64>) -> Self {
-        Self {
-            last_applied: watermarks.clone(),
-            expected_start: BTreeMap::new(),
-        }
-    }
-
-    /// Configure the expected initial sequence for an unseen stream (default `0`).
     pub fn set_expected_start(&mut self, agent_id: impl Into<String>, start_seq: u64) {
         self.expected_start.insert(agent_id.into(), start_seq);
     }
 
-    /// Monotonically seed an agent's last applied sequence watermark.
-    /// Never regresses an existing higher watermark.
     pub fn seed_watermark(&mut self, agent_id: impl Into<String>, last_applied_seq: u64) {
         self.last_applied
             .entry(agent_id.into())
@@ -114,8 +88,6 @@ impl SeenSequenceTracker {
             .or_insert(last_applied_seq);
     }
 
-    /// Advance the watermark monotonically after applying an authoritative
-    /// full-state snapshot covering up through `snapshot_seq`.
     pub fn apply_authoritative_snapshot(&mut self, agent_id: impl Into<String>, snapshot_seq: u64) {
         self.seed_watermark(agent_id, snapshot_seq);
     }
@@ -124,8 +96,6 @@ impl SeenSequenceTracker {
         self.last_applied.get(agent_id).copied()
     }
 
-    /// Return the exact next expected sequence (`last_applied + 1`), or `None`
-    /// if `last_applied == u64::MAX`.
     pub fn checked_next_from_sequence(&self, agent_id: &str) -> Option<u64> {
         match self.last_applied.get(agent_id) {
             Some(&last) => last.checked_add(1),
@@ -133,48 +103,26 @@ impl SeenSequenceTracker {
         }
     }
 
-    /// Return the first unseen sequence cursor (`last_applied + 1`, or initial
-    /// expected start sequence `0` if unseen).
     pub fn next_from_sequence(&self, agent_id: &str) -> u64 {
-        match self.last_applied.get(agent_id) {
-            Some(&last) => last.saturating_add(1),
-            None => self.expected_start.get(agent_id).copied().unwrap_or(0),
-        }
+        self.checked_next_from_sequence(agent_id)
+            .unwrap_or(u64::MAX)
     }
 
-    /// Enforce strict contiguous sequence advancement:
-    /// - `seq <= last_applied` => [`SequenceDecision::Duplicate`]
-    /// - `seq == expected` => [`SequenceDecision::Apply`] (watermark advances)
-    /// - `seq > expected` => [`SequenceDecision::Gap`] (watermark unchanged)
+    /// Enforce strict contiguous sequence advancement without skipping gaps.
     pub fn accept_event(&mut self, agent_id: &str, seq: u64) -> SequenceDecision {
-        if let Some(last) = self.last_applied.get_mut(agent_id) {
-            if seq <= *last {
-                return SequenceDecision::Duplicate;
-            }
-            match last.checked_add(1) {
-                Some(expected) if seq == expected => {
-                    *last = seq;
-                    SequenceDecision::Apply
-                }
-                Some(expected) => SequenceDecision::Gap {
-                    expected,
-                    observed: seq,
-                },
-                None => SequenceDecision::Duplicate,
-            }
-        } else {
-            let expected = self.expected_start.get(agent_id).copied().unwrap_or(0);
-            if seq < expected {
-                SequenceDecision::Duplicate
-            } else if seq == expected {
+        let Some(expected) = self.checked_next_from_sequence(agent_id) else {
+            return SequenceDecision::Duplicate;
+        };
+        match seq.cmp(&expected) {
+            std::cmp::Ordering::Less => SequenceDecision::Duplicate,
+            std::cmp::Ordering::Equal => {
                 self.last_applied.insert(agent_id.to_owned(), seq);
                 SequenceDecision::Apply
-            } else {
-                SequenceDecision::Gap {
-                    expected,
-                    observed: seq,
-                }
             }
+            std::cmp::Ordering::Greater => SequenceDecision::Gap {
+                expected,
+                observed: seq,
+            },
         }
     }
 
@@ -284,26 +232,10 @@ impl SceneRestorer {
         Self::default()
     }
 
-    pub fn with_tracker(tracker: SeenSequenceTracker) -> Self {
-        Self { tracker }
-    }
-
-    pub fn tracker(&self) -> &SeenSequenceTracker {
-        &self.tracker
-    }
-
-    pub fn tracker_mut(&mut self) -> &mut SeenSequenceTracker {
-        &mut self.tracker
-    }
-
-    /// Classify a replayed headless event against the strict contiguous sequence
-    /// watermark (`Apply`, `Duplicate`, or `Gap { expected, observed }`).
     pub fn filter_replayed_event(&mut self, agent_id: &str, seq: u64) -> SequenceDecision {
         self.tracker.accept_event(agent_id, seq)
     }
 
-    /// Build a canonical `{"type":"resume","from_sequence":expected}` command
-    /// to recover the missing suffix reported by [`SequenceDecision::Gap`].
     pub fn resume_command_for_gap(
         expected: u64,
     ) -> Result<(HeadlessResumeCommand, String), RecoveryError> {
@@ -326,18 +258,17 @@ impl SceneRestorer {
         }
         validate_cwd(&snapshot.cwd)?;
 
-        if snapshot.pty_ids.len() > MAX_RECOVERY_PTYS {
-            return Err(RecoveryError::LimitExceeded(format!(
-                "pty count {} exceeds maximum {MAX_RECOVERY_PTYS}",
-                snapshot.pty_ids.len()
-            )));
-        }
-        if snapshot.headless_sequences.len() > MAX_RECOVERY_AGENTS {
-            return Err(RecoveryError::LimitExceeded(format!(
-                "headless agent count {} exceeds maximum {MAX_RECOVERY_AGENTS}",
-                snapshot.headless_sequences.len()
-            )));
-        }
+        let check_limit = |len: usize, max: usize, what: &str| {
+            (len <= max).then_some(()).ok_or_else(|| {
+                RecoveryError::LimitExceeded(format!("{what} count {len} exceeds maximum {max}"))
+            })
+        };
+        check_limit(snapshot.pty_ids.len(), MAX_RECOVERY_PTYS, "pty")?;
+        check_limit(
+            snapshot.headless_sequences.len(),
+            MAX_RECOVERY_AGENTS,
+            "headless agent",
+        )?;
 
         let mut seen_ptys = BTreeSet::new();
         let mut pty_actions = Vec::with_capacity(snapshot.pty_ids.len());
@@ -348,10 +279,10 @@ impl SceneRestorer {
                     "duplicate pty_id `{pty_id}`"
                 )));
             }
-            let (ring_tail, dropped_bytes) = match snapshot.scrollback_tail.get(pty_id) {
-                Some(tail) => truncate_utf8_tail(tail, MAX_RING_TAIL_BYTES),
-                None => (Vec::new(), 0),
-            };
+            let (ring_tail, dropped_bytes) = snapshot.scrollback_tail.get(pty_id).map_or_else(
+                || (Vec::new(), 0),
+                |t| truncate_utf8_tail(t, MAX_RING_TAIL_BYTES),
+            );
             pty_actions.push(PtyReattachAction {
                 pty_id: pty_id.clone(),
                 spawn_new_shell: !alive_ptys.contains(pty_id),
@@ -445,35 +376,38 @@ impl SceneRestorer {
             }
         };
 
-        let mut reattached_ptys = Vec::new();
-        let mut spawned_ptys = Vec::new();
-        let mut truncated_tails = Vec::new();
+        let (mut reattached_ptys, mut spawned_ptys, mut truncated_tails) =
+            (Vec::new(), Vec::new(), Vec::new());
         for pty in &plan.pty_actions {
             if pty.truncated {
                 truncated_tails.push(pty.pty_id.clone());
             }
-            if !pty.spawn_new_shell {
-                match executor.reattach_pty(&pty.pty_id, &pty.ring_tail) {
-                    Ok(()) => reattached_ptys.push(pty.pty_id.clone()),
-                    Err(err) => errors.push(format!("pty reattach `{}` failed: {err}", pty.pty_id)),
-                }
+            let (res, dest, label) = if !pty.spawn_new_shell {
+                (
+                    executor.reattach_pty(&pty.pty_id, &pty.ring_tail),
+                    &mut reattached_ptys,
+                    "reattach",
+                )
             } else {
-                match executor.spawn_pty(&pty.pty_id, &plan.workspace.cwd, &pty.ring_tail) {
-                    Ok(()) => spawned_ptys.push(pty.pty_id.clone()),
-                    Err(err) => errors.push(format!("pty spawn `{}` failed: {err}", pty.pty_id)),
-                }
+                (
+                    executor.spawn_pty(&pty.pty_id, &plan.workspace.cwd, &pty.ring_tail),
+                    &mut spawned_ptys,
+                    "spawn",
+                )
+            };
+            match res {
+                Ok(()) => dest.push(pty.pty_id.clone()),
+                Err(err) => errors.push(format!("pty {label} `{}` failed: {err}", pty.pty_id)),
             }
         }
 
         let mut resumed_agents = Vec::new();
-        for agent in &plan.agent_resumes {
+        for a in &plan.agent_resumes {
             self.tracker
-                .seed_watermark(agent.agent_id.clone(), agent.last_applied_seq);
-            match executor.send_headless_resume(&agent.agent_id, &agent.command_json) {
-                Ok(()) => resumed_agents.push((agent.agent_id.clone(), agent.from_sequence)),
-                Err(err) => {
-                    errors.push(format!("agent resume `{}` failed: {err}", agent.agent_id));
-                }
+                .seed_watermark(a.agent_id.clone(), a.last_applied_seq);
+            match executor.send_headless_resume(&a.agent_id, &a.command_json) {
+                Ok(()) => resumed_agents.push((a.agent_id.clone(), a.from_sequence)),
+                Err(err) => errors.push(format!("agent resume `{}` failed: {err}", a.agent_id)),
             }
         }
 

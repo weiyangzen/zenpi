@@ -17,6 +17,7 @@ pub mod dashboard;
 pub mod drawer;
 pub mod files;
 pub mod host;
+pub mod inline_term;
 pub mod keys;
 mod loop_ops;
 pub mod mouse;
@@ -32,6 +33,7 @@ pub mod remote;
 pub mod sessions;
 pub mod shell;
 pub mod slash;
+pub mod stream_commit;
 pub mod terminal;
 pub mod theme;
 pub mod trajectory;
@@ -49,6 +51,10 @@ pub use app_workspace::{
     FileCompletionScan, complete_file_query, terminal_clipboard_sequence,
 };
 pub use host::{ProjectRuntimeHost, TuiInputControls, TuiPendingInputs};
+pub use inline_term::{
+    CrosstermInlineBackend, InlineBackend, InlineTerminal, TestInlineBackend,
+    wrap_line_preserving_urls,
+};
 pub use loop_ops::cancel_pending_inputs_for_new_session;
 #[cfg(feature = "remote")]
 pub use remote::run_async_with_remote;
@@ -58,8 +64,13 @@ pub use slash::{
     SlashDispatchAction, dispatch_reasoning_input, dispatch_slash_command, dispatch_tree_input,
     respond_tui_approval,
 };
+pub use stream_commit::{
+    COMPACT_TOOL_PREVIEW_LINES, MarkdownStreamCollector, render_subagent_card, render_tool_card,
+    render_trajectory_card, render_user_card,
+};
 pub use terminal::{
-    RenderScheduler, TuiHarness, run_async, run_async_with_harness, run_async_with_profile,
+    INLINE_CLEANUP_SEQ, RenderScheduler, ScreenMode, TerminalGuard, TuiHarness, run_async,
+    run_async_with_harness, run_async_with_profile, validate_inline_tty, write_restore_sequences,
 };
 pub use trajectory::TrajectoryLevel;
 pub use workspace::{
