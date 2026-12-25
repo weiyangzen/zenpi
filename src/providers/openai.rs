@@ -6,16 +6,16 @@ static DEFINITION: ProviderDefinition = ProviderDefinition {
     definition_version: 1,
     routes: &[
         prefix_route(
-            Protocol::ChatCompletions,
+            Protocol::Responses,
             Some("https://api.openai.com/v1"),
-            EndpointOperation::ChatCompletions,
+            EndpointOperation::Responses,
             AuthHeaderPolicy::Bearer,
             &[AuthHeaderPolicy::Bearer],
         ),
         prefix_route(
-            Protocol::Responses,
+            Protocol::ChatCompletions,
             Some("https://api.openai.com/v1"),
-            EndpointOperation::Responses,
+            EndpointOperation::ChatCompletions,
             AuthHeaderPolicy::Bearer,
             &[AuthHeaderPolicy::Bearer],
         ),

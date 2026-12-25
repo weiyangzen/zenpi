@@ -28,7 +28,7 @@ pub(crate) struct RequestOptions<'a> {
     pub descriptor: Option<&'a ModelDescriptor>,
 }
 
-impl RequestOptions<'_> {
+impl<'a> RequestOptions<'a> {
     fn provider(&self) -> &str {
         self.provider.unwrap_or(match self.wire_api {
             OpenAiWireApi::AnthropicMessages => "anthropic",
@@ -37,11 +37,12 @@ impl RequestOptions<'_> {
         })
     }
 
-    fn history_target(&self) -> history::Target<'_> {
+    fn history_target<'b>(&'b self, identity_scope: Option<&'b str>) -> history::Target<'b> {
         history::Target {
             wire: self.wire_api,
             provider: self.provider(),
             model: self.model,
+            identity_scope,
         }
     }
 }
@@ -50,9 +51,10 @@ impl RequestOptions<'_> {
 fn with_target_history<T>(
     request: &CompletionRequest<'_>,
     options: &RequestOptions<'_>,
+    identity_scope: Option<&str>,
     encode: impl FnOnce(&CompletionRequest<'_>) -> T,
 ) -> T {
-    match history::transform(request.turns, options.history_target()) {
+    match history::transform(request.turns, options.history_target(identity_scope)) {
         Some(turns) => encode(&CompletionRequest {
             turns: &turns,
             ..*request
@@ -65,7 +67,7 @@ pub(crate) fn encode_request(
     request: &CompletionRequest<'_>,
     options: &RequestOptions<'_>,
 ) -> Result<Value, BackendError> {
-    with_target_history(request, options, |request| {
+    with_target_history(request, options, None, |request| {
         encode_request_inner(request, options, None)
     })
 }
@@ -75,9 +77,87 @@ pub(crate) fn encode_request_for_route(
     options: &RequestOptions<'_>,
     route: &ValidatedRoute,
 ) -> Result<Value, BackendError> {
-    with_target_history(request, options, |request| {
+    with_target_history(request, options, Some(route.identity_scope()), |request| {
         encode_checked_route_request(request, options, route)
     })
+}
+
+fn responses_route_context<'a>(route: &'a ValidatedRoute) -> responses::ResponsesRouteContext<'a> {
+    responses::ResponsesRouteContext {
+        provider: route.provider(),
+        model: &route.model().id,
+        identity_scope: route.identity_scope(),
+        codex: route.dialect() == Dialect::Codex,
+        deepseek: route.dialect() == Dialect::DeepSeek,
+        reasoning_model: route.capabilities().reasoning
+            && !route.model().reasoning_levels.is_empty(),
+    }
+}
+
+/// Strip NUL bytes and raw JSON UTF-16 surrogate-escape artifacts (`\uD800`..`\uDFFF`)
+/// from model-facing strings so strict provider JSON parsers never reject a turn (`OC-010`).
+pub(crate) fn sanitize_str(input: &str) -> std::borrow::Cow<'_, str> {
+    let has_nul = input.contains('\0');
+    let has_surrogate_escape = input.contains("\\uD") || input.contains("\\ud");
+    if !has_nul && !has_surrogate_escape {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\'
+            && i + 6 <= bytes.len()
+            && bytes[i + 1] == b'u'
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+            && let Ok(code) = u16::from_str_radix(hex, 16)
+            && (0xD800..=0xDFFF).contains(&code)
+        {
+            out.push('\u{FFFD}');
+            i += 6;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Lower custom/meta JSON Schema fields (`$schema`, `$id`, `$comment`, `examples`)
+/// that strict OpenAI Responses / Anthropic / Gemini tool-schema validators reject (`OC-010`).
+pub(crate) fn sanitize_tool_schema(schema: &Value) -> Value {
+    fn lower(value: &Value, is_root: bool) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (key, val) in map {
+                    if matches!(
+                        key.as_str(),
+                        "$schema" | "$id" | "$comment" | "examples" | "propertyNames"
+                    ) {
+                        continue;
+                    }
+                    out.insert(key.clone(), lower(val, false));
+                }
+                if is_root
+                    && out.get("type").and_then(Value::as_str) == Some("object")
+                    && !out.contains_key("properties")
+                {
+                    out.insert("properties".into(), Value::Object(serde_json::Map::new()));
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(|v| lower(v, false)).collect()),
+            Value::String(s) => Value::String(sanitize_str(s).into_owned()),
+            other => other.clone(),
+        }
+    }
+    lower(schema, true)
 }
 
 fn encode_checked_route_request(
@@ -115,23 +195,9 @@ fn encode_checked_route_request(
         return Err(configuration("Codex requires streamed Responses"));
     }
     if options.wire_api == OpenAiWireApi::Responses {
+        let route_ctx = responses_route_context(route);
         for turn in request.turns {
-            if turn.metadata.as_ref().is_some_and(|metadata| {
-                metadata.get("encrypted_content").is_some()
-                    || metadata
-                        .get("annotations")
-                        .and_then(Value::as_array)
-                        .is_some_and(|items| {
-                            items.iter().any(|item| {
-                                item["type"] == "native_history"
-                                    || item.get("encrypted_content").is_some()
-                            })
-                        })
-            }) {
-                return Err(configuration(
-                    "Responses opaque history requires a verified identity scope",
-                ));
-            }
+            responses::validate_and_extract_reasoning_history(turn, route_ctx)?;
         }
     }
     if route.dialect() == Dialect::Default
@@ -354,7 +420,7 @@ fn encode_request_inner(
                     model,
                     reasoning_effort,
                     verbosity,
-                    route.dialect() == Dialect::Codex,
+                    responses_route_context(route),
                 )?
             } else {
                 responses::encode_request(request, model, reasoning_effort, verbosity)?
@@ -398,6 +464,11 @@ fn encode_request_inner(
                 "output token limit must be positive".into(),
             ));
         }
+        let limit = if wire_api == OpenAiWireApi::Responses {
+            limit.max(16)
+        } else {
+            limit
+        };
         if wire_api == OpenAiWireApi::GoogleGenerativeAi {
             body["generationConfig"]["maxOutputTokens"] = json!(limit);
         } else {
@@ -440,8 +511,12 @@ fn encode_request_inner(
             Dialect::Codex => {
                 body["stream"] = json!(true);
                 body["store"] = json!(false);
-                if body.get("instructions").is_none() {
-                    body["instructions"] = json!("");
+                if body
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    body["instructions"] = json!("You are a helpful assistant.");
                 }
             }
             Dialect::DeepSeek => {
@@ -492,7 +567,13 @@ pub(crate) fn read_response_for_route(
         ));
     }
     if options.wire_api == OpenAiWireApi::Responses {
-        return responses::read_response_for_route(body, sse, cancelled, sink);
+        return responses::read_response_for_route(
+            body,
+            sse,
+            responses_route_context(route),
+            cancelled,
+            sink,
+        );
     }
     if options.wire_api == OpenAiWireApi::AnthropicMessages && route.dialect() == Dialect::DeepSeek
     {
@@ -1673,6 +1754,152 @@ mod route_tests {
             }
         }
     }
+
+    #[test]
+    fn gpt_codex_signed_encrypted_reasoning_replays_same_scope_and_strips_cross_scope() {
+        let codex_route = route("openai-codex", Protocol::OpenAiCodexResponses, true);
+        let mut codex_opts = options(&codex_route);
+        codex_opts.reasoning_effort = Some("high");
+        let sys_turns = [
+            Turn::new("sys", TurnRole::System, "Be exact."),
+            Turn::new("u1", TurnRole::User, "Solve it"),
+        ];
+        let tools = [crate::tools::ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","examples":[{}]}),
+            side_effect: crate::tools::ToolSideEffect::ReadOnly,
+        }];
+        let req1 = CompletionRequest::new("u1", &sys_turns, None, &tools);
+        let body1 = encode_request_for_route(&req1, &codex_opts, &codex_route).unwrap();
+        assert_eq!(
+            body1["reasoning"],
+            json!({"effort":"high","summary":"auto"})
+        );
+        assert_eq!(body1["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body1["instructions"], "Be exact.");
+        assert_eq!(body1["text"], json!({"verbosity":"low"}));
+        assert_eq!(body1["parallel_tool_calls"], json!(true));
+        assert_eq!(body1["input"].as_array().unwrap().len(), 1);
+        assert!(body1["tools"][0]["parameters"].get("$schema").is_none());
+        assert!(body1["tools"][0]["parameters"].get("properties").is_some());
+
+        // Codex with no system prompt/instructions still emits non-empty default instructions.
+        let bare_req = CompletionRequest::new("u1", &sys_turns[1..], None, &[]);
+        let bare_body = encode_request_for_route(&bare_req, &codex_opts, &codex_route).unwrap();
+        assert_eq!(bare_body["instructions"], "You are a helpful assistant.");
+
+        // OpenAI Responses reasoning model maps TurnRole::System -> "developer" & clamps max_output_tokens >= 16.
+        let openai_route = route("openai", Protocol::Responses, true);
+        let openai_opts = options(&openai_route);
+        let openai_req =
+            CompletionRequest::new("u1", &sys_turns, None, &[]).with_max_output_tokens(4);
+        let openai_body =
+            encode_request_for_route(&openai_req, &openai_opts, &openai_route).unwrap();
+        assert_eq!(openai_body["input"][0]["role"], "developer");
+        assert_eq!(openai_body["max_output_tokens"], 16);
+
+        // Decode Codex SSE stream with encrypted_content reasoning + web_search_call + response.done + trailing [DONE].
+        let reasoning_item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "checked invariants"}],
+            "encrypted_content": "gAAAAA_encrypted_payload_v1"
+        });
+        let stream = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"type":"response.reasoning_summary_text.delta","delta":"checked invariants"}),
+            json!({"type":"response.output_text.delta","delta":"done"}),
+            json!({"type":"response.done","response":{"status":"completed","id":"resp_1","model":"fixture-model","output":[reasoning_item,{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"compaction","id":"cmp_1"},{"type":"message","content":[{"type":"output_text","text":"done"}]}]}})
+        );
+        let mut saw_reasoning_delta = false;
+        let completion = read_response_for_route(
+            &mut ureq::Body::builder().data(stream),
+            true,
+            &codex_opts,
+            &codex_route,
+            &|| false,
+            &mut |event| {
+                if matches!(event, ProviderEvent::ReasoningDelta { .. }) {
+                    saw_reasoning_delta = true;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(saw_reasoning_delta);
+        assert_eq!(completion.content, "done");
+        assert!(
+            completion
+                .annotations
+                .iter()
+                .any(|a| a["type"] == "native_history" && a["wire"] == "responses"),
+            "expected signed native_history annotation: {:?}",
+            completion.annotations
+        );
+
+        // Same-scope Turn 2 replays encrypted reasoning item verbatim before assistant text.
+        let mut assistant = Turn::new("a1", TurnRole::Assistant, completion.content);
+        assistant.metadata = Some(json!({"annotations": completion.annotations}));
+        let turn2 = [
+            Turn::new("u1", TurnRole::User, "Solve it"),
+            assistant.clone(),
+            Turn::new("u2", TurnRole::User, "Follow up"),
+        ];
+        let body2 = encode_request_for_route(
+            &CompletionRequest::new("u2", &turn2, None, &[]),
+            &codex_opts,
+            &codex_route,
+        )
+        .unwrap();
+        assert_eq!(body2["input"][1]["type"], "reasoning");
+        assert_eq!(
+            body2["input"][1]["encrypted_content"],
+            "gAAAAA_encrypted_payload_v1"
+        );
+        assert_eq!(body2["input"][2]["role"], "assistant");
+
+        // Cross-provider / cross-account target strips opaque reasoning and preserves visible summary text.
+        let body_cross = encode_request_for_route(
+            &CompletionRequest::new("u2", &turn2, None, &[]),
+            &openai_opts,
+            &openai_route,
+        )
+        .unwrap();
+        assert!(
+            !body_cross
+                .to_string()
+                .contains("gAAAAA_encrypted_payload_v1")
+        );
+        assert!(
+            body_cross["input"][1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("checked invariants")
+        );
+
+        // Tampered signature on same scope still fails closed.
+        let mut tampered = assistant;
+        tampered.metadata.as_mut().unwrap()["annotations"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a["type"] == "native_history")
+            .unwrap()["signature"] = json!("0000bad");
+        let bad_turns = [
+            Turn::new("u1", TurnRole::User, "Solve it"),
+            tampered,
+            Turn::new("u2", TurnRole::User, "Follow up"),
+        ];
+        assert!(
+            encode_request_for_route(
+                &CompletionRequest::new("u2", &bad_turns, None, &[]),
+                &codex_opts,
+                &codex_route,
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1759,6 +1986,31 @@ mod catalog_tests {
             body["generationConfig"]["thinkingConfig"],
             json!({"thinkingBudget":2048,"includeThoughts":true})
         );
+    }
+
+    #[test]
+    fn gemini_skips_empty_post_tool_assistant_turn() {
+        let mut assistant_call = Turn::new("a1", TurnRole::Assistant, "");
+        assistant_call.metadata =
+            Some(json!({"tool_calls":[{"id":"c1","name":"read_file","arguments":{"path":"a"}}]}));
+        let mut tool = Turn::new("t1", TurnRole::Tool, "{}");
+        tool.metadata = Some(json!({"tool_call_id":"c1","model_text":"ok"}));
+        let empty_assistant = Turn::new("a2", TurnRole::Assistant, "");
+        let turns = [
+            Turn::new("u1", TurnRole::User, "hi"),
+            assistant_call,
+            tool,
+            empty_assistant,
+            Turn::new("u2", TurnRole::User, "continue"),
+        ];
+        let body = google::request_body(
+            &CompletionRequest::new("u2", &turns, None, &[]),
+            "gemini-2.5-flash",
+            None,
+            "google",
+        )
+        .unwrap();
+        assert_eq!(body["contents"].as_array().unwrap().len(), 3);
     }
 }
 

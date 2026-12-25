@@ -168,6 +168,9 @@ fn read_bytes_inner(
                     .is_some_and(|error| {
                         matches!(error, ureq::Error::Timeout(ureq::Timeout::RecvBody))
                     }) => {}
+            Err(error) if !bytes.is_empty() => {
+                return Err(BackendError::ResponseStreamError(error.to_string()));
+            }
             Err(error) => return Err(BackendError::Transport(error.to_string())),
         }
     }

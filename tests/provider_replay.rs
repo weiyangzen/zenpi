@@ -947,7 +947,7 @@ fn stream_error_events_keep_text_and_classify_overflow() {
     assert_eq!(
         r.trace,
         [
-            "failed backend returned an invalid response: Responses provider error: server_error: boom false"
+            "failed backend transient stream error: Responses provider error: server_error: boom true"
         ]
     );
 }
