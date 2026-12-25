@@ -149,7 +149,7 @@ impl RemoteHostBridge {
             return false;
         };
         self.steer_admissions.poll(&mut project_host.pool);
-        let mut admitted: BTreeSet<String> = pending_inputs.projects.iter().cloned().collect();
+        let mut admitted: BTreeSet<String> = pending_inputs.projects().map(str::to_owned).collect();
         admitted.extend(active_job_project.iter().cloned());
         for tab in project_host.pool.workspace().tabs() {
             let id = tab.id().as_str();
@@ -599,9 +599,40 @@ fn sync_remote_workspace(host: &mut ProjectRuntimeHost, state: &mut TuiState) {
         state.set_active_project_metadata(ProjectTabMetadata::from_session(ag.session()));
         state.refresh_session_snapshot(ag.session());
         state.refresh_transcript_status(&ag);
-        if state.messages.is_empty() {
+        if state.message_count() == 0 {
             reload_state_from_agent(state, &ag);
         }
     }
     state.set_status("Remote workspace updated");
+}
+
+impl TuiState {
+    pub(crate) fn remote_terminal(
+        &self,
+        pool: &crate::project_workspace::ProjectOwnerPool,
+        project: &str,
+    ) -> Option<serde_json::Value> {
+        let (shell, (sp, ss), ctx) = (
+            self.pty_shell.as_ref()?,
+            self.pty_scope.as_ref()?,
+            pool.context(project)?,
+        );
+        if sp != project || ss != &ctx.session_id {
+            return None;
+        }
+        let subs = pool.subtab_state(project).ok()?;
+        let act = subs.tabs.iter().find(|t| t.id == subs.active_id)?;
+        if shell.cwd().canonicalize().ok()? != act.root.canonicalize().ok()? {
+            return None;
+        }
+        let (rows, cols) = shell.size().ok()?;
+        Some(serde_json::json!({
+            "terminal_id": shell.instance_id(),
+            "subtab_id": subs.active_id,
+            "subtab_revision": subs.revision,
+            "running": shell.is_running(),
+            "size": { "rows": rows, "cols": cols },
+            "text": shell.remote_content(64),
+        }))
+    }
 }

@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -30,9 +31,9 @@ from typing import Any
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 BUDGETS = {
-    # Direct non-optional dependencies of the default build, measured after
-    # ZE-520 moved rcgen/qrcode behind the `remote` feature (was 21).
-    "normal_dependencies_max": 19,
+    # Direct non-optional dependencies of the default build, tightened in v5
+    # (ZPM-010) after dropping httpdate and moving rustls behind `remote` (was 19).
+    "normal_dependencies_max": 17,
     # Mach-O measures ~5.7 MB; ELF/glibc carries larger relocation and unwind
     # tables (8.85 MB on the CI runner after ZE-520).
     "release_binary_bytes_max": (10 if sys.platform.startswith("linux") else 8) * 1024 * 1024,
@@ -53,9 +54,9 @@ BUDGETS = {
 }
 
 HEADLESS_FOOTPRINT_SCHEMA_VERSION = 1
-# Never part of the default (core) build: the async runtime and the remote host's
-# certificate and QR generators (ZE-520).
-CORE_FORBIDDEN_CRATES = ("tokio", "rcgen", "qrcode")
+# Never part of the default (core) build: the async runtime, dead httpdate, and
+# the remote host's certificate and QR generators (ZE-520 / ZPM-010).
+CORE_FORBIDDEN_CRATES = ("tokio", "rcgen", "qrcode", "httpdate")
 
 
 def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -113,16 +114,78 @@ def timed_process(
     )
     spawned = time.perf_counter_ns()
     timed_out = False
-    try:
-        stdout, stderr = child.communicate(payload.encode(), timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        # time(1) has a child. Reap this isolated probe group, not only its wrapper.
+    wait4_rss: int | None = None
+    if sys.platform == "darwin":
+        # Drain pipes on helper threads and reap via os.wait4 so we receive the
+        # exact per-child ru_maxrss instead of RUSAGE_CHILDREN's process-wide
+        # high-water mark (which gets polluted by `cargo build --release`).
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+
+        def _drain(stream: Any, target: list[bytes]) -> None:
+            try:
+                data = stream.read()
+                if data:
+                    target.append(data)
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(child.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(child.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
         try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = child.communicate()
+            if child.stdin is not None:
+                try:
+                    child.stdin.write(payload.encode())
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        child.stdin.close()
+                    except OSError:
+                        pass
+            deadline = time.monotonic() + timeout
+            while True:
+                pid, status, ru = os.wait4(child.pid, os.WNOHANG)
+                if pid == child.pid:
+                    child.returncode = (
+                        -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+                    )
+                    wait4_rss = int(ru.ru_maxrss)
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    _, status, ru = os.wait4(child.pid, 0)
+                    child.returncode = (
+                        -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+                    )
+                    wait4_rss = int(ru.ru_maxrss)
+                    break
+                time.sleep(0.002)
+        finally:
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+        stdout = b"".join(out_chunks)
+        stderr = b"".join(err_chunks)
+    else:
+        try:
+            stdout, stderr = child.communicate(payload.encode(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            # time(1) has a child. Reap this isolated probe group, not only its wrapper.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = child.communicate()
     finished = time.perf_counter_ns()
     observation.update(
         wrapper_pid=child.pid, returncode=child.returncode, timed_out=timed_out,
@@ -140,13 +203,17 @@ def timed_process(
         raise subprocess.TimeoutExpired(wrapped, timeout, output=stdout, stderr=stderr)
     rss = None
     rss_source = "time"
-    for line in process.stderr.splitlines():
-        if marker in line:
-            fields = line.replace(":", " ").split()
-            numbers = [int(field) for field in fields if field.isdigit()]
-            if numbers:
-                rss = numbers[-1] * multiplier
-                break
+    if wait4_rss is not None and wait4_rss > 0:
+        rss = wait4_rss
+        rss_source = "wait4"
+    else:
+        for line in process.stderr.splitlines():
+            if marker in line:
+                fields = line.replace(":", " ").split()
+                numbers = [int(field) for field in fields if field.isdigit()]
+                if numbers:
+                    rss = numbers[-1] * multiplier
+                    break
     if rss is None:
         # macOS 15 can deny /usr/bin/time's sysctl lookup inside a restricted
         # runner even though the child completed and wait4 retained usage.

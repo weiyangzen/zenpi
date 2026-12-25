@@ -1121,6 +1121,31 @@ fn render_code(
 }
 
 fn inline_segments(text: &str, base_style: Style) -> Vec<StyledSegment> {
+    inline_segments_with(
+        text,
+        base_style,
+        InlineStyles {
+            code: base_style.fg(Color::LightYellow),
+            bold: base_style.add_modifier(Modifier::BOLD),
+            italic: base_style.add_modifier(Modifier::ITALIC),
+            strike: None,
+            link: base_style
+                .fg(Color::LightBlue)
+                .add_modifier(Modifier::UNDERLINED),
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct InlineStyles {
+    code: Style,
+    bold: Style,
+    italic: Style,
+    strike: Option<Style>,
+    link: Style,
+}
+
+fn inline_segments_with(text: &str, base_style: Style, styles: InlineStyles) -> Vec<StyledSegment> {
     let mut segments = Vec::new();
     let mut plain = String::new();
     let mut index = 0usize;
@@ -1134,34 +1159,23 @@ fn inline_segments(text: &str, base_style: Style) -> Vec<StyledSegment> {
         let parsed = if intraword_underscore {
             None
         } else if special == b'`' {
-            parse_delimited(rest, '`', "`")
-                .map(|(content, consumed)| (content, consumed, base_style.fg(Color::LightYellow)))
+            parse_delimited(rest, '`', "`").map(|(c, n)| (c, n, styles.code))
         } else if rest.starts_with("**") {
-            parse_delimited(rest, '*', "**").map(|(content, consumed)| {
-                (content, consumed, base_style.add_modifier(Modifier::BOLD))
-            })
+            parse_delimited(rest, '*', "**").map(|(c, n)| (c, n, styles.bold))
         } else if rest.starts_with("__") {
-            parse_delimited(rest, '_', "__").map(|(content, consumed)| {
-                (content, consumed, base_style.add_modifier(Modifier::BOLD))
-            })
+            parse_delimited(rest, '_', "__").map(|(c, n)| (c, n, styles.bold))
+        } else if let Some(strike) = styles.strike
+            && rest.starts_with("~~")
+        {
+            parse_delimited(rest, '~', "~~").map(|(c, n)| (c, n, strike))
         } else if special == b'*' {
-            parse_delimited(rest, '*', "*").map(|(content, consumed)| {
-                (content, consumed, base_style.add_modifier(Modifier::ITALIC))
-            })
+            parse_delimited(rest, '*', "*").map(|(c, n)| (c, n, styles.italic))
         } else if special == b'_' {
-            parse_delimited(rest, '_', "_").map(|(content, consumed)| {
-                (content, consumed, base_style.add_modifier(Modifier::ITALIC))
-            })
+            parse_delimited(rest, '_', "_").map(|(c, n)| (c, n, styles.italic))
         } else if special == b'[' {
-            link_scan.parse(text, index).map(|(content, consumed)| {
-                (
-                    content,
-                    consumed,
-                    base_style
-                        .fg(Color::LightBlue)
-                        .add_modifier(Modifier::UNDERLINED),
-                )
-            })
+            link_scan
+                .parse(text, index)
+                .map(|(c, n)| (c, n, styles.link))
         } else {
             None
         };
@@ -1393,6 +1407,1045 @@ fn truncate_to_width(text: &str, width: usize) -> String {
         used = used.saturating_add(character_width);
     }
     result
+}
+
+/// Terminal-independent theme style sheet for [`render_markdown_with_theme`].
+///
+/// Built from theme tokens in the TUI layer (zero reverse dependency from
+/// `src/render.rs`) and free of hardcoded legacy ANSI 8-color literals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderStyleSheet {
+    pub unicode: bool,
+    pub text: Style,
+    pub muted: Style,
+    pub h1: Style,
+    pub h2: Style,
+    pub h3: Style,
+    pub bold: Style,
+    pub italic: Style,
+    pub strike: Style,
+    pub inline_code: Style,
+    pub code_block: Style,
+    pub code_border: Style,
+    pub quote_bar: Style,
+    pub quote_text: Style,
+    pub bullet: Style,
+    pub link: Style,
+    pub rule: Style,
+    pub diff_add: Style,
+    pub diff_del: Style,
+    pub diff_hunk: Style,
+    pub syntax_keyword: Style,
+    pub syntax_string: Style,
+    pub syntax_comment: Style,
+    pub syntax_number: Style,
+    pub table_border: Style,
+    pub table_header: Style,
+}
+
+impl Default for RenderStyleSheet {
+    fn default() -> Self {
+        let base = Style::default();
+        Self {
+            unicode: true,
+            text: base,
+            muted: base.add_modifier(Modifier::DIM),
+            h1: base.add_modifier(Modifier::BOLD),
+            h2: base.add_modifier(Modifier::BOLD),
+            h3: base.add_modifier(Modifier::BOLD | Modifier::DIM),
+            bold: base.add_modifier(Modifier::BOLD),
+            italic: base.add_modifier(Modifier::ITALIC),
+            strike: base.add_modifier(Modifier::CROSSED_OUT),
+            inline_code: base.add_modifier(Modifier::BOLD),
+            code_block: base,
+            code_border: base.add_modifier(Modifier::DIM),
+            quote_bar: base.add_modifier(Modifier::DIM),
+            quote_text: base.add_modifier(Modifier::ITALIC),
+            bullet: base.add_modifier(Modifier::BOLD),
+            link: base.add_modifier(Modifier::UNDERLINED),
+            rule: base.add_modifier(Modifier::DIM),
+            diff_add: base.add_modifier(Modifier::BOLD),
+            diff_del: base.add_modifier(Modifier::DIM),
+            diff_hunk: base.add_modifier(Modifier::UNDERLINED),
+            syntax_keyword: base.add_modifier(Modifier::BOLD),
+            syntax_string: base,
+            syntax_comment: base.add_modifier(Modifier::DIM | Modifier::ITALIC),
+            syntax_number: base,
+            table_border: base.add_modifier(Modifier::DIM),
+            table_header: base.add_modifier(Modifier::BOLD),
+        }
+    }
+}
+
+/// Render Markdown into owned Ratatui lines using a theme-native [`RenderStyleSheet`].
+///
+/// Supports tiered H1–H3 headings, Unicode `▎`/`─`/`•`/`◦` typography (with
+/// ASCII fallbacks when `!sheet.unicode`), surface-tinted inline & fenced code,
+/// zero-dep unified-diff coloring, lightweight lexical syntax tinting
+/// (Rust, TypeScript/JavaScript, Python, Shell, JSON, TOML), and CJK-aware
+/// GFM pipe tables (`─`/`│`/`┼`).
+pub fn render_markdown_with_theme(
+    source: &str,
+    width: usize,
+    sheet: RenderStyleSheet,
+) -> Vec<Line<'static>> {
+    render_markdown_with_theme_limit(source, width, MAX_MARKDOWN_LINES, sheet)
+}
+
+/// Bounded-line variant of [`render_markdown_with_theme`].
+pub fn render_markdown_with_theme_limit(
+    source: &str,
+    width: usize,
+    max_lines: usize,
+    sheet: RenderStyleSheet,
+) -> Vec<Line<'static>> {
+    let width = width.clamp(1, MAX_MARKDOWN_WIDTH);
+    let max_lines = bounded_line_limit(width, max_lines);
+    let sanitized = sanitize_text(truncate_bytes(source, MAX_MARKDOWN_BYTES));
+    let bounded = truncate_bytes(&sanitized, MAX_MARKDOWN_BYTES);
+    let blocks = parse_themed_blocks(bounded);
+    let mut output = Vec::new();
+
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            push_line(&mut output, Line::default(), max_lines);
+        }
+        match block {
+            ThemedBlock::Paragraph(text) => {
+                render_inline_themed(text, sheet.text, sheet, width, &mut output, max_lines);
+            }
+            ThemedBlock::Heading { level, text } => {
+                let style = match *level {
+                    1 => sheet.h1,
+                    2 => sheet.h2,
+                    _ => sheet.h3,
+                };
+                render_inline_themed(text, style, sheet, width, &mut output, max_lines);
+            }
+            ThemedBlock::Code { language, text } => {
+                render_code_themed(
+                    language.as_deref(),
+                    text,
+                    sheet,
+                    width,
+                    &mut output,
+                    max_lines,
+                );
+            }
+            ThemedBlock::Quote(text) => {
+                render_quote_themed(text, sheet, width, &mut output, max_lines);
+            }
+            ThemedBlock::ListItem {
+                ordered,
+                marker,
+                depth,
+                text,
+            } => {
+                let indent = "  ".repeat(*depth);
+                let bullet = if *ordered {
+                    format!("{indent}{marker} ")
+                } else if sheet.unicode {
+                    format!("{indent}{} ", if *depth == 0 { "•" } else { "◦" })
+                } else {
+                    format!("{indent}{} ", if *depth == 0 { "-" } else { "*" })
+                };
+                render_list_themed(&bullet, text, sheet, width, &mut output, max_lines);
+            }
+            ThemedBlock::Rule => {
+                let ch = if sheet.unicode { "─" } else { "-" };
+                push_line(
+                    &mut output,
+                    Line::from(Span::styled(ch.repeat(width), sheet.rule)),
+                    max_lines,
+                );
+            }
+            ThemedBlock::Table {
+                headers,
+                aligns,
+                rows,
+            } => {
+                render_table_themed(headers, aligns, rows, sheet, width, &mut output, max_lines);
+            }
+        }
+        if output.len() >= max_lines {
+            break;
+        }
+    }
+
+    if output.is_empty() {
+        output.push(Line::default());
+    }
+    output
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+enum ThemedBlock {
+    Paragraph(String),
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Code {
+        language: Option<String>,
+        text: String,
+    },
+    Quote(String),
+    ListItem {
+        ordered: bool,
+        marker: String,
+        depth: usize,
+        text: String,
+    },
+    Rule,
+    Table {
+        headers: Vec<String>,
+        aligns: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
+}
+
+fn flush_themed_paragraph(blocks: &mut Vec<ThemedBlock>, paragraph: &mut Vec<String>) {
+    if paragraph.is_empty() {
+        return;
+    }
+    blocks.push(ThemedBlock::Paragraph(paragraph.join("\n")));
+    paragraph.clear();
+}
+
+fn parse_themed_blocks(bounded: &str) -> Vec<ThemedBlock> {
+    let raw_lines: Vec<&str> = bounded
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut blocks = Vec::new();
+    let mut paragraph = Vec::new();
+    let mut code: Option<(char, usize, Option<String>, Vec<String>)> = None;
+    let mut i = 0usize;
+
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
+        if let Some((fence, fence_len, language, mut lines)) = code.take() {
+            if let Some((close_fence, close_len, close_lang)) = fence_info(line)
+                && close_fence == fence
+                && close_len >= fence_len
+                && close_lang.is_none()
+            {
+                blocks.push(ThemedBlock::Code {
+                    language,
+                    text: lines.join("\n"),
+                });
+            } else {
+                lines.push(line.to_owned());
+                code = Some((fence, fence_len, language, lines));
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some((fence, fence_len, language)) = fence_info(line) {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            code = Some((fence, fence_len, language, Vec::new()));
+            i += 1;
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            i += 1;
+            continue;
+        }
+        if i + 1 < raw_lines.len()
+            && line.contains('|')
+            && let Some(aligns) = parse_table_separator(raw_lines[i + 1])
+        {
+            let headers = split_table_row(line);
+            if !headers.is_empty() && headers.len() == aligns.len() {
+                flush_themed_paragraph(&mut blocks, &mut paragraph);
+                i += 2;
+                let mut rows = Vec::new();
+                while i < raw_lines.len() {
+                    let row_line = raw_lines[i];
+                    if row_line.trim().is_empty()
+                        || !row_line.contains('|')
+                        || fence_info(row_line).is_some()
+                        || heading_info(row_line).is_some()
+                        || quote_info(row_line).is_some()
+                        || is_rule(row_line)
+                    {
+                        break;
+                    }
+                    let mut cells = split_table_row(row_line);
+                    cells.resize(headers.len(), String::new());
+                    rows.push(cells);
+                    i += 1;
+                }
+                blocks.push(ThemedBlock::Table {
+                    headers,
+                    aligns,
+                    rows,
+                });
+                continue;
+            }
+        }
+        if let Some((level, text)) = heading_info(line) {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(ThemedBlock::Heading { level, text });
+            i += 1;
+            continue;
+        }
+        if let Some(text) = quote_info(line) {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(ThemedBlock::Quote(text));
+            i += 1;
+            continue;
+        }
+        if let Some((ordered, marker, text)) = list_info(line) {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            let indent = line.len().saturating_sub(line.trim_start().len());
+            blocks.push(ThemedBlock::ListItem {
+                ordered,
+                marker,
+                depth: (indent / 2).min(4),
+                text,
+            });
+            i += 1;
+            continue;
+        }
+        if is_rule(line) {
+            flush_themed_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(ThemedBlock::Rule);
+            i += 1;
+            continue;
+        }
+        paragraph.push(line.to_owned());
+        i += 1;
+    }
+
+    if let Some((_fence, _fence_len, language, lines)) = code {
+        blocks.push(ThemedBlock::Code {
+            language,
+            text: lines.join("\n"),
+        });
+    }
+    flush_themed_paragraph(&mut blocks, &mut paragraph);
+    blocks
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    let mut ended_with_pipe = false;
+    for ch in body.chars() {
+        if escaped {
+            if ch != '|' {
+                current.push('\\');
+            }
+            current.push(ch);
+            escaped = false;
+            ended_with_pipe = false;
+        } else if ch == '\\' {
+            escaped = true;
+            ended_with_pipe = false;
+        } else if ch == '|' {
+            cells.push(current.trim().to_owned());
+            current.clear();
+            ended_with_pipe = true;
+        } else {
+            current.push(ch);
+            ended_with_pipe = false;
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !(ended_with_pipe && current.trim().is_empty()) {
+        cells.push(current.trim().to_owned());
+    }
+    cells
+}
+
+fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let cells = split_table_row(line);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let s = cell.trim();
+        let left = s.starts_with(':');
+        let right = s.ends_with(':');
+        let inner = s.strip_prefix(':').unwrap_or(s);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn render_inline_themed(
+    text: &str,
+    base_style: Style,
+    sheet: RenderStyleSheet,
+    width: usize,
+    output: &mut Vec<Line<'static>>,
+    max_lines: usize,
+) {
+    let segments = inline_segments_themed(text, base_style, sheet);
+    for line in wrap_segments(&segments, width) {
+        push_line(output, line, max_lines);
+        if output.len() >= max_lines {
+            break;
+        }
+    }
+}
+
+fn render_quote_themed(
+    text: &str,
+    sheet: RenderStyleSheet,
+    width: usize,
+    output: &mut Vec<Line<'static>>,
+    max_lines: usize,
+) {
+    let raw_bar = if sheet.unicode { "▎ " } else { "| " };
+    let bar = truncate_to_width(raw_bar, width.saturating_sub(1));
+    let bar_w = UnicodeWidthStr::width(bar.as_str());
+    let body_width = width.saturating_sub(bar_w).max(1);
+    let segments = inline_segments_themed(text, sheet.quote_text, sheet);
+    for line in wrap_segments(&segments, body_width) {
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        if !bar.is_empty() {
+            spans.push(Span::styled(bar.clone(), sheet.quote_bar));
+        }
+        spans.extend(line.spans);
+        push_line(output, Line::from(spans), max_lines);
+        if output.len() >= max_lines {
+            break;
+        }
+    }
+}
+
+fn render_list_themed(
+    bullet: &str,
+    text: &str,
+    sheet: RenderStyleSheet,
+    width: usize,
+    output: &mut Vec<Line<'static>>,
+    max_lines: usize,
+) {
+    let prefix = truncate_to_width(bullet, width.saturating_sub(1));
+    let prefix_w = UnicodeWidthStr::width(prefix.as_str());
+    let body_width = width.saturating_sub(prefix_w).max(1);
+    let segments = inline_segments_themed(text, sheet.text, sheet);
+    for (index, line) in wrap_segments(&segments, body_width).into_iter().enumerate() {
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        if prefix_w > 0 {
+            if index == 0 {
+                spans.push(Span::styled(prefix.clone(), sheet.bullet));
+            } else {
+                spans.push(Span::styled(" ".repeat(prefix_w), sheet.text));
+            }
+        }
+        spans.extend(line.spans);
+        push_line(output, Line::from(spans), max_lines);
+        if output.len() >= max_lines {
+            break;
+        }
+    }
+}
+
+fn inline_segments_themed(
+    text: &str,
+    base_style: Style,
+    sheet: RenderStyleSheet,
+) -> Vec<StyledSegment> {
+    inline_segments_with(
+        text,
+        base_style,
+        InlineStyles {
+            code: base_style.patch(sheet.inline_code),
+            bold: base_style.patch(sheet.bold),
+            italic: base_style.patch(sheet.italic),
+            strike: Some(base_style.patch(sheet.strike)),
+            link: base_style.patch(sheet.link),
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeLang {
+    Plain,
+    Diff,
+    Rust,
+    JsTs,
+    Python,
+    Shell,
+    Json,
+    Toml,
+}
+
+fn detect_code_lang(language: Option<&str>, text: &str) -> CodeLang {
+    match language.map(str::to_ascii_lowercase).as_deref() {
+        Some("diff" | "patch") => CodeLang::Diff,
+        Some("rs" | "rust") => CodeLang::Rust,
+        Some("ts" | "tsx" | "typescript" | "js" | "jsx" | "javascript" | "mjs" | "cjs") => {
+            CodeLang::JsTs
+        }
+        Some("py" | "python") => CodeLang::Python,
+        Some("sh" | "bash" | "zsh" | "shell") => CodeLang::Shell,
+        Some("json" | "jsonc") => CodeLang::Json,
+        Some("toml") => CodeLang::Toml,
+        None if looks_like_unified_diff(text) => CodeLang::Diff,
+        _ => CodeLang::Plain,
+    }
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    let mut has_minus_hdr = false;
+    let mut has_plus_hdr = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ")
+            && rest.contains(" @@")
+        {
+            return true;
+        }
+        if line.starts_with("--- ") {
+            has_minus_hdr = true;
+        } else if line.starts_with("+++ ") {
+            has_plus_hdr = true;
+        }
+    }
+    has_minus_hdr && has_plus_hdr
+}
+
+fn render_code_themed(
+    language: Option<&str>,
+    text: &str,
+    sheet: RenderStyleSheet,
+    width: usize,
+    output: &mut Vec<Line<'static>>,
+    max_lines: usize,
+) {
+    let raw_bar = if sheet.unicode { "▎ " } else { "| " };
+    let bar = truncate_to_width(raw_bar, width.saturating_sub(1));
+    let bar_w = UnicodeWidthStr::width(bar.as_str());
+    let body_width = width.saturating_sub(bar_w).max(1);
+    let lang = detect_code_lang(language, text);
+
+    if let Some(tag) = language {
+        let mut spans = Vec::with_capacity(2);
+        if !bar.is_empty() {
+            spans.push(Span::styled(bar.clone(), sheet.code_border));
+        }
+        spans.push(Span::styled(
+            truncate_to_width(tag, body_width),
+            sheet.muted,
+        ));
+        push_line(output, Line::from(spans), max_lines);
+        if output.len() >= max_lines {
+            return;
+        }
+    }
+
+    for code_line in text.split('\n') {
+        let segments = match lang {
+            CodeLang::Diff => {
+                let st = if code_line.starts_with("@@") {
+                    sheet.code_block.patch(sheet.diff_hunk)
+                } else if code_line.starts_with("+++") || code_line.starts_with("---") {
+                    sheet.code_block.patch(sheet.muted)
+                } else if code_line.starts_with('+') {
+                    sheet.code_block.patch(sheet.diff_add)
+                } else if code_line.starts_with('-') {
+                    sheet.code_block.patch(sheet.diff_del)
+                } else {
+                    sheet.code_block
+                };
+                vec![StyledSegment {
+                    text: code_line.to_owned(),
+                    style: st,
+                }]
+            }
+            CodeLang::Plain => vec![StyledSegment {
+                text: code_line.to_owned(),
+                style: sheet.code_block,
+            }],
+            _ => highlight_code_line(lang, code_line, sheet),
+        };
+        for wrapped in wrap_segments(&segments, body_width) {
+            let mut spans = Vec::with_capacity(wrapped.spans.len() + 1);
+            if !bar.is_empty() {
+                spans.push(Span::styled(bar.clone(), sheet.code_border));
+            }
+            spans.extend(wrapped.spans);
+            push_line(output, Line::from(spans), max_lines);
+            if output.len() >= max_lines {
+                return;
+            }
+        }
+    }
+}
+
+const RUST_KW: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+const JSTS_KW: &[&str] = &[
+    "as",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "of",
+    "private",
+    "public",
+    "readonly",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+];
+const PY_KW: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while",
+    "with", "yield",
+];
+const SH_KW: &[&str] = &[
+    "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if", "in",
+    "local", "readonly", "return", "set", "then", "unset", "until", "while",
+];
+
+fn is_syntax_keyword(lang: CodeLang, word: &str) -> bool {
+    match lang {
+        CodeLang::Rust => RUST_KW.contains(&word),
+        CodeLang::JsTs => JSTS_KW.contains(&word),
+        CodeLang::Python => PY_KW.contains(&word),
+        CodeLang::Shell => SH_KW.contains(&word),
+        CodeLang::Json => matches!(word, "true" | "false" | "null"),
+        CodeLang::Toml => matches!(word, "true" | "false"),
+        CodeLang::Plain | CodeLang::Diff => false,
+    }
+}
+
+fn highlight_code_line(lang: CodeLang, line: &str, sheet: RenderStyleSheet) -> Vec<StyledSegment> {
+    let base = sheet.code_block;
+    let kw_style = base.patch(sheet.syntax_keyword);
+    let str_style = base.patch(sheet.syntax_string);
+    let cmt_style = base.patch(sheet.syntax_comment);
+    let num_style = base.patch(sheet.syntax_number);
+
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut plain = String::new();
+    let mut pos = 0usize;
+
+    let flush_plain = |plain: &mut String, segs: &mut Vec<StyledSegment>| {
+        if !plain.is_empty() {
+            segs.push(StyledSegment {
+                text: std::mem::take(plain),
+                style: base,
+            });
+        }
+    };
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let is_slash_cmt = matches!(lang, CodeLang::Rust | CodeLang::JsTs | CodeLang::Json)
+            && b == b'/'
+            && bytes.get(pos + 1) == Some(&b'/');
+        let is_hash_cmt =
+            matches!(lang, CodeLang::Python | CodeLang::Shell | CodeLang::Toml) && b == b'#';
+        if is_slash_cmt || is_hash_cmt {
+            flush_plain(&mut plain, &mut segments);
+            segments.push(StyledSegment {
+                text: line[pos..].to_owned(),
+                style: cmt_style,
+            });
+            break;
+        }
+
+        let is_string_quote = b == b'"'
+            || (b == b'\''
+                && matches!(
+                    lang,
+                    CodeLang::JsTs | CodeLang::Python | CodeLang::Shell | CodeLang::Toml
+                ))
+            || (b == b'`' && matches!(lang, CodeLang::JsTs | CodeLang::Shell));
+        if is_string_quote {
+            let end = scan_quoted_literal(line, pos, b);
+            let style = if lang == CodeLang::Json && line[end..].trim_start().starts_with(':') {
+                kw_style
+            } else {
+                str_style
+            };
+            flush_plain(&mut plain, &mut segments);
+            segments.push(StyledSegment {
+                text: line[pos..end].to_owned(),
+                style,
+            });
+            pos = end;
+            continue;
+        }
+
+        if lang == CodeLang::Rust
+            && b == b'\''
+            && let Some(end) = scan_rust_char_literal(line, pos)
+        {
+            flush_plain(&mut plain, &mut segments);
+            segments.push(StyledSegment {
+                text: line[pos..end].to_owned(),
+                style: str_style,
+            });
+            pos = end;
+            continue;
+        }
+
+        let prev_ident =
+            pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if b.is_ascii_digit() && !prev_ident {
+            let mut end = pos + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || (bytes[end] == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)))
+            {
+                end += 1;
+            }
+            flush_plain(&mut plain, &mut segments);
+            segments.push(StyledSegment {
+                text: line[pos..end].to_owned(),
+                style: num_style,
+            });
+            pos = end;
+            continue;
+        }
+
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut end = pos + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let word = &line[pos..end];
+            if is_syntax_keyword(lang, word) {
+                flush_plain(&mut plain, &mut segments);
+                segments.push(StyledSegment {
+                    text: word.to_owned(),
+                    style: kw_style,
+                });
+            } else {
+                plain.push_str(word);
+            }
+            pos = end;
+            continue;
+        }
+
+        let ch = line[pos..].chars().next().unwrap_or_default();
+        plain.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    flush_plain(&mut plain, &mut segments);
+    if segments.is_empty() {
+        segments.push(StyledSegment {
+            text: String::new(),
+            style: base,
+        });
+    }
+    segments
+}
+
+fn scan_quoted_literal(line: &str, start: usize, quote: u8) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_len = line[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if b == quote {
+            return i + 1;
+        }
+        let step = line[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    bytes.len()
+}
+
+fn scan_rust_char_literal(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if start + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let max_end = (start + 6).min(bytes.len());
+        for (offset, &b) in bytes[start + 2..max_end].iter().enumerate() {
+            if b == b'\'' {
+                return Some(start + 2 + offset + 1);
+            }
+        }
+        return None;
+    }
+    let ch = line[start + 1..].chars().next()?;
+    let close = start + 1 + ch.len_utf8();
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+}
+
+fn render_table_themed(
+    headers: &[String],
+    aligns: &[TableAlign],
+    rows: &[Vec<String>],
+    sheet: RenderStyleSheet,
+    width: usize,
+    output: &mut Vec<Line<'static>>,
+    max_lines: usize,
+) {
+    let ncols = headers.len();
+    if ncols == 0 {
+        return;
+    }
+
+    let rendered_headers: Vec<Vec<StyledSegment>> = headers
+        .iter()
+        .map(|h| inline_segments_themed(h, sheet.table_header, sheet))
+        .collect();
+    let rendered_rows: Vec<Vec<Vec<StyledSegment>>> = rows
+        .iter()
+        .map(|row| {
+            (0..ncols)
+                .map(|c| {
+                    let cell = row.get(c).map_or("", String::as_str);
+                    inline_segments_themed(cell, sheet.text, sheet)
+                })
+                .collect()
+        })
+        .collect();
+
+    let (sep, sep_rule, sep_w) = if width >= 3 * ncols.saturating_sub(1) + ncols {
+        if sheet.unicode {
+            (" │ ", "─┼─", 3usize)
+        } else {
+            (" | ", "-+-", 3usize)
+        }
+    } else if width >= ncols.saturating_sub(1) + ncols {
+        if sheet.unicode {
+            ("│", "┼", 1usize)
+        } else {
+            ("|", "+", 1usize)
+        }
+    } else {
+        for cell_row in std::iter::once(&rendered_headers).chain(rendered_rows.iter()) {
+            let mut joined = Vec::new();
+            for (c, segs) in cell_row.iter().enumerate() {
+                if c > 0 {
+                    joined.push(StyledSegment {
+                        text: if sheet.unicode { "│" } else { "|" }.to_owned(),
+                        style: sheet.table_border,
+                    });
+                }
+                joined.extend(segs.iter().cloned());
+            }
+            for line in wrap_segments(&joined, width) {
+                push_line(output, line, max_lines);
+                if output.len() >= max_lines {
+                    return;
+                }
+            }
+        }
+        return;
+    };
+
+    let mut col_widths = vec![1usize; ncols];
+    for (c, segs) in rendered_headers.iter().enumerate() {
+        col_widths[c] = col_widths[c].max(segments_display_width(segs));
+    }
+    for row in &rendered_rows {
+        for (c, segs) in row.iter().enumerate() {
+            col_widths[c] = col_widths[c].max(segments_display_width(segs));
+        }
+    }
+    let avail = width.saturating_sub(sep_w * ncols.saturating_sub(1));
+    while col_widths.iter().sum::<usize>() > avail {
+        let Some((idx, _)) = col_widths
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w > 1)
+            .max_by_key(|&(_, &w)| w)
+        else {
+            break;
+        };
+        col_widths[idx] -= 1;
+    }
+
+    let push_row =
+        |cell_row: &[Vec<StyledSegment>], pad_style: Style, out: &mut Vec<Line<'static>>| {
+            let mut spans = Vec::new();
+            for (c, segs) in cell_row.iter().enumerate() {
+                if c > 0 {
+                    spans.push(Span::styled(sep.to_owned(), sheet.table_border));
+                }
+                let align = aligns.get(c).copied().unwrap_or(TableAlign::Left);
+                spans.extend(fit_segments_to_col(
+                    segs,
+                    col_widths[c],
+                    align,
+                    pad_style,
+                    sheet.unicode,
+                ));
+            }
+            push_line(out, Line::from(spans), max_lines);
+        };
+
+    push_row(&rendered_headers, sheet.table_header, output);
+    if output.len() >= max_lines {
+        return;
+    }
+
+    let h_bar = if sheet.unicode { "─" } else { "-" };
+    let mut rule_str = String::new();
+    for (c, &cw) in col_widths.iter().enumerate() {
+        if c > 0 {
+            rule_str.push_str(sep_rule);
+        }
+        for _ in 0..cw {
+            rule_str.push_str(h_bar);
+        }
+    }
+    push_line(
+        output,
+        Line::from(Span::styled(rule_str, sheet.table_border)),
+        max_lines,
+    );
+    if output.len() >= max_lines {
+        return;
+    }
+
+    for row in &rendered_rows {
+        push_row(row, sheet.text, output);
+        if output.len() >= max_lines {
+            break;
+        }
+    }
+}
+
+fn segments_display_width(segments: &[StyledSegment]) -> usize {
+    segments
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+        .sum()
+}
+
+fn fit_segments_to_col(
+    segments: &[StyledSegment],
+    col_w: usize,
+    align: TableAlign,
+    pad_style: Style,
+    unicode: bool,
+) -> Vec<Span<'static>> {
+    let total_w = segments_display_width(segments);
+    let mut spans = Vec::new();
+    if total_w <= col_w {
+        let pad = col_w - total_w;
+        let (left_pad, right_pad) = match align {
+            TableAlign::Left => (0, pad),
+            TableAlign::Right => (pad, 0),
+            TableAlign::Center => (pad / 2, pad - pad / 2),
+        };
+        if left_pad > 0 {
+            spans.push(Span::styled(" ".repeat(left_pad), pad_style));
+        }
+        for seg in segments {
+            if !seg.text.is_empty() {
+                spans.push(Span::styled(seg.text.clone(), seg.style));
+            }
+        }
+        if right_pad > 0 {
+            spans.push(Span::styled(" ".repeat(right_pad), pad_style));
+        }
+        return spans;
+    }
+
+    let ellipsis = unicode && col_w >= 2;
+    let budget = if ellipsis { col_w - 1 } else { col_w };
+    let mut used = 0usize;
+    'outer: for seg in segments {
+        let mut piece = String::new();
+        for g in seg.text.graphemes(true) {
+            let gw = UnicodeWidthStr::width(g);
+            if used + gw > budget {
+                if !piece.is_empty() {
+                    spans.push(Span::styled(piece, seg.style));
+                }
+                break 'outer;
+            }
+            piece.push_str(g);
+            used += gw;
+        }
+        if !piece.is_empty() {
+            spans.push(Span::styled(piece, seg.style));
+        }
+    }
+    if ellipsis {
+        spans.push(Span::styled("…".to_owned(), pad_style));
+        used += 1;
+    }
+    if used < col_w {
+        spans.push(Span::styled(" ".repeat(col_w - used), pad_style));
+    }
+    spans
 }
 
 #[cfg(test)]

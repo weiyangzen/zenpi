@@ -69,8 +69,22 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
   - capability: [ssh-disconnect-recovery, remote-fleet-ops]
   - canon: [C-ZPI-V4-REFACTOR-SPEC]
 
+- [x] [ZPO-005] Slim `src/ssh/` Dead Wrappers & Relocate Inline Tests While Preserving 100% SSH Recovery & Interop (`teardown`): prune uncalled builders and duplicated helper wrappers across `src/ssh/{fleet,reconnect,transport,mod}.rs` (`7,440 -> <= 5,200` LOC, every file `<= 1,500` prod LOC) and relocate large inline test blocks to `tests/ssh_unit_relocated.rs`; preserve 100% of `known_hosts` TOFU/MITM verification (`ring::hmac`), `~/.ssh/config` + `ProxyJump`, `ReconnectPolicy`, `SceneRestorer`, `SeenSequenceTracker`, `RemoteFleet`, `tests/ssh_disconnect_recovery.rs`, and `tests/synergy_interop.rs` with zero sibling-leaf string tokens
+  - layer: L3
+  - teardown: true
+  - depends_on: [zpm#ZPM-009, zpp#ZPP-009, ZPO-004]
+  - owned_paths: src/ssh/, tests/ssh_unit_relocated.rs, verify/gates/gate_zpo_v5_ssh_slim.sh
+  - oracle: verify/gates/gate_zpo_v5_ssh_slim.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 1050
+  - estimate_basis: src/ssh/{fleet,reconnect,transport,mod}.rs dead wrapper pruning (~420) + relocated unit tests in tests/ssh_unit_relocated.rs (~540) + gate (~90)
+  - capability: [v5-occam-teardown, ssh-disconnect-recovery]
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-V5-CARBON-GRILL]
+
 ## Decisions
 
 - DECIDE fail_closed_ssh_on_reconnect=true because silent host-key changes during an auto-reconnect loop can indicate an active MITM attack; `ZPO-002` MUST re-verify `known_hosts` on every reconnect attempt and immediately halt auto-reconnect into an explicit MITM alert state if the remote fingerprint changes.
 - DECIDE non_blocking_reconnect_per_host=true because a dropped VPN or Wi-Fi switch on one remote host must NEVER stall local workspaces, local PTYs, or other healthy hosts; every SSH transport and backoff loop runs asynchronously off the TUI thread and publishes immutable status snapshots via `src/synergy`.
 - DECIDE idempotent_sequence_replay_over_reconnect=true because restarting a headless `pi` prompt from scratch after a brief SSH blip causes duplicate file writes or commands; `ZPO-002` pairs remote durable job supervision with `zenpi`'s existing `from_sequence` JSONL cursor so reattachment is lossless and idempotent.
+- DECIDE preserve_ssh_recovery_during_v5_slimming=true because SSH disconnect scene recovery (`ZPO-001..004`) is an explicit cross-repo synergy commitment with `zenterm`; `ZPO-005` trims uncalled boilerplate and relocates inline tests without dropping any TOFU/MITM, `ProxyJump`, reconnect, or `SeenSequenceTracker` capability.

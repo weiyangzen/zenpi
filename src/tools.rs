@@ -769,6 +769,9 @@ pub struct ToolContext {
     search_backend: crate::search::SearchBackend,
     output_capture: Option<Arc<crate::tool_output::CommandOutputCapture>>,
     output_read: Option<Arc<crate::tool_output::OutputReadAccess>>,
+    session_path: Option<PathBuf>,
+    session_id: Option<String>,
+    default_dag_node: Option<String>,
 }
 
 impl ToolContext {
@@ -787,7 +790,48 @@ impl ToolContext {
             search_backend: crate::search::SearchBackend::discover(),
             output_capture: None,
             output_read: None,
+            session_path: None,
+            session_id: None,
+            default_dag_node: None,
         })
+    }
+
+    /// Bind the owning session journal path and session ID for peer-session mail tools.
+    pub fn with_session_binding(
+        mut self,
+        session_path: impl Into<PathBuf>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.session_path = Some(session_path.into());
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub(crate) fn bind_session(&mut self, session_path: PathBuf, session_id: String) {
+        self.session_path = Some(session_path);
+        self.session_id = Some(session_id);
+    }
+
+    /// Set a fallback DAG node identity (for example `"main"` in `--solo`) when
+    /// `ZENPI_DAG_NODE` is not set in the process environment.
+    pub fn with_default_dag_node(mut self, node: impl Into<String>) -> Self {
+        let node = node.into();
+        if !node.trim().is_empty() {
+            self.default_dag_node = Some(node);
+        }
+        self
+    }
+
+    pub fn session_path(&self) -> Option<&Path> {
+        self.session_path.as_deref()
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub fn default_dag_node(&self) -> Option<&str> {
+        self.default_dag_node.as_deref()
     }
 
     pub fn with_search_backend(mut self, backend: crate::search::SearchBackend) -> Self {
@@ -1012,25 +1056,41 @@ impl ToolContext {
 
     /// Resolve a model-independent user attachment inside the fixed workspace.
     /// Symlinks that leave the workspace are rejected by canonicalization.
-    pub fn read_attachment(
+    /// Validate and open a workspace attachment without buffering it into RAM.
+    /// Enforces identical containment, regular-file, size, and private-inode
+    /// guards as [`Self::read_attachment`] so large attachments can spill
+    /// straight into `MediaBlobStore` in `64 KiB` chunks.
+    pub fn open_attachment(
         &self,
         requested: &str,
         max_bytes: usize,
-    ) -> Result<(PathBuf, Vec<u8>), ToolError> {
+    ) -> Result<(PathBuf, File, u64), ToolError> {
         let resolved = self.resolve_existing(requested)?;
         if !resolved.canonical.is_file() {
             return Err(ToolError::NotAFile(requested.to_owned()));
-        }
-        let metadata = fs::metadata(&resolved.canonical)?;
-        if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
-            return Err(ToolError::LimitExceeded(format!(
-                "attachment exceeds {max_bytes} bytes"
-            )));
         }
         let file = File::open(&resolved.canonical)?;
         if crate::tool_output::private_output_inode(&file)? {
             return Err(ToolError::PathDenied(requested.into()));
         }
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(ToolError::NotAFile(requested.to_owned()));
+        }
+        if metadata.len() > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+            return Err(ToolError::LimitExceeded(format!(
+                "attachment exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok((resolved.relative, file, metadata.len()))
+    }
+
+    pub fn read_attachment(
+        &self,
+        requested: &str,
+        max_bytes: usize,
+    ) -> Result<(PathBuf, Vec<u8>), ToolError> {
+        let (relative, file, _) = self.open_attachment(requested, max_bytes)?;
         let mut bytes = Vec::new();
         file.take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut bytes)?;
@@ -1039,7 +1099,7 @@ impl ToolContext {
                 "attachment exceeds {max_bytes} bytes"
             )));
         }
-        Ok((resolved.relative, bytes))
+        Ok((relative, bytes))
     }
 
     fn resolve_for_write(&self, requested: &str) -> Result<PathBuf, ToolError> {
@@ -1176,6 +1236,8 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "dag_recv",
     "dag_finish",
     "dag_spawn",
+    "session_mail_read",
+    "session_mail_send",
 ];
 
 /// Which builtins are advertised to the model (ZE-214).
@@ -1185,6 +1247,8 @@ pub struct BuiltinSelection {
     pub dag: bool,
     /// Advertise `websearch` (its API key resolves).
     pub websearch: bool,
+    /// Advertise side-effect-split `session_mail_read` and `session_mail_send`.
+    pub session_mail: bool,
     /// `--tools a,b`: exactly these builtins, overriding the flags above.
     pub only: Option<Vec<String>>,
 }
@@ -1243,6 +1307,7 @@ impl BuiltinSelection {
         Self {
             dag: crate::dag::dag_tools_enabled(),
             websearch: exa_api_key().is_some(),
+            session_mail: false,
             only: BUILTIN_ALLOWLIST
                 .lock()
                 .ok()
@@ -1291,12 +1356,14 @@ impl ToolRegistry {
         registry.register_builtin(DagRecvTool)?;
         registry.register_builtin(DagFinishTool)?;
         registry.register_builtin(DagSpawnTool)?;
+        registry.register_builtin(SessionMailReadTool)?;
+        registry.register_builtin(SessionMailSendTool)?;
         Ok(registry)
     }
 
     /// Builtins scoped by `selection` (ZE-214): an explicit `only` list keeps
-    /// exactly the named builtins; otherwise `dag_*` and `websearch` are kept
-    /// only when their selection flag is set.
+    /// exactly the named builtins; otherwise `dag_*`, `websearch`, and
+    /// `session_mail_*` are kept only when their selection flag is set.
     pub fn with_builtin_selection(selection: &BuiltinSelection) -> Result<Self, ToolError> {
         let mut registry = Self::with_all_builtins()?;
         if let Some(only) = &selection.only {
@@ -1315,6 +1382,8 @@ impl ToolRegistry {
                 selection.dag
             } else if name == "websearch" {
                 selection.websearch
+            } else if name == "session_mail_read" || name == "session_mail_send" {
+                selection.session_mail
             } else {
                 true
             }
@@ -2708,6 +2777,68 @@ impl Tool for WriteFileTool {
     }
 }
 
+const MAX_MULTI_EDIT_HUNKS: usize = 64;
+
+fn parse_edit_hunks(arguments: &Map<String, Value>) -> Result<Vec<(&str, &str)>, ToolError> {
+    reject_unknown(arguments, &["path", "old", "new", "edits"])?;
+    if let Some(edits_val) = arguments.get("edits") {
+        if arguments.contains_key("old") || arguments.contains_key("new") {
+            return Err(ToolError::InvalidArguments(
+                "cannot combine `edits` with `old`/`new`".into(),
+            ));
+        }
+        let items = edits_val
+            .as_array()
+            .ok_or_else(|| ToolError::InvalidArguments("`edits` must be an array".into()))?;
+        if items.is_empty() || items.len() > MAX_MULTI_EDIT_HUNKS {
+            return Err(ToolError::InvalidArguments(format!(
+                "`edits` must contain between 1 and {MAX_MULTI_EDIT_HUNKS} hunks"
+            )));
+        }
+        let mut hunks = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                ToolError::InvalidArguments(format!("edits[{idx}] must be an object"))
+            })?;
+            reject_unknown(obj, &["old", "new"])?;
+            let old = required_string(obj, "old", MAX_WRITE_BYTES)?;
+            let new = string_argument(obj, "new", MAX_WRITE_BYTES, true)?;
+            if old.is_empty() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "edits[{idx}].old must be non-empty"
+                )));
+            }
+            hunks.push((old, new));
+        }
+        return Ok(hunks);
+    }
+    let old = required_string(arguments, "old", MAX_WRITE_BYTES)?;
+    let new = string_argument(arguments, "new", MAX_WRITE_BYTES, true)?;
+    if old.is_empty() {
+        return Err(ToolError::InvalidArguments("old must be non-empty".into()));
+    }
+    Ok(vec![(old, new)])
+}
+
+fn apply_text_edits(original: &str, hunks: &[(&str, &str)]) -> Result<String, ToolError> {
+    let mut current = original.to_owned();
+    for (idx, (old, new)) in hunks.iter().enumerate() {
+        current = apply_text_edit(&current, old, new).map_err(|err| {
+            if hunks.len() > 1 {
+                ToolError::InvalidArguments(format!("edit[{idx}]: {err}"))
+            } else {
+                err
+            }
+        })?;
+        if current.len() > MAX_WRITE_BYTES {
+            return Err(ToolError::LimitExceeded(format!(
+                "edited content exceeds {MAX_WRITE_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(current)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EditFileTool;
 
@@ -2716,21 +2847,11 @@ impl EditFileTool {
         context: &ToolContext,
         arguments: &Map<String, Value>,
     ) -> Result<ToolPreview, ToolError> {
-        reject_unknown(arguments, &["path", "old", "new"])?;
+        let hunks = parse_edit_hunks(arguments)?;
         let requested = required_string(arguments, "path", 4_096)?;
-        let old = required_string(arguments, "old", MAX_WRITE_BYTES)?;
-        let new = string_argument(arguments, "new", MAX_WRITE_BYTES, true)?;
-        if old.is_empty() {
-            return Err(ToolError::InvalidArguments("old must be non-empty".into()));
-        }
         let path = context.resolve_existing(requested)?.canonical;
         let original = read_bounded_text(&path, MAX_WRITE_BYTES)?;
-        let edited = apply_text_edit(&original, old, new)?;
-        if edited.len() > MAX_WRITE_BYTES {
-            return Err(ToolError::LimitExceeded(format!(
-                "edited content exceeds {MAX_WRITE_BYTES} bytes"
-            )));
-        }
+        let edited = apply_text_edits(&original, &hunks)?;
         let relative = relative_path_for_output(context, &path, requested)?;
         let (patch, truncated) = render_unified_diff(&relative, &original, &edited, false);
         let source_sha256 = source_digest(&path)?;
@@ -2751,7 +2872,8 @@ impl Tool for EditFileTool {
         ToolDefinition {
             name: "edit_file".into(),
             description:
-                "Replace one unique UTF-8 text occurrence atomically and return a bounded unified diff. \
+                "Replace one unique UTF-8 text occurrence (`old`/`new`) or an atomic sequence of \
+                 multi-hunk replacements (`edits: [{old, new}, ...]`) and return a bounded unified diff. \
                  Matching ignores CRLF vs LF, a UTF-8 BOM, trailing whitespace and Unicode quote, \
                  dash and space variants; the file keeps its line endings."
                     .into(),
@@ -2760,9 +2882,23 @@ impl Tool for EditFileTool {
                 "properties": {
                     "path": { "type": "string" },
                     "old": { "type": "string", "maxLength": MAX_WRITE_BYTES },
-                    "new": { "type": "string", "maxLength": MAX_WRITE_BYTES }
+                    "new": { "type": "string", "maxLength": MAX_WRITE_BYTES },
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_MULTI_EDIT_HUNKS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old": { "type": "string", "maxLength": MAX_WRITE_BYTES },
+                                "new": { "type": "string", "maxLength": MAX_WRITE_BYTES }
+                            },
+                            "required": ["old", "new"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["path", "old", "new"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
             side_effect: ToolSideEffect::WorkspaceWrite,
@@ -2775,32 +2911,22 @@ impl Tool for EditFileTool {
         arguments: &Map<String, Value>,
     ) -> Result<Value, ToolError> {
         context.admit_builtin("edit_file", arguments)?;
-        reject_unknown(arguments, &["path", "old", "new"])?;
+        let hunks = parse_edit_hunks(arguments)?;
         let requested = required_string(arguments, "path", 4_096)?;
-        let old = required_string(arguments, "old", MAX_WRITE_BYTES)?;
-        let new = string_argument(arguments, "new", MAX_WRITE_BYTES, true)?;
-        if old.is_empty() {
-            return Err(ToolError::InvalidArguments("old must be non-empty".into()));
-        }
         let path = context.resolve_existing(requested)?.canonical;
-        // An edit needs the complete source to prove that `old` occurs exactly
+        // An edit needs the complete source to prove that each `old` occurs exactly
         // once, but that does not justify an unbounded `read_to_string`.
         // Read at most one byte past the write budget so oversized sources are
         // rejected before they can consume unbounded memory.
         let original = read_bounded_text(&path, MAX_WRITE_BYTES)?;
-        let edited = apply_text_edit(&original, old, new)?;
-        if edited.len() > MAX_WRITE_BYTES {
-            return Err(ToolError::LimitExceeded(format!(
-                "edited content exceeds {MAX_WRITE_BYTES} bytes"
-            )));
-        }
+        let edited = apply_text_edits(&original, &hunks)?;
         let relative = relative_path_for_output(context, &path, requested)?;
         let (diff, diff_truncated) = render_unified_diff(&relative, &original, &edited, false);
         context.check_path_gate(requested, true)?;
         atomic_write_text(&path, edited.as_bytes())?;
         Ok(json!({
             "path": relative,
-            "replacements": 1,
+            "replacements": hunks.len(),
             "bytes": edited.len(),
             "diff": diff,
             "diff_truncated": diff_truncated,
@@ -3240,9 +3366,15 @@ fn apply_text_edit(original: &str, old: &str, new: &str) -> Result<String, ToolE
     let occurrences = fuzzy.text.matches(fuzzy_old.as_str()).count();
     if occurrences != 1 {
         let hint = if occurrences == 0 {
-            "; re-read the file and copy the text exactly"
+            if let Some((line_no, snippet)) = closest_line_hint(body, old) {
+                format!(
+                    "; closest line L{line_no}: {snippet}; re-read the file and copy the text exactly"
+                )
+            } else {
+                "; re-read the file and copy the text exactly".to_owned()
+            }
         } else {
-            "; include more surrounding lines to make it unique"
+            "; include more surrounding lines to make it unique".to_owned()
         };
         return Err(ToolError::InvalidArguments(format!(
             "old text must occur exactly once (found {occurrences}){hint}"
@@ -4049,6 +4181,73 @@ fn ignored_directory(path: &Path, file_type: fs::FileType) -> bool {
         .is_some_and(|name| matches!(name, ".git" | "target" | "node_modules" | ".venv"))
 }
 
+fn dag_store_for_context(context: &ToolContext) -> crate::dag::DagStore {
+    if let Ok(path) = std::env::var(crate::dag::DAG_STORE_ENV) {
+        let path = path.trim();
+        if !path.is_empty() {
+            return crate::dag::DagStore::at(path);
+        }
+    }
+    crate::dag::DagStore::at(context.workspace_root().join(".zenpi").join("dag.json"))
+}
+
+fn resolve_dag_node(
+    explicit: &str,
+    context: &ToolContext,
+    store: &crate::dag::DagStore,
+    missing_error: &str,
+) -> Result<String, ToolError> {
+    if !explicit.is_empty() {
+        return Ok(explicit.to_owned());
+    }
+    if let Some(node) = crate::dag::current_node() {
+        return Ok(node);
+    }
+    if let Some(default_node) = context.default_dag_node() {
+        let _ = store.upsert(default_node, None);
+        return Ok(default_node.to_owned());
+    }
+    Err(ToolError::InvalidArguments(missing_error.into()))
+}
+
+fn closest_line_hint(body: &str, old: &str) -> Option<(usize, String)> {
+    let anchor = old.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let anchor_lower = anchor.to_ascii_lowercase();
+    let anchor_tokens: BTreeSet<&str> = anchor_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .collect();
+    let mut best: Option<(usize, usize, &str)> = None;
+    for (idx, raw_line) in body.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_lower = trimmed.to_ascii_lowercase();
+        let mut score = 0usize;
+        if line_lower == anchor_lower {
+            score += 1000;
+        } else if line_lower.contains(&anchor_lower) || anchor_lower.contains(&line_lower) {
+            score += 400;
+        }
+        for tok in &anchor_tokens {
+            if line_lower.contains(*tok) {
+                score += tok.len().saturating_mul(10);
+            }
+        }
+        let common_prefix = line_lower
+            .bytes()
+            .zip(anchor_lower.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        score += common_prefix * 4;
+        if score > 0 && best.is_none_or(|(best_score, _, _)| score > best_score) {
+            best = Some((score, idx + 1, trimmed));
+        }
+    }
+    best.map(|(_, line_no, text)| (line_no, truncate_line(text, 120).to_owned()))
+}
+
 /// `dag_status` — read the current node's subtree, close gate and mailbox depth.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DagStatusTool;
@@ -4072,20 +4271,14 @@ impl Tool for DagStatusTool {
     }
     fn invoke_cancellable(
         &self,
-        _: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
         _: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
         reject_unknown(arguments, &["node"])?;
-        let node = optional_string(arguments, "node", "", 128)?.to_owned();
-        let node = if node.is_empty() {
-            crate::dag::current_node().ok_or_else(|| {
-                ToolError::InvalidArguments("set ZENPI_DAG_NODE or pass node".into())
-            })?
-        } else {
-            node
-        };
-        let store = crate::dag::DagStore::default_store();
+        let store = dag_store_for_context(context);
+        let node_arg = optional_string(arguments, "node", "", 128)?;
+        let node = resolve_dag_node(node_arg, context, &store, "set ZENPI_DAG_NODE or pass node")?;
         let _ = store.touch_worker(&node);
         crate::dag::status_view(&store, &node).map_err(ToolError::Unsupported)
     }
@@ -4115,22 +4308,16 @@ impl Tool for DagSendTool {
     }
     fn invoke_cancellable(
         &self,
-        _: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
         _: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
         reject_unknown(arguments, &["to", "body", "from"])?;
         let to = required_string(arguments, "to", 128)?;
         let body = required_string(arguments, "body", crate::dag::MAX_DAG_BODY_BYTES)?;
-        let from_arg = optional_string(arguments, "from", "", 128)?.to_owned();
-        let from = if from_arg.is_empty() {
-            crate::dag::current_node().ok_or_else(|| {
-                ToolError::InvalidArguments("set ZENPI_DAG_NODE or pass from".into())
-            })?
-        } else {
-            from_arg
-        };
-        let store = crate::dag::DagStore::default_store();
+        let store = dag_store_for_context(context);
+        let from_arg = optional_string(arguments, "from", "", 128)?;
+        let from = resolve_dag_node(from_arg, context, &store, "set ZENPI_DAG_NODE or pass from")?;
         let delivered = store
             .send(&from, to, body)
             .map_err(ToolError::Unsupported)?;
@@ -4169,21 +4356,15 @@ impl Tool for DagRecvTool {
     }
     fn invoke_cancellable(
         &self,
-        _: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
         reject_unknown(arguments, &["node", "wait_seconds", "ack"])?;
-        let node = optional_string(arguments, "node", "", 128)?.to_owned();
-        let node = if node.is_empty() {
-            crate::dag::current_node().ok_or_else(|| {
-                ToolError::InvalidArguments("set ZENPI_DAG_NODE or pass node".into())
-            })?
-        } else {
-            node
-        };
+        let store = dag_store_for_context(context);
+        let node_arg = optional_string(arguments, "node", "", 128)?;
+        let node = resolve_dag_node(node_arg, context, &store, "set ZENPI_DAG_NODE or pass node")?;
         let wait = bounded_usize(arguments, "wait_seconds", 0, 0, 30)? as u64;
-        let store = crate::dag::DagStore::default_store();
         let _ = store.touch_worker(&node);
         let acked = match arguments.get("ack") {
             None | Some(Value::Null) => 0,
@@ -4236,23 +4417,17 @@ impl Tool for DagFinishTool {
     }
     fn invoke_cancellable(
         &self,
-        _: &ToolContext,
+        context: &ToolContext,
         arguments: &Map<String, Value>,
         _: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
         reject_unknown(arguments, &["node", "status", "summary"])?;
-        let node = optional_string(arguments, "node", "", 128)?.to_owned();
-        let node = if node.is_empty() {
-            crate::dag::current_node().ok_or_else(|| {
-                ToolError::InvalidArguments("set ZENPI_DAG_NODE or pass node".into())
-            })?
-        } else {
-            node
-        };
+        let store = dag_store_for_context(context);
+        let node_arg = optional_string(arguments, "node", "", 128)?;
+        let node = resolve_dag_node(node_arg, context, &store, "set ZENPI_DAG_NODE or pass node")?;
         let status = required_string(arguments, "status", 16)?;
         let summary =
             optional_string(arguments, "summary", "", crate::dag::MAX_DAG_STATUS_BYTES)?.to_owned();
-        let store = crate::dag::DagStore::default_store();
         let _ = store.upsert(&node, None).map_err(ToolError::Unsupported)?;
         let node_view = store
             .set_status(
@@ -4308,13 +4483,18 @@ impl Tool for DagSpawnTool {
         reject_unknown(arguments, &["node", "parent", "prompt", "session_dir"])?;
         let node = required_string(arguments, "node", 128)?;
         let prompt = required_string(arguments, "prompt", 16_384)?;
+        let store = dag_store_for_context(context);
         let parent_arg = optional_string(arguments, "parent", "", 128)?.to_owned();
-        let parent = if parent_arg.is_empty() {
-            crate::dag::current_node()
-        } else {
+        let parent = if !parent_arg.is_empty() {
             Some(parent_arg)
+        } else if let Some(current) = crate::dag::current_node() {
+            Some(current)
+        } else if let Some(default_node) = context.default_dag_node() {
+            let _ = store.upsert(default_node, None);
+            Some(default_node.to_owned())
+        } else {
+            None
         };
-        let store = crate::dag::DagStore::default_store();
         let parent_ref = parent.as_deref();
         store
             .spawn_child(node, parent_ref)
@@ -4347,6 +4527,294 @@ impl Tool for DagSpawnTool {
             "parent": parent,
             "pid": pid,
             "session_dir": session_dir.display().to_string(),
+        }))
+    }
+}
+
+const MAX_SESSION_MAIL_LIST: usize = 256;
+const DEFAULT_SESSION_MAIL_TTL_MS: u64 = 60 * 60 * 1000;
+static NEXT_MAIL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn canonical_cwd(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn read_session_header_cwd(path: &str) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = io::BufReader::new(file.take(8 * 1024));
+    let mut first = String::new();
+    io::BufRead::read_line(&mut reader, &mut first).ok()?;
+    let header: crate::session::SessionHeader = serde_json::from_str(first.trim_end()).ok()?;
+    Some(header.cwd)
+}
+
+fn require_bound_session(context: &ToolContext) -> Result<&Path, ToolError> {
+    context.session_path().ok_or_else(|| {
+        ToolError::Unsupported(
+            "session_mail requires a bound session context (attach tools to an Agent)".into(),
+        )
+    })
+}
+
+fn resolve_mailbox_payload_for_read(payload: &Value) -> Value {
+    let Some(obj) = payload.as_object() else {
+        return payload.clone();
+    };
+    let Some(blob_val) = obj.get("zenpi_blob_ref") else {
+        return payload.clone();
+    };
+    let Ok(blob_ref) = serde_json::from_value::<crate::backend::BlobRef>(blob_val.clone()) else {
+        return payload.clone();
+    };
+    let store = crate::backend::MediaBlobStore::default_store();
+    let resolved_path = store
+        .blob_path(&blob_ref.sha256)
+        .ok()
+        .map(|p| p.display().to_string());
+    let blob_exists = store.open_blob(&blob_ref.sha256).is_ok();
+    let mut enriched = obj.clone();
+    enriched.insert("spilled".into(), Value::Bool(true));
+    enriched.insert("blob_exists".into(), Value::Bool(blob_exists));
+    if let Some(path) = resolved_path {
+        enriched.insert("blob_path".into(), Value::String(path));
+    }
+    Value::Object(enriched)
+}
+
+/// `session_mail_read` — read-only peer-session discovery (`<= 256` same-`cwd`
+/// sessions) and inbox reader (auto-resolving spilled `BlobRef` payloads).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionMailReadTool;
+
+impl Tool for SessionMailReadTool {
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "session_mail_read".into(),
+            description: "Inspect peer sessions in the same workspace (`action: \"list_sessions\"`, bounded <= 256) or read messages delivered to this session's durable mailbox (`action: \"inbox\"`, automatically resolving spilled BlobRef descriptors). Read-only.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_sessions", "inbox"] },
+                    "after_sequence": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 64 }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            side_effect: ToolSideEffect::ReadOnly,
+        }
+    }
+
+    fn invoke(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ToolError> {
+        reject_unknown(arguments, &["action", "after_sequence", "limit"])?;
+        let action = required_string(arguments, "action", 32)?;
+        let session_path = require_bound_session(context)?;
+        let session = crate::session::SessionStore::open_existing(session_path)
+            .map_err(|e| ToolError::Unsupported(format!("open active session: {e}")))?;
+        let self_cwd = canonical_cwd(Path::new(&session.header().cwd));
+        let session_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
+        match action {
+            "list_sessions" => {
+                let summaries = crate::session::list_sessions(session_dir)
+                    .map_err(|e| ToolError::Unsupported(format!("list sessions: {e}")))?;
+                let mut peers = Vec::new();
+                for summary in summaries {
+                    if peers.len() >= MAX_SESSION_MAIL_LIST {
+                        break;
+                    }
+                    let Some(cwd) = read_session_header_cwd(&summary.path) else {
+                        continue;
+                    };
+                    if canonical_cwd(Path::new(&cwd)) != self_cwd {
+                        continue;
+                    }
+                    peers.push(json!({
+                        "session_id": summary.session_id,
+                        "name": summary.name,
+                        "cwd": cwd,
+                        "turn_count": summary.turn_count,
+                        "next_seq": summary.next_seq,
+                        "is_self": summary.session_id == session.session_id(),
+                    }));
+                }
+                let count = peers.len();
+                Ok(json!({
+                    "session_id": session.session_id(),
+                    "count": count,
+                    "sessions": peers,
+                }))
+            }
+            "inbox" => {
+                let after_sequence = arguments
+                    .get("after_sequence")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let limit = bounded_usize(arguments, "limit", 32, 1, 64)?;
+                let now = crate::session::unix_time_ms();
+                let mailbox = crate::session::SessionMailbox::open(session_path)
+                    .map_err(|e| ToolError::Unsupported(format!("open mailbox: {e}")))?;
+                let page = mailbox
+                    .list(&session, after_sequence, limit, now)
+                    .map_err(|e| ToolError::Unsupported(format!("read mailbox: {e}")))?;
+                let messages: Vec<Value> = page
+                    .messages
+                    .iter()
+                    .map(|msg| {
+                        json!({
+                            "message_id": msg.digest,
+                            "request_id": msg.request_id,
+                            "from_session_id": msg.sender_session_id,
+                            "sequence": msg.sequence,
+                            "status": msg.status,
+                            "created_at_ms": msg.created_at_ms,
+                            "payload": resolve_mailbox_payload_for_read(&msg.payload),
+                        })
+                    })
+                    .collect();
+                let count = messages.len();
+                Ok(json!({
+                    "session_id": session.session_id(),
+                    "count": count,
+                    "next_sequence": page.next_sequence,
+                    "messages": messages,
+                }))
+            }
+            _ => Err(ToolError::InvalidArguments(
+                "`action` must be `list_sessions` or `inbox`".into(),
+            )),
+        }
+    }
+}
+
+/// `session_mail_send` — workspace-write peer-session message sender (`send` | `reply`)
+/// spilling payloads `> 64 KiB` to `MediaBlobStore` as compact `BlobRef` envelopes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionMailSendTool;
+
+impl Tool for SessionMailSendTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "session_mail_send".into(),
+            description: "Send (`action: \"send\"`) or reply (`action: \"reply\"` with `in_reply_to`) to another session in the same workspace via its durable mailbox. Payloads larger than 64 KiB are automatically spilled to MediaBlobStore and delivered as a compact BlobRef descriptor.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["send", "reply"] },
+                    "to_session_id": { "type": "string" },
+                    "text": { "type": "string", "maxLength": MAX_WRITE_BYTES },
+                    "in_reply_to": { "type": "string" },
+                    "ttl_ms": { "type": "integer", "minimum": 1000, "maximum": crate::session::MAX_MAILBOX_TTL_MS }
+                },
+                "required": ["action", "to_session_id", "text"],
+                "additionalProperties": false
+            }),
+            side_effect: ToolSideEffect::WorkspaceWrite,
+        }
+    }
+
+    fn invoke(
+        &self,
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ToolError> {
+        reject_unknown(
+            arguments,
+            &["action", "to_session_id", "text", "in_reply_to", "ttl_ms"],
+        )?;
+        let action = required_string(arguments, "action", 16)?;
+        if !matches!(action, "send" | "reply") {
+            return Err(ToolError::InvalidArguments(
+                "`action` must be `send` or `reply`".into(),
+            ));
+        }
+        let to_session_id = required_string(arguments, "to_session_id", 128)?;
+        let text = required_string(arguments, "text", MAX_WRITE_BYTES)?;
+        let in_reply_to = match arguments.get("in_reply_to") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(required_string(arguments, "in_reply_to", 128)?.to_owned()),
+        };
+        if action == "reply" && in_reply_to.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "`reply` requires `in_reply_to`".into(),
+            ));
+        }
+        let ttl_ms = arguments
+            .get("ttl_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SESSION_MAIL_TTL_MS)
+            .clamp(1_000, crate::session::MAX_MAILBOX_TTL_MS);
+
+        let session_path = require_bound_session(context)?;
+        let sender = crate::session::SessionStore::open_existing(session_path)
+            .map_err(|e| ToolError::Unsupported(format!("open active session: {e}")))?;
+        let self_cwd = canonical_cwd(Path::new(&sender.header().cwd));
+        let session_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
+        let matches: Vec<_> = crate::session::list_sessions(session_dir)
+            .map_err(|e| ToolError::Unsupported(format!("list sessions: {e}")))?
+            .into_iter()
+            .filter(|summary| {
+                summary.session_id == to_session_id
+                    && read_session_header_cwd(&summary.path)
+                        .is_some_and(|cwd| canonical_cwd(Path::new(&cwd)) == self_cwd)
+            })
+            .collect();
+        if matches.len() != 1 {
+            return Err(ToolError::NotFound(format!(
+                "peer session `{to_session_id}` not found in current workspace"
+            )));
+        }
+
+        let now = crate::session::unix_time_ms();
+        let seq = NEXT_MAIL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("mail-{now}-{}-{seq}", std::process::id());
+        let (payload, spilled, blob_ref) =
+            if text.len() > crate::backend::MAX_MAILBOX_INLINE_SPILL_BYTES {
+                let store = crate::backend::MediaBlobStore::default_store();
+                let blob = store
+                    .put_bytes(text.as_bytes(), Some("text/plain"))
+                    .map_err(ToolError::Io)?;
+                let mut body = json!({
+                    "kind": action,
+                    "zenpi_blob_ref": blob,
+                    "preview": truncate_line(text, 256),
+                });
+                if let Some(reply_id) = &in_reply_to {
+                    body["in_reply_to"] = Value::String(reply_id.clone());
+                }
+                (body, true, Some(blob))
+            } else {
+                let mut body = json!({
+                    "kind": action,
+                    "text": text,
+                });
+                if let Some(reply_id) = &in_reply_to {
+                    body["in_reply_to"] = Value::String(reply_id.clone());
+                }
+                (body, false, None)
+            };
+
+        let mailbox = crate::session::SessionMailbox::open(&matches[0].path)
+            .map_err(|e| ToolError::Unsupported(format!("open recipient mailbox: {e}")))?;
+        let delivered = mailbox
+            .enqueue(&sender, &request_id, payload, ttl_ms, now)
+            .map_err(|e| ToolError::Unsupported(format!("enqueue peer mail: {e}")))?;
+        Ok(json!({
+            "action": action,
+            "from_session_id": sender.session_id(),
+            "to_session_id": to_session_id,
+            "message_id": delivered.digest,
+            "request_id": delivered.request_id,
+            "sequence": delivered.sequence,
+            "spilled": spilled,
+            "blob_ref": blob_ref,
         }))
     }
 }

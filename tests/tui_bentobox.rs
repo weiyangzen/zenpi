@@ -78,7 +78,7 @@ fn production_workspace_renders_calm_default_shell_with_transcript_and_composer(
     state.push_message(MessageRole::Assistant, "# answer\n\nUse **bounded** panes.");
     terminal.draw(|frame| state.render(frame)).unwrap();
     let output = rendered(&terminal);
-    assert!(output.contains("Agent"));
+    assert!(!output.contains("\nAgent\n"));
     assert!(output.contains("answer"));
     assert!(output.contains("bounded"));
     assert!(output.contains("›"));

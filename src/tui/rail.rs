@@ -63,7 +63,7 @@ pub struct RailMachine {
     pub collapsed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RailWorkspace {
     pub id: String,
     pub machine_id: String,

@@ -565,8 +565,7 @@ fn golden_live_streaming_conversation_and_tool_cards_in_default_tui() {
     let mut state = build_populated_chat_state();
     let buf = render_state(&mut state, 120, 30);
     let txt = buffer_text(&buf);
-    assert!(txt.contains("You"), "missing calm You heading:\n{txt}");
-    assert!(txt.contains("Agent"), "missing calm Agent heading:\n{txt}");
+    assert!(txt.contains("› "), "missing inline user prompt:\n{txt}");
     assert!(
         txt.contains("✓") && txt.contains("read") && txt.contains("src/tui/shell.rs"),
         "missing compact succeeded tool card:\n{txt}"
@@ -611,7 +610,7 @@ fn golden_multi_pane_freeform_bentobox_shared_linecell_borders_and_zero_stubs() 
         );
 
         // Live Chat + live FilesDiff (+ / -) + live PtyShell content, ZERO `-` stub panes!
-        assert!(txt.contains("You") && txt.contains("Agent"), "{txt}");
+        assert!(txt.contains("Cutover verified"), "{txt}");
         assert!(txt.contains("src/tui/shell.rs"), "{txt}");
         assert!(txt.contains("+pub fn render_live_shell"), "{txt}");
         assert!(txt.contains("-fn legacy_footer"), "{txt}");
@@ -641,13 +640,17 @@ fn golden_preset_review_renders_live_panes_and_hard_blocks_stale_approval() {
         txt.contains("!1"),
         "Chrome must show !1 approval badge:\n{txt}"
     );
-    assert!(txt.contains("Agent"), "Review must keep live Chat:\n{txt}");
+    assert!(
+        txt.contains("Cutover verified"),
+        "Review must keep live Chat:\n{txt}"
+    );
     assert!(
         txt.contains("src/tui/shell.rs"),
         "Review must render live FilesDiff:\n{txt}"
     );
     assert!(
-        txt.contains("write_file") && txt.to_ascii_uppercase().contains("STALE"),
+        (txt.contains("Write") || txt.contains("write_file"))
+            && txt.to_ascii_uppercase().contains("STALE"),
         "Review Approvals pane must surface real stale_preview approval:\n{txt}"
     );
 
@@ -671,7 +674,7 @@ fn golden_dashboard_attention_2k_registry_unicode_dag_and_real_drawer_effects() 
     let buf = render_state(&mut state, 140, 38);
     let txt = buffer_text(&buf);
 
-    assert!(txt.contains("AGENTS"), "missing dashboard header:\n{txt}");
+    assert!(txt.contains("Agents"), "missing dashboard header:\n{txt}");
     assert!(
         txt.contains("DAG (1)"),
         "missing DAG section header:\n{txt}"
@@ -923,7 +926,7 @@ fn golden_viewports_and_modes_render_deterministically() {
             "freeform render must be deterministic at {w}x{h}"
         );
         let txt = buffer_text(&first);
-        assert!(txt.contains("[FREEFORM]"), "{txt}");
+        assert!(txt.contains("freeform"), "{txt}");
         assert!(txt.contains("!3"), "{txt}");
         assert!(txt.contains("gpu-01"), "{txt}");
         assert!(txt.contains("SSH gpu-01 reconnecting"), "{txt}");
@@ -935,7 +938,7 @@ fn golden_viewports_and_modes_render_deterministically() {
             let mut preset = build_populated_shell(PageViewMode::Preset, kind, theme.clone());
             let buf = render_shell(&mut preset, w, h);
             let txt = buffer_text(&buf);
-            let expected_chip = format!("[PRESET:{}]", kind.as_str());
+            let expected_chip = format!(" {} ", kind.as_str());
             assert!(txt.contains(&expected_chip), "{txt}");
             if w >= 140 {
                 assert!(txt.contains('⎇'), "{txt}");
@@ -949,7 +952,7 @@ fn golden_viewports_and_modes_render_deterministically() {
             build_populated_shell(PageViewMode::Dashboard, PresetKind::Project, theme.clone());
         let buf = render_shell(&mut dash, w, h);
         let txt = buffer_text(&buf);
-        assert!(txt.contains("[DAG]"), "{txt}");
+        assert!(txt.contains(" agents "), "{txt}");
         assert!(txt.contains("Lint Bot"), "{txt}");
         assert!(txt.contains("Coordinator"), "{txt}");
     }
@@ -1121,7 +1124,7 @@ fn golden_projection_roundtrip_hot_cwd_and_tui_state_integration() {
     state.subtab_add_in_place(Some("wt-1".into()));
     state.set_workspace_tab(TabId::Goal);
     let txt = buffer_text(&render_state(&mut state, 140, 40));
-    assert!(txt.contains("[PRESET:goal]"), "{txt}");
+    assert!(txt.contains(" goal "), "{txt}");
     assert!(txt.contains("gpu-lab"), "{txt}");
     assert!(txt.contains("SSH gpu-01 reconnecting"), "{txt}");
     assert!(

@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **ALL 30 / 30 ITEMS ACCEPTED (v0.2.0 v3 Synergy 14/14 `[x]` + v0.3.0 v4 Refactor 12/12 `[x]` + v4.1 Linge 4-PR Occam Integration 4/4 `[x]`)**.
+> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) + v4.1 Linge 4-PR (`4/4 [x]`) + v5 Full Occam Teardown, `--solo`, 3-Tier Memory/Blob Offload, `pi`-Parity GPT/Codex & Visual Anti-Slop Wave (`11/11 [x]`) — ALL `41/41 [x]` ACCEPTED**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -51,6 +51,9 @@ flowchart TD
 | C-HERDR-TUI-LEARN | `Docs/learn/herdr/HERDR_TUI_1TO1_LEARN.md` | fc0f99a5c | V | ZPM-004, ZPP-006, ZPP-007, ZPT-005..009 |
 | C-ZPI-V4-PR-SPEC | `blueprints/ZENPI_V4_PR_INTEGRATION_SPEC.md` | 2026-12-20 | V | ZPM-007, ZPP-008, ZPT-010, ZPM-008 |
 | C-LINGE-4PRS-LEARN | `Docs/learn/linge-prs/LINGE_4PRS_1TO1_LEARN.md` | 3808c713a | V | ZPM-007, ZPP-008, ZPT-010, ZPM-008 |
+| C-ZPI-V5-REFACTOR-SPEC | `blueprints/ZENPI_V5_REFACTOR_SPEC.md` | 2026-12-25 | V | ZPM-009, ZPP-009..013, ZPO-005, ZPT-011..013, ZPM-010 |
+| C-PI-CODEX-SOLO-LEARN | `Docs/learn/pi-codex-solo/PI_CODEX_SOLO_1TO1_LEARN.md` | bbb61e34a+b3b3d262 | V | ZPM-009, ZPP-012, ZPP-013, ZPT-011, ZPT-012, ZPM-010 |
+| C-V5-CARBON-GRILL | `Docs/learn/v5-full-audit/V5_FULL_AUDIT_GRILL_RECEIPT.md` | 4089754f | V | ZPM-009, ZPP-009..013, ZPO-005, ZPT-011..013, ZPM-010 |
 
 ## Checklist
 
@@ -143,8 +146,34 @@ flowchart TD
   - estimate_basis: README.md sandbox & trajectory addendum (~35) + verify/gates/gate_zpm_v4_pr_closure.sh (~125)
   - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
 
+- [x] [ZPM-009] Freeze v5 Complete Occam Teardown, `--solo`, 3-Tier Memory/Blob Offload, `pi`-Parity GPT/Codex & Visual Anti-Slop Canon (`blueprints/ZENPI_V5_REFACTOR_SPEC.md`, `Docs/learn/pi-codex-solo/`, `Docs/learn/v5-full-audit/V5_FULL_AUDIT_GRILL_RECEIPT.md`): pin 2-round Lead × Carbon (`Gemini Carbon (High)`) grill receipts + Round 3 forensic memory/GPT audit, 6-project 1:1 learn completeness/rejection audit (`pi-mono`, `codex`, `opencode_runtime`, `agent_comms`, `herdr`, `zenterm`/`linge-prs`), `20`-row `source_manifest.tsv`, 3-tier idle-vs-active memory + `MediaBlobStore` multimodal disk-offload contract, 8-point `pi`-equivalent GPT/OpenAI/Codex parity contract, `K0 = 0%` visual anti-slop contract, `SessionStore` 1-pass/`RecordSlot` perf targets, and zero-workbench `--solo` architecture; validate the 41-item stack, fresh Gantts, and dual-repo federation via `verify/gates/gate_zpm_v5_canon.sh`
+  - layer: L0
+  - learn_shard: false
+  - depends_on: [ZPM-007]
+  - owned_paths: blueprints/ZENPI_V5_REFACTOR_SPEC.md, blueprints/blueprint_stack.json, Docs/learn/pi-codex-solo/, Docs/learn/v5-full-audit/, verify/gates/gate_zpm_v5_canon.sh
+  - oracle: verify/gates/gate_zpm_v5_canon.sh
+  - tier: T0
+  - budget: loc<1400
+  - est_loc: 780
+  - estimate_basis: blueprints/ZENPI_V5_REFACTOR_SPEC.md (~260) + Docs/learn/v5-full-audit/V5_FULL_AUDIT_GRILL_RECEIPT.md (~145) + Docs/learn/pi-codex-solo/ (~305) + verify/gates/gate_zpm_v5_canon.sh (~70)
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-PI-CODEX-SOLO-LEARN, C-V5-CARBON-GRILL]
+
+- [x] [ZPM-010] Finalize v5 CLI (`--solo` & `config.toml` `default_mode`), Delete Retired Modules, Slim Deps (`19 -> 17`) & Prove Full Perf/Memory/GPT/Anti-Slop Closure (`teardown`): drop 1-call `httpdate` and optionalize `rustls` under `remote` (+ `[dev-dependencies]`) in `Cargo.toml`/`Cargo.lock` while preserving `ring`/`getrandom`/`yaml_serde`, tightening `tools/bench_runtime.py` `normal_dependencies_max = 17` and updating `Docs/quality/runtime-budget-v2.md` with the 3-tier idle-vs-active memory, `32 MiB` mailbox, and `<= 12 MiB` `20 MiB`-multimodal peak-delta gates; hard-delete `src/folder_source.rs` (`485` LOC) and `src/directory_picker.rs` (`475` LOC) plus remove remaining `Zone`/`ZoneModels` across `src/view_model.rs`, `src/config.rs`, `src/core/`, `tests/config.rs`, and `tests/tui_directory_picker.rs`; wire `RunMode::Solo` (`--solo`, `--mode solo`) with fail-closed TTY check, `default_mode = "tui" | "solo"` config support, `ApprovalMode::ReadOnly` (preserving `ZPP-007` + `OC-002` child non-escalation), `BuiltinSelection { dag: true, session_mail: true }` + `default_dag_node = Some("main")`, and direct `crate::tui::solo::run_solo` dispatch; update `tests/mode_boundary.rs` (exact 3 modes) and `README.md` (documenting `--solo`, 3-tier memory/blob offload, and first-class `pi`-parity GPT/Codex usage); pass full closure gate (`G-RUST` default + `--all-features`, `tests/gpt_responses_parity.rs`, `tests/session_fast_open.rs`, `bench_runtime.py --near-cap` `<= 340 MiB` RSS, real `G-LOAD(2000)` `idle <= 5.50 MiB` & `after <= 7.00 MiB`, per-file prod LOC caps, `K0 = 0%`, zero-workbench imports in `src/tui/solo/`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`)
+  - layer: L4
+  - teardown: true
+  - depends_on: [ZPM-008, ZPM-009, zpp#ZPP-012, zpp#ZPP-013, zpo#ZPO-005, zpt#ZPT-013]
+  - owned_paths: Cargo.toml, Cargo.lock, tools/bench_runtime.py, Docs/quality/runtime-budget-v2.md, src/lib.rs, src/view_model.rs, src/config.rs, src/core/, src/folder_source.rs, src/directory_picker.rs, tests/config.rs, tests/tui_directory_picker.rs, tests/mode_boundary.rs, README.md, verify/gates/gate_zpm_v5_closure.sh
+  - oracle: verify/gates/gate_zpm_v5_closure.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 960
+  - estimate_basis: Cargo.toml/bench_runtime/runtime-budget-v2 (~110) + hard-delete folder_source/directory_picker & Zone/ZoneModels removal (~240) + RunMode::Solo & default_mode CLI/config wiring (~170) + tests/mode_boundary/config/directory_picker & README (~230) + closure gate (~210)
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-PI-CODEX-SOLO-LEARN, C-V5-CARBON-GRILL]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
 - DECIDE unfreeze_v2_section_7_1_via_addendum=true because `Docs/Zenpi_Execution_Blueprint_v2.md` §7.1 previously froze BentoBox, Multi-Project/Worktree Tabs, and PTY Shell to ship the v2 headless core; keeping all v2 `[x]` items untouched and unfreezing §7.1 via a v3 Synergy Addendum honors historical receipts while unlocking the requested TUI + SSH overhaul.
 - DECIDE preserve_headless_rss_ceiling=6_5_mib because `zenpi`'s core competitive edge is running `2,000` headless Rust `pi` agents at `~5.8 MiB` p99 idle RSS; `ZPM-003` gates `G-LOAD(2000)` so TUI craft and SSH transport modules add zero idle memory regression in `--mode headless`.
+- DECIDE solo_is_headless_plus_thin_main_screen_shell=true because hiding panels inside `SynergyTuiShell`/`ProjectRuntimeHost` would still force `EnterAlternateScreen`, `EnableMouseCapture`, multi-project pools, and 28k LOC of workbench state (destroying native scrollback, copy/paste, and `pi`'s minimal ethos), whereas building `src/tui/solo/` (`<= 1,450` LOC) directly over `core::Agent` + `InlineTerminal` + reused pure widgets (`composer`, `approvals`, `palette`, `theme`) achieves true `pi`/`codex` craft with zero forked engine.
+- DECIDE separate_idle_fleet_from_active_and_multimodal_memory=true because keeping `G-LOAD(2000)` idle RSS `<= 5.0 MiB` via lazy `0 B` working buffers while allocating generous active own-session (`4 MiB` async / `16–32 MiB` working window) + inter-session (`8 MiB` host comm ring / `32 MiB` streaming `SessionMailbox`) buffers and offloading large multimodal/mail blobs to `0600` disk files (`MediaBlobStore`) lets `zenpi` excel at both 2,000-agent fleets AND heavy single/multi-session multimodal coding with GPT-5/Codex.

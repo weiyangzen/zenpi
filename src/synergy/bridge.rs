@@ -302,6 +302,7 @@ fn encode_jsonl_wire<T: Serialize>(frame: &T) -> Result<String, BridgeError> {
 
 #[derive(Serialize)]
 struct ResumeWire<'a> {
+    schema_version: u16,
     #[serde(rename = "type")]
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +312,7 @@ struct ResumeWire<'a> {
 
 #[derive(Serialize)]
 struct SteerWire<'a> {
+    schema_version: u16,
     #[serde(rename = "type")]
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,6 +324,7 @@ struct SteerWire<'a> {
 
 #[derive(Serialize)]
 struct ApprovalWire<'a> {
+    schema_version: u16,
     #[serde(rename = "type")]
     kind: &'static str,
     id: &'a str,
@@ -337,6 +340,7 @@ struct ApprovalWire<'a> {
 
 #[derive(Serialize)]
 struct CancelWire<'a> {
+    schema_version: u16,
     #[serde(rename = "type")]
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,20 +350,21 @@ struct CancelWire<'a> {
     reason: Option<&'a str>,
 }
 
-/// Build an LF-JSONL `resume` command frame: `{"type":"resume","from_sequence":N}\n`.
+/// Build an LF-JSONL v2 `resume` command frame: `{"schema_version":2,"type":"resume","from_sequence":N}\n`.
 pub fn build_resume_jsonl(
     from_sequence: u64,
     request_id: Option<&str>,
 ) -> Result<String, BridgeError> {
     validate_opt_id(request_id, "request_id")?;
     encode_jsonl_wire(&ResumeWire {
+        schema_version: PROTOCOL_VERSION,
         kind: "resume",
         id: request_id,
         from_sequence,
     })
 }
 
-/// Build an LF-JSONL `steer` command frame compatible with `crate::protocol::StdioRequest`.
+/// Build an LF-JSONL v2 `steer` command frame compatible with `crate::protocol::StdioRequest`.
 pub fn build_steer_jsonl(req: &SteerRequest) -> Result<String, BridgeError> {
     validate_wire_id(&req.agent_id, "agent_id")?;
     validate_opt_id(req.request_id.as_deref(), "request_id")?;
@@ -369,6 +374,7 @@ pub fn build_steer_jsonl(req: &SteerRequest) -> Result<String, BridgeError> {
     }
     validate_no_nul(&req.text, "steer text")?;
     encode_jsonl_wire(&SteerWire {
+        schema_version: PROTOCOL_VERSION,
         kind: "steer",
         id: req.request_id.as_deref(),
         text: &req.text,
@@ -376,7 +382,7 @@ pub fn build_steer_jsonl(req: &SteerRequest) -> Result<String, BridgeError> {
     })
 }
 
-/// Build an LF-JSONL `approval` frame carrying `id`, `approval_id`, `digest`, `decision`, `remember`, and `note`.
+/// Build an LF-JSONL v2 `approval` frame carrying `schema_version`, `id`, `approval_id`, `digest`, `decision`, `remember`, and `note`.
 pub fn build_approval_jsonl(reply: &ApprovalReply) -> Result<String, BridgeError> {
     validate_wire_id(&reply.request_id, "request_id")?;
     validate_wire_id(&reply.digest, "digest")?;
@@ -384,6 +390,7 @@ pub fn build_approval_jsonl(reply: &ApprovalReply) -> Result<String, BridgeError
         validate_no_nul(note, "approval note")?;
     }
     encode_jsonl_wire(&ApprovalWire {
+        schema_version: PROTOCOL_VERSION,
         kind: "approval",
         id: &reply.request_id,
         approval_id: &reply.request_id,
@@ -395,7 +402,7 @@ pub fn build_approval_jsonl(reply: &ApprovalReply) -> Result<String, BridgeError
     })
 }
 
-/// Build an LF-JSONL `cancel` command frame compatible with `crate::protocol::StdioRequest`.
+/// Build an LF-JSONL v2 `cancel` command frame compatible with `crate::protocol::StdioRequest`.
 pub fn build_cancel_jsonl(req: &CancelRequest) -> Result<String, BridgeError> {
     validate_wire_id(&req.agent_id, "agent_id")?;
     validate_wire_id(&req.target_id, "target_id")?;
@@ -404,6 +411,7 @@ pub fn build_cancel_jsonl(req: &CancelRequest) -> Result<String, BridgeError> {
         validate_no_nul(reason, "cancel reason")?;
     }
     encode_jsonl_wire(&CancelWire {
+        schema_version: PROTOCOL_VERSION,
         kind: "cancel",
         id: req.request_id.as_deref(),
         target_id: &req.target_id,
@@ -1587,9 +1595,12 @@ mod tests {
             Command::Approve {
                 approval_id: "apr-9".into(),
                 decision: ApprovalDecision::Deny,
-                remember: false
+                remember: false,
+                digest: Some("deadbeef01".into()),
+                message: Some("wait for review".into()),
             }
         );
+        assert!(ok_ap.wire_jsonl.contains("\"schema_version\":2"));
         assert!(ok_ap.wire_jsonl.contains("\"note\":\"wait for review\""));
 
         let cancel = bridge
@@ -1629,7 +1640,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             resume.wire_jsonl,
-            "{\"type\":\"resume\",\"from_sequence\":42}\n"
+            "{\"schema_version\":2,\"type\":\"resume\",\"from_sequence\":42}\n"
         );
         assert_eq!(resume.phase, BridgeLifecyclePhase::Resuming);
         assert_eq!(

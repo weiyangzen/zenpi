@@ -144,7 +144,46 @@ Completely transform `zenpi`'s TUI visual craft and layout expressiveness to mat
   - capability: [trajectory-kv-cache, herdr-adaptive-tui]
   - canon: [C-ZPI-V4-PR-SPEC, C-LINGE-4PRS-LEARN]
 
+- [x] [ZPT-011] Theme-Native `src/render.rs` (Code/Diff/GFM Tables, Zero ANSI), Shared `TerminalGuard(ScreenMode)` & Codex/Pi Main-Screen `InlineTerminal` (`src/render.rs`, `src/tui/{theme,mod,terminal,inline_term,stream_commit}.rs`): define pure `Copy` `RenderStyleSheet` in `src/render.rs` (zero `tui` import) constructed via `TuiTheme::render_style_sheet(&self, unicode)` in `src/tui/theme.rs`, eliminating hardcoded ANSI 8-color `Color::*` literals and ASCII `| `/`---` in themed paths; add Unicode `▎`/`─`/`•` typography, `surface0` inline/block code tinting, zero-dep `+`/`-`/`@@` unified-diff coloring + lightweight lexical syntax tinting (Rust/TS/JS/Python/Shell/JSON/TOML), and CJK-aware GFM pipe table layout; parameterize `TerminalGuard(ScreenMode::AltScreen | InlineMain)` in `src/tui/terminal.rs` with fail-closed TTY check for `InlineMain`, `ScreenMode`-aware panic restore & `suspend_editor`/`resume_editor` (zero alt-screen/mouse-capture escapes in `InlineMain`, always resetting `\x1b[r\x1b[?2026l`); build clean-room `src/tui/inline_term.rs` (`~420` LOC, `#![forbid(unsafe_code)]`, `DECSTBM` + Reverse Index + unbroken-URL wrap + OSC 133 `A`/`B`/`C` + CSI `?2026h/l` + `TestInlineBackend`) and `src/tui/stream_commit.rs` (`~185` LOC, newline/fence-gated `MarkdownStreamCollector` over `render_markdown_with_theme` + User/Assistant/Tool/Trajectory/Subagent cards); lock coverage in `tests/tui_solo_inline.rs`
+  - layer: L3
+  - depends_on: [zpm#ZPM-009, zpp#ZPP-009, ZPT-010]
+  - owned_paths: src/render.rs, src/tui/theme.rs, src/tui/mod.rs, src/tui/terminal.rs, src/tui/inline_term.rs, src/tui/stream_commit.rs, tests/tui_solo_inline.rs, verify/gates/gate_zpt_v5_render_inline.sh
+  - oracle: verify/gates/gate_zpt_v5_render_inline.sh
+  - tier: T2
+  - budget: loc<2400
+  - est_loc: 1620
+  - estimate_basis: src/render.rs RenderStyleSheet + zero-dep diff/lexical highlighter + GFM tables (~460) + src/tui/theme.rs adapter (~55) + src/tui/terminal.rs ScreenMode/TTY/panic/editor refactor (~130) + inline_term.rs (~430) + stream_commit.rs (~185) + tests/tui_solo_inline.rs (~280) + gate (~80)
+  - capability: [solo-minimal-tui, antislop-theme-render]
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-PI-CODEX-SOLO-LEARN, C-V5-CARBON-GRILL]
+
+- [x] [ZPT-012] Build Zero-Workbench `zenpi --solo` Presentation Shell, 1-to-Many Thread Switcher, `/rewind` & Inter-Session Mail UX (`src/tui/solo/`, `src/tui/composer.rs`, `src/tui/mod.rs`): add tiny `BusyState::with_hint` override (~15 LOC) on existing `src/tui/composer.rs` top-hairline renderer (0-row vertical jitter, unchanged in `--mode tui`); build `src/tui/solo/{mod,view,runtime}.rs` (`<= 1,350` LOC total, max file `<= 900` LOC, ZERO alt-screen, ZERO mouse-capture, ZERO imports of workbench modules `shell`/`bento`/`chrome`/`rail`/`dashboard`/`tui::dag`/`drawer`/`navigator`/`workspace`/`app_workspace`/`host`/`loop_ops`/`files`/`pty`/`remote`/`project_workspace`/`worktree`/`ssh`) directly over `Arc<Mutex<Agent>>` + `BackgroundRunner` + `SubagentSupervisor` + stack RAII `SubagentShutdownGuard` + `LiveSessionRegistry` + `InlineTerminal` + reused `ComposerState`, `ApprovalInspectorState` (via full `ApprovalItem::from_request`), `PaletteState`, `TuiTheme(native_canvas=true)`, `complete_file_query`, and direct `crate::external_editor` `Ctrl-G`; reserve explicit viewport height for `PaletteState` (`>= items + 2`) and inline `ApprovalInspectorState` (`>= 10` rows); enforce 0-row agent strip when `threads == 1 && unread_mail == 0`, Row 1 dim footer `~/cwd (branch*) · ↑in ↓out Rcache $cost ctx% · model • effort`, conditional Row 2 `[main] · worker-1 ◐ · !1 | mail: N`, pre-composer key intercepts (`Alt+Enter`, `Alt+Up`, `Alt+←/→` & macOS `Alt+b/f`), `Esc Esc` / `/rewind` turn-tree picker, `/agent` + `/mail` + `/cost` + `/trajectory` scrollback cards + workbench-only notices, and 1-stat/s `<session>.jsonl.mailbox` unread poll; lock behavioral & golden tests in `tests/tui_solo.rs`
+  - layer: L3
+  - depends_on: [zpm#ZPM-009, zpp#ZPP-012, ZPT-011]
+  - owned_paths: src/tui/mod.rs, src/tui/composer.rs, src/tui/solo/, tests/tui_solo.rs, verify/gates/gate_zpt_v5_solo_shell.sh
+  - oracle: verify/gates/gate_zpt_v5_solo_shell.sh
+  - tier: T2
+  - budget: loc<2600
+  - est_loc: 1950
+  - estimate_basis: src/tui/composer.rs BusyState::with_hint (~15) + src/tui/mod.rs export (~10) + src/tui/solo/{mod,view,runtime}.rs incl. /rewind & git branch (~1245) + tests/tui_solo.rs (~570) + gate (~110)
+  - capability: [solo-minimal-tui, subagent-session-bus, antislop-theme-render]
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-PI-CODEX-SOLO-LEARN, C-V5-CARBON-GRILL]
+
+- [x] [ZPT-013] Full `--mode tui` Anti-Slop Overhaul (`K0 = 0%`), Double-Storage/Clone Elimination, B1/B2 Fix & Live `HeadlessAgentBridge` Wiring (`teardown`): finish `src/view_model.rs` slimming (`ViewMessage`/`GoalEdit`/`ViewTurnMode`/`ViewRejection` removed + `tests/view_model.rs`); delete `TuiState.messages: VecDeque<TuiMessage>` double storage by storing `blocks: Vec<ViewBlock>` on `TranscriptMessage` and delegating `TuiState::messages()` zero-copy to `TranscriptState`; delete `retint_spans` + redundant `parse_markdown` (`transcript.rs:698`) + per-frame clones (`shell.rs:492,525,601`); collapse `tui/{workspace,app_workspace,host}.rs` (`3,864 -> <= 2,300` LOC, removing `legacy_subtabs_for`/`fallback_subtabs`), migrate `tui/slash.rs` to `crate::synergy::RemoteWorkspaceSpec`, and fold `directory_picker` path helpers into `navigator.rs`/`chrome.rs`; eliminate all 12+ `push_view_json` raw JSON chat dumps via `src/slash/format.rs`; purge `K0` slop across `approvals.rs` (`K3` target header, `K1` IDs under `v`), `chrome.rs` (quiet lowercase mode pill + live git branch/dirty), `sessions.rs` (relative age + prompt title + async O(1) load), `dashboard.rs`/`dag.rs`, and `transcript.rs` (inline `› ` user prompt, compact `▸ Thought (N lines)`); fix **B1/B2** deleted-workspace atomic `cwd` fallback + `SessionStore` reopen; fix sequential approval auto-focus (`dismissed_request_id`); wire live `SubagentSupervisor`/`HeadlessAgentBridge` into `loop_ops.rs:501` + `Esc Esc` `/rewind`; update `tests/tui_synergy_golden.rs`, `tests/tui_transcript_ux.rs`, `tests/tui_approval_focus.rs`
+  - layer: L3
+  - teardown: true
+  - depends_on: [zpp#ZPP-012, ZPT-012]
+  - owned_paths: src/view_model.rs, src/tui/, tests/view_model.rs, tests/tui_synergy_golden.rs, tests/tui_transcript_ux.rs, tests/tui_approval_focus.rs, verify/gates/gate_zpt_v5_antislop_tui.sh
+  - oracle: verify/gates/gate_zpt_v5_antislop_tui.sh
+  - tier: T2
+  - budget: loc<3600
+  - est_loc: 2550
+  - estimate_basis: view_model slim + zero-copy messages/render/shell perf fixes (~620) + workspace/app_workspace/host collapse & B1/B2 + auto-focus + live bridge (~780) + K0=0% slash/approvals/chrome/sessions/dashboard/transcript anti-slop (~640) + updated golden/UX/approval tests (~390) + gate (~120)
+  - capability: [antislop-theme-render, v5-occam-teardown, herdr-adaptive-tui]
+  - canon: [C-ZPI-V5-REFACTOR-SPEC, C-V5-CARBON-GRILL]
+
 ## Decisions
 
 - DECIDE extract_new_tui_modules_under_src_tui_dir=true because `src/tui.rs` is already `24,312` LOC; building `theme.rs`, `chrome.rs`, `bento.rs`, and `dashboard.rs` as focused submodules under `src/tui/` keeps every item well under empirical LOC budgets and allows `ZPT-002` (Dual BentoBox) and `ZPT-003` (Dashboard + DAG) to execute in parallel after `ZPT-001`.
 - DECIDE preserve_vendor_crossterm_patch=true because `zenpi` carries a pinned `vendor/crossterm` fix for upstream issues `#1126` & `#1142`; `ZPT-001..004` build strictly on top of it and verify key/mouse/IME non-regression in `ZPT-004`.
+- DECIDE solo_uses_codex_decstbm_inline_and_reuses_pure_widgets=true because `pi`'s full-history line-array diff triggers full-screen clears on resize/scrollback mutation whereas Codex's `DECSTBM` `insert_history_lines` + bottom live viewport + CSI `?2026` sync output achieves O(viewport height) framing with native terminal scrollback/copy-paste, and directly reusing `composer.rs`/`approvals.rs`/`palette.rs`/`theme.rs`/`render.rs` eliminates widget & security duplication while keeping `src/tui/solo/` 100% isolated from workbench modules.
+- DECIDE render_stylesheet_owned_by_render_rs=true because `src/render.rs` is shared across `view_model`, `--mode tui`, and `--solo`; keeping a `Copy` `RenderStyleSheet` in `src/render.rs` (zero `tui` import) built by `TuiTheme::render_style_sheet` eliminates 1990s ANSI literals and `retint_spans` flattening across both TUI modes without creating a reverse dependency.

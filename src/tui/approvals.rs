@@ -850,12 +850,17 @@ impl ApprovalInspectorState {
             },
         );
 
-        // Header: tool + correlation metadata + background project badge.
-        let short_dig = &cur.preview_digest[..cur.preview_digest.len().min(10)];
-        let mut hdr = format!(
-            "{}  id:{} turn:{} call:{} sha:{short_dig}",
-            cur.tool, cur.request_id, cur.turn_id, cur.call_id
-        );
+        // K3-only bold header: action verb + target (K1 correlation IDs live under `v` details).
+        let verb = approval_action_verb(&cur.tool);
+        let target = cur
+            .diff_summary()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cur.summary.trim().to_owned());
+        let mut hdr = if target.is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb} · {target}")
+        };
         if self.queue.len() > 1 {
             hdr.push_str(&format!(
                 "  [{}/{}]",
@@ -1111,35 +1116,71 @@ impl ApprovalInspectorState {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let show_meta = area.height >= 2;
+        let diff_area = if show_meta {
+            Rect::new(area.x, area.y, area.width, area.height - 1)
+        } else {
+            area
+        };
         let body = cur.diff_patch.as_deref().unwrap_or(&cur.summary);
         let text = if body.is_empty() {
             "(no diff preview)"
         } else {
             body
         };
-        let gutter = scrollbar_gutter_width(true, false, area.width);
-        let text_w = usize::from(area.width.saturating_sub(gutter).max(1));
-        let vis = usize::from(area.height);
+        let gutter = scrollbar_gutter_width(true, false, diff_area.width);
+        let text_w = usize::from(diff_area.width.saturating_sub(gutter).max(1));
+        let vis = usize::from(diff_area.height);
         let win = crate::render::render_plain_window(text, text_w, self.diff_scroll, vis);
         self.last_diff_rows = win.total_lines;
         self.last_diff_viewport = vis;
         self.diff_scroll = win.offset;
 
         for (i, line) in win.lines.iter().enumerate() {
-            let y = area.y + i as u16;
+            let y = diff_area.y + i as u16;
             let raw: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
             let style = diff_line_style(&raw, theme);
-            buf.set_stringn(area.x, y, &raw, text_w, style);
+            buf.set_stringn(diff_area.x, y, &raw, text_w, style);
         }
 
         if gutter > 0 {
             let max_off = win.total_lines.saturating_sub(vis);
             let offset_from_bottom = max_off.saturating_sub(self.diff_scroll);
-            let metrics =
-                ScrollbarMetrics::compute(vis, win.total_lines, offset_from_bottom, area.height);
-            let track = Rect::new(area.right() - 1, area.y, 1, area.height);
+            let metrics = ScrollbarMetrics::compute(
+                vis,
+                win.total_lines,
+                offset_from_bottom,
+                diff_area.height,
+            );
+            let track = Rect::new(diff_area.right() - 1, diff_area.y, 1, diff_area.height);
             render_slim_scrollbar(track, metrics.as_ref(), focused, theme, buf);
         }
+
+        // K1 correlation metadata lives inside `v` details rather than the K3 header.
+        if show_meta {
+            let short_dig = &cur.preview_digest[..cur.preview_digest.len().min(10)];
+            let meta = format!(
+                "{} · id:{} · turn:{} · call:{} · sha:{short_dig}",
+                cur.tool, cur.request_id, cur.turn_id, cur.call_id
+            );
+            buf.set_stringn(
+                area.x,
+                area.bottom() - 1,
+                truncate_end(&meta, usize::from(area.width)),
+                usize::from(area.width),
+                theme.dim_style(),
+            );
+        }
+    }
+}
+
+fn approval_action_verb(tool: &str) -> &str {
+    match tool {
+        "write_file" => "Write",
+        "edit_file" => "Edit",
+        "delete_file" | "remove_file" => "Delete",
+        "bash" | "run_command" | "shell" | "exec" => "Run",
+        other => other,
     }
 }
 

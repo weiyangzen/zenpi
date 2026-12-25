@@ -6,7 +6,7 @@
 //! `CSI ?996n`/`?2031h` host probes on terminal entry and unsubscribes on `Drop`.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ use crate::tui::host::{
 };
 use crate::tui::loop_ops::{
     ExternalEditorHost, LoopJobState, drain_runner_event, drain_tui_effects, flush_checkpoints,
-    handle_submission, local_turn_input, refresh_session_list, write_terminal_clipboard,
+    handle_submission, local_turn_input, write_terminal_clipboard,
 };
 use crate::tui::probe::{
     CSI_SUBSCRIBE_APPEARANCE, CSI_UNSUBSCRIBE_APPEARANCE, build_initial_probe,
@@ -212,19 +212,64 @@ impl ratatui::backend::Backend for LoopBackend {
     }
 }
 
+/// Screen ownership model for [`TerminalGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenMode {
+    /// Fullscreen alternate screen with mouse capture (`--mode tui`).
+    AltScreen,
+    /// Pure main-screen inline viewport with native scrollback (`--solo`).
+    InlineMain,
+}
+
+/// Cleanup escape sequence always emitted when leaving or suspending [`ScreenMode::InlineMain`]:
+/// resets `DECSTBM` scroll margins, ends synchronized output, and restores cursor visibility.
+pub const INLINE_CLEANUP_SEQ: &[u8] = b"\x1b[r\x1b[?2026l\x1b[?25h";
+
+/// Fail-closed TTY guard for [`ScreenMode::InlineMain`].
+pub fn validate_inline_tty(stdin_is_tty: bool, stdout_is_tty: bool) -> Result<(), TuiError> {
+    if stdin_is_tty && stdout_is_tty {
+        return Ok(());
+    }
+    Err(TuiError::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "inline main-screen TUI requires an interactive TTY on stdin and stdout; use `--mode headless` for non-interactive pipes",
+    )))
+}
+
+/// Write mode-specific teardown escape sequences to `out`.
+///
+/// [`ScreenMode::InlineMain`] never emits alternate-screen or mouse-capture
+/// escapes and always emits [`INLINE_CLEANUP_SEQ`].
+pub fn write_restore_sequences(out: &mut impl Write, mode: ScreenMode) -> io::Result<()> {
+    out.write_all(CSI_UNSUBSCRIBE_APPEARANCE)?;
+    match mode {
+        ScreenMode::AltScreen => {
+            execute!(
+                out,
+                Show,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            )?;
+        }
+        ScreenMode::InlineMain => {
+            out.write_all(INLINE_CLEANUP_SEQ)?;
+            execute!(out, DisableBracketedPaste)?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
 static PANIC_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn restore_terminal_screen(#[cfg(unix)] original: Option<&crate::external_editor::TerminalState>) {
+fn restore_terminal_screen(
+    mode: ScreenMode,
+    #[cfg(unix)] original: Option<&crate::external_editor::TerminalState>,
+) {
     let mut out = io::stdout();
-    let _ = out.write_all(CSI_UNSUBSCRIBE_APPEARANCE);
-    let _ = execute!(
-        out,
-        Show,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    );
+    let _ = write_restore_sequences(&mut out, mode);
     let _ = disable_raw_mode();
     #[cfg(unix)]
     if let Some(orig) = original {
@@ -233,8 +278,9 @@ fn restore_terminal_screen(#[cfg(unix)] original: Option<&crate::external_editor
     }
 }
 
-pub(crate) struct TerminalGuard {
+pub struct TerminalGuard {
     active: bool,
+    mode: ScreenMode,
     #[cfg(unix)]
     pub(crate) original_terminal: Option<Arc<crate::external_editor::TerminalState>>,
     #[cfg(unix)]
@@ -246,6 +292,7 @@ impl TerminalGuard {
     fn detached() -> Self {
         Self {
             active: false,
+            mode: ScreenMode::AltScreen,
             #[cfg(unix)]
             original_terminal: None,
             #[cfg(unix)]
@@ -254,7 +301,14 @@ impl TerminalGuard {
         }
     }
 
-    fn enter() -> Result<Self, TuiError> {
+    pub fn enter() -> Result<Self, TuiError> {
+        Self::enter_mode(ScreenMode::AltScreen)
+    }
+
+    pub fn enter_mode(mode: ScreenMode) -> Result<Self, TuiError> {
+        if mode == ScreenMode::InlineMain {
+            validate_inline_tty(io::stdin().is_terminal(), io::stdout().is_terminal())?;
+        }
         #[cfg(unix)]
         let signals = crate::external_editor::SignalGuard::install()?;
         #[cfg(unix)]
@@ -263,20 +317,18 @@ impl TerminalGuard {
             .map(Arc::new);
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            Hide
-        ) {
-            let _ = execute!(
+        let setup_res = match mode {
+            ScreenMode::AltScreen => execute!(
                 stdout,
-                Show,
-                DisableMouseCapture,
-                DisableBracketedPaste,
-                LeaveAlternateScreen
-            );
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture,
+                Hide
+            ),
+            ScreenMode::InlineMain => execute!(stdout, EnableBracketedPaste),
+        };
+        if let Err(err) = setup_res {
+            let _ = write_restore_sequences(&mut stdout, mode);
             let _ = disable_raw_mode();
             return Err(TuiError::Io(err));
         }
@@ -294,6 +346,7 @@ impl TerminalGuard {
             let restores = cfg!(panic = "abort") || std::thread::current().id() == owner;
             if restores && PANIC_RESTORE_PENDING.swap(false, Ordering::SeqCst) {
                 restore_terminal_screen(
+                    mode,
                     #[cfg(unix)]
                     hook_orig.as_deref(),
                 );
@@ -302,6 +355,7 @@ impl TerminalGuard {
         }));
         Ok(Self {
             active: true,
+            mode,
             #[cfg(unix)]
             original_terminal,
             #[cfg(unix)]
@@ -310,8 +364,12 @@ impl TerminalGuard {
         })
     }
 
+    pub const fn mode(&self) -> ScreenMode {
+        self.mode
+    }
+
     #[cfg(unix)]
-    pub(crate) fn suspend_editor(
+    pub fn suspend_for_editor(
         &mut self,
         reset_reader: fn() -> io::Result<()>,
     ) -> Result<(), TuiError> {
@@ -322,23 +380,30 @@ impl TerminalGuard {
         reset_reader()?;
         orig.flush()?;
         self.active = false;
-        let screen = execute!(
-            io::stdout(),
-            Show,
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
+        let screen = match self.mode {
+            ScreenMode::AltScreen => execute!(
+                io::stdout(),
+                Show,
+                DisableMouseCapture,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            ),
+            ScreenMode::InlineMain => (|| -> io::Result<()> {
+                let mut out = io::stdout();
+                out.write_all(INLINE_CLEANUP_SEQ)?;
+                execute!(out, DisableBracketedPaste)?;
+                out.flush()
+            })(),
+        };
         let raw = disable_raw_mode();
         screen.and(raw).and(orig.restore(true))?;
         Ok(())
     }
 
     #[cfg(unix)]
-    pub(crate) fn resume_editor(
+    pub fn resume_after_editor(
         &mut self,
         reset_reader: fn() -> io::Result<()>,
-        terminal: &mut Terminal<LoopBackend>,
     ) -> Result<(), TuiError> {
         let orig = self
             .original_terminal
@@ -350,18 +415,39 @@ impl TerminalGuard {
         orig.restore(false)?;
         enable_raw_mode()?;
         self.active = true;
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            Hide
-        )?;
+        match self.mode {
+            ScreenMode::AltScreen => execute!(
+                io::stdout(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                EnableMouseCapture,
+                Hide
+            )?,
+            ScreenMode::InlineMain => execute!(io::stdout(), EnableBracketedPaste)?,
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn suspend_editor(
+        &mut self,
+        reset_reader: fn() -> io::Result<()>,
+    ) -> Result<(), TuiError> {
+        self.suspend_for_editor(reset_reader)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resume_editor(
+        &mut self,
+        reset_reader: fn() -> io::Result<()>,
+        terminal: &mut Terminal<LoopBackend>,
+    ) -> Result<(), TuiError> {
+        self.resume_after_editor(reset_reader)?;
         terminal.resize(terminal.size()?.into())?;
         Ok(())
     }
 
-    pub(crate) fn termination_requested(&self) -> bool {
+    pub fn termination_requested(&self) -> bool {
         #[cfg(unix)]
         {
             self.signals
@@ -374,11 +460,12 @@ impl TerminalGuard {
         }
     }
 
-    fn leave(&mut self) {
+    pub fn leave(&mut self) {
         let hook_restored = self.previous_panic_hook.is_some()
             && !PANIC_RESTORE_PENDING.swap(false, Ordering::SeqCst);
         if self.active && !hook_restored {
             restore_terminal_screen(
+                self.mode,
                 #[cfg(unix)]
                 self.original_terminal.as_deref(),
             );
@@ -589,14 +676,33 @@ pub(crate) fn run_tui_loop(
         RuntimeConfig::default(),
     );
 
+    let _subagent_guard =
+        crate::dag::SubagentShutdownGuard::new(crate::runtime::DEFAULT_SHUTDOWN_GRACE);
     let mut state = TuiState::default();
+    let mut pending_session_list: Option<
+        std::sync::mpsc::Receiver<(Vec<crate::session::SessionSummary>, String)>,
+    > = None;
     if let Ok(ag) = shared.lock() {
         state.set_active_project_metadata(ProjectTabMetadata::from_session(ag.session()));
         let _ = state.update_model_catalog(&ag);
         state.update_resource_catalog(&ag.resource_snapshot());
         reload_state_from_agent(&mut state, &ag);
         state.refresh_session_snapshot(ag.session());
-        refresh_session_list(&mut state, ag.session());
+        if let Some(dir) = ag
+            .session()
+            .path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        {
+            let cur_id = ag.session().session_id().to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok(list) = crate::session::list_sessions(&dir) {
+                    let _ = tx.send((list, cur_id));
+                }
+            });
+            pending_session_list = Some(rx);
+        }
     }
     let mut layout_persistence = TuiLayoutPersistence::discover(profile);
     if let Err(err) = layout_persistence.restore(&mut state) {
@@ -608,10 +714,12 @@ pub(crate) fn run_tui_loop(
     }
     let mut project_host =
         ProjectRuntimeHost::new(&mut state, Arc::clone(&shared)).map_err(ZenpiError::Message)?;
-    if let Err(err) = project_host.restore_shared_workspace(&mut state) {
+    if let Err(err) = project_host.restore_shared_workspace(&mut state)
+        && let Err(fallback_err) = project_host.recover_missing_workspace(&mut state, &err)
+    {
         state.push_message(
             MessageRole::Error,
-            format!("Shared project workspace could not be restored: {err}"),
+            format!("Shared project workspace could not be restored: {err} ({fallback_err})"),
         );
     }
     shared = project_host.active(&state);
@@ -685,6 +793,19 @@ pub(crate) fn run_tui_loop(
                     scheduler.request();
                 }
             }
+            if let Some(rx) = pending_session_list.as_ref() {
+                match rx.try_recv() {
+                    Ok((summaries, cur_id)) => {
+                        state.set_session_summaries(summaries, Some(&cur_id));
+                        pending_session_list = None;
+                        scheduler.request();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        pending_session_list = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
             if state.project_checkpoint_dirty()
                 && let Err(err) = project_host.sync_subtab_view(&mut state)
             {
@@ -753,7 +874,7 @@ pub(crate) fn run_tui_loop(
                 jobs.active_owner = None;
             }
 
-            let queued_proj = jobs.pending.projects.front().cloned();
+            let queued_proj = jobs.pending.front_project();
             if jobs.active_job.is_none()
                 && !queued_proj.as_deref().is_some_and(|p| {
                     jobs.new_sessions.owns(p) || project_host.remote_workers_busy(p)

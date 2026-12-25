@@ -8,7 +8,6 @@ use crate::{
     core::{Turn, TurnRole},
     tools::ToolCall,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -306,8 +305,11 @@ fn request_body_inner(
         || request
             .attachments
             .iter()
-            .filter_map(|a| a.data.as_ref())
-            .map(Vec::len)
+            .map(|a| {
+                a.data
+                    .as_ref()
+                    .map_or(a.size_bytes.unwrap_or(0) as usize, Vec::len)
+            })
             .sum::<usize>()
             > crate::backend::MAX_TOTAL_ATTACHMENT_BYTES
     {
@@ -361,15 +363,18 @@ fn request_body_inner(
                     {
                         return Err(config("unsupported Anthropic attachment type"));
                     }
-                    let source = if let Some(data) = &a.data {
-                        if data.is_empty() || data.len() > crate::backend::MAX_ATTACHMENT_BYTES {
-                            return Err(config("Anthropic image size invalid"));
-                        }
-                        json!({"type":"base64","media_type":a.input.mime_type,"data":STANDARD.encode(data)})
-                    } else if let Some(url) = &a.input.url {
+                    let source = if let Some(url) = &a.input.url {
                         json!({"type":"url","url":url})
                     } else {
-                        return Err(config("Anthropic image bytes unavailable"));
+                        let size = a
+                            .data
+                            .as_ref()
+                            .map_or(a.size_bytes.unwrap_or(0) as usize, Vec::len);
+                        if size == 0 || size > crate::backend::MAX_ATTACHMENT_BYTES {
+                            return Err(config("Anthropic image size invalid"));
+                        }
+                        let encoded = super::content::attachment_raw_base64(a)?;
+                        json!({"type":"base64","media_type":a.input.mime_type,"data":encoded})
                     };
                     blocks.push(json!({"type":"image","source":source}));
                 }
@@ -469,7 +474,13 @@ fn request_body_inner(
         body["system"] = json!(system);
     }
     if !request.tools.is_empty() {
-        body["tools"]=json!(request.tools.iter().map(|t|json!({"name":t.name,"description":t.description,"input_schema":t.input_schema})).collect::<Vec<_>>());
+        body["tools"] = json!(
+            request
+                .tools
+                .iter()
+                .map(|t| json!({"name":t.name,"description":t.description,"input_schema":super::sanitize_tool_schema(&t.input_schema)}))
+                .collect::<Vec<_>>()
+        );
     }
     if let Some(e) = effort {
         if deepseek {
@@ -508,11 +519,9 @@ fn request_body_inner(
             body["metadata"] = json!({"user_id":id});
         }
     }
-    if serde_json::to_vec(&body)
-        .map_err(|_| config("request encoding failed"))?
-        .len()
-        > 32 * 1024 * 1024
-    {
+    let mut counter = super::blob_store::ByteCountWriter::new();
+    serde_json::to_writer(&mut counter, &body).map_err(|_| config("request encoding failed"))?;
+    if counter.bytes() > 32 * 1024 * 1024 {
         return Err(config("Anthropic request exceeds bound"));
     }
     Ok(body)

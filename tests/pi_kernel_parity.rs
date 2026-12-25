@@ -247,7 +247,9 @@ fn chat_sse_rejects_done_without_finish_reason_trailing_data_and_error_events() 
         chat_sse_event(json!({"content": "hi"}), Value::Null)
     );
     let (err, events) = run_chat_sse(in_stream_err);
-    assert!(matches!(err, Err(BackendError::InvalidResponse(ref msg)) if msg.contains("boom")));
+    assert!(
+        matches!(err, Err(BackendError::StreamTransient { ref message, .. }) if message.contains("boom"))
+    );
     assert!(
         !events
             .iter()
@@ -307,7 +309,9 @@ fn anthropic_sse_enforces_message_stop_error_framing_and_malformed_tool_json() {
         ),
     );
     let (err, _) = run_anthropic_sse(error_stream);
-    assert!(matches!(err, Err(BackendError::InvalidResponse(ref msg)) if msg.contains("busy")));
+    assert!(
+        matches!(err, Err(BackendError::StreamTransient { ref message, .. }) if message.contains("busy"))
+    );
 
     // Malformed tool JSON under non-truncated tool_use fails closed.
     let bad_tool = format!(

@@ -1222,6 +1222,7 @@ fn approval_command_is_typed_and_bounded() {
             approval_id,
             decision: ApprovalDecision::Allow,
             remember: true,
+            ..
         } if approval_id == "approval-call-1"
     ));
 }

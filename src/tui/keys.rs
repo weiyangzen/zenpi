@@ -28,6 +28,7 @@ use crate::tui::trajectory::ViewerKey;
 use crate::tui::transcript::TranscriptAction;
 
 const INTERRUPT_ESCALATION_WINDOW: Duration = Duration::from_millis(1200);
+const DOUBLE_ESC_REWIND_WINDOW: Duration = Duration::from_millis(400);
 
 /// Active keyboard ownership target inside [`TuiState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +149,11 @@ fn handle_global_shortcut(
         KeyCode::Char('a' | 'A') if alt => {
             if !state.approvals.queue().is_empty() {
                 state.approval_modal_open = !state.approval_modal_open;
+                state.dismissed_request_id = if state.approval_modal_open {
+                    None
+                } else {
+                    state.approvals.current().map(|i| i.request_id.clone())
+                };
                 state.dirty = true;
             }
         }
@@ -310,7 +316,7 @@ fn handle_copy_mode_key(
                     .transcript
                     .messages()
                     .iter()
-                    .filter(|m| !query.is_empty() && m.body.contains(query.as_str()))
+                    .filter(|m| !query.is_empty() && m.msg.text.contains(query.as_str()))
                     .count();
                 InteractionMode::Copy {
                     search: Some(query.clone()),
@@ -455,6 +461,8 @@ fn handle_approval_key(state: &mut TuiState, key: KeyEvent, is_modal: bool) -> T
         ApprovalUiAction::Dismiss => {
             if is_modal {
                 state.approval_modal_open = false;
+                state.dismissed_request_id =
+                    state.approvals.current().map(|i| i.request_id.clone());
             }
             TuiAction::Redraw
         }
@@ -712,12 +720,28 @@ fn handle_chat_key(state: &mut TuiState, key: KeyEvent) -> TuiAction {
     }
     if key.code == KeyCode::Esc && !state.composer.is_searching_history() {
         if state.is_busy() {
+            state.last_esc = None;
             state.push_effect(TuiEffect::Cancel);
             return TuiAction::Interrupt;
         }
+        if state.composer.text().is_empty() {
+            let now = Instant::now();
+            if state
+                .last_esc
+                .is_some_and(|p| now.saturating_duration_since(p) <= DOUBLE_ESC_REWIND_WINDOW)
+            {
+                state.last_esc = None;
+                state.push_effect(TuiEffect::SubmitPrompt("/rewind".into()));
+                return TuiAction::Submit("/rewind".into());
+            }
+            state.last_esc = Some(now);
+            return TuiAction::None;
+        }
+        state.last_esc = None;
         let _ = state.composer.handle_key(key);
         return TuiAction::None;
     }
+    state.last_esc = None;
     if key.code == KeyCode::End
         && key.modifiers == KeyModifiers::NONE
         && state.composer.text().is_empty()
@@ -860,6 +884,17 @@ pub(crate) fn cycle_rail_mode(state: &mut TuiState) {
         RailMode::Compact => RailMode::Hidden,
     };
     state.dirty = true;
+}
+
+pub(crate) const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
+pub fn terminal_clipboard_sequence(text: &str) -> Result<String, String> {
+    use base64::Engine;
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err("Selection exceeds 64 KiB; choose a smaller block".into());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    Ok(format!("\x1b]52;c;{b64}\x07"))
 }
 
 #[cfg(test)]

@@ -187,6 +187,10 @@ pub struct StdioRequest {
     #[serde(default, alias = "approval_request_id")]
     pub approval_id: Option<String>,
     #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
     pub decision: Option<crate::approval::ApprovalDecision>,
     #[serde(default)]
     pub remember: bool,
@@ -263,6 +267,8 @@ pub enum Command {
         approval_id: String,
         decision: crate::approval::ApprovalDecision,
         remember: bool,
+        digest: Option<String>,
+        message: Option<String>,
     },
     Shutdown,
 }
@@ -350,6 +356,8 @@ impl StdioRequest {
                 // carry two intents, so any of those is refused outright.
                 if self.text.is_some()
                     || self.message.is_some()
+                    || self.note.is_some()
+                    || self.digest.is_some()
                     || self.approval_id.is_some()
                     || self.decision.is_some()
                     || !self.attachments.is_empty()
@@ -545,10 +553,27 @@ impl StdioRequest {
                 let decision = self
                     .decision
                     .ok_or(ProtocolError::MissingField { field: "decision" })?;
+                if let Some(digest) = self.digest.as_deref() {
+                    validate_identifier(digest, "digest")?;
+                }
+                let message = self.message.or(self.note);
+                if let Some(ref msg) = message {
+                    if msg.len() > MAX_TEXT_BYTES {
+                        return Err(ProtocolError::FieldTooLong {
+                            field: "message",
+                            max: MAX_TEXT_BYTES,
+                        });
+                    }
+                    if msg.contains('\0') {
+                        return Err(ProtocolError::InvalidField { field: "message" });
+                    }
+                }
                 Ok(Command::Approve {
                     approval_id,
                     decision,
                     remember: self.remember,
+                    digest: self.digest,
+                    message,
                 })
             }
             "shutdown" => Ok(Command::Shutdown),
