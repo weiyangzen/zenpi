@@ -52,3 +52,26 @@ layout.json
 # Agent worktrees (local only)
 .claude/worktrees/
 .claude/targets/
+
+# Compiled binaries and large archive bundles must never be committed under Docs/quality/
+# (host release binaries and verification bundles on GitHub Releases / CI artifacts instead).
+Docs/quality/**/*.tar.gz
+Docs/quality/**/*.tgz
+Docs/quality/**/*.gz
+Docs/quality/**/*.tar
+Docs/quality/**/*.zip
+Docs/quality/**/*.xz
+Docs/quality/**/*.bz2
+Docs/quality/**/*.zst
+Docs/quality/**/*.7z
+Docs/quality/**/*.dylib
+Docs/quality/**/*.so
+Docs/quality/**/*.dll
+Docs/quality/**/*.exe
+Docs/quality/**/*.a
+Docs/quality/**/*.o
+Docs/quality/**/zenpi-release
+Docs/quality/**/phase_probe
+Docs/quality/**/extensions/gate/plugin
+Docs/quality/**/agent-home/bin/rg
+Docs/quality/**/agent-home/bin/fd
