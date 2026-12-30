@@ -543,6 +543,7 @@ fn transport_tofu_accept_once_trust_save_mitm_and_sftp_flow() {
         pty_ids: vec!["pty-1".to_owned()],
         headless_sequences: BTreeMap::new(),
         scrollback_tail: BTreeMap::new(),
+        effective_profile: None,
         updated_ms: 1,
     };
     transport.resume_from_snapshot(&snapshot).unwrap();

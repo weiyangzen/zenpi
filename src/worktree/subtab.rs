@@ -358,6 +358,10 @@ pub struct HostSubtab {
     pub root: PathBuf,
     pub kind: SubtabKind,
     pub concurrency: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override: Option<crate::synergy::profile::PageProfileOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residency: Option<crate::synergy::profile::PageResidency>,
 }
 
 /// Immutable execution selection captured by the host before a job is queued.
@@ -520,6 +524,8 @@ impl SubtabState {
                     root: path,
                     kind: tab.kind.clone(),
                     concurrency: tab.concurrency,
+                    profile_override: None,
+                    residency: None,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -545,6 +551,9 @@ impl SubtabState {
         for (index, tab) in self.tabs.iter().enumerate() {
             validate_name(&tab.name)?;
             validate_root(&tab.root)?;
+            if let Some(profile) = &tab.profile_override {
+                profile.validate().map_err(|err| err.to_string())?;
+            }
             if !(1..=64).contains(&tab.concurrency)
                 || !ids.insert(&tab.id)
                 || !roots.insert(&tab.root)
@@ -621,6 +630,40 @@ impl SubtabState {
         next.tabs[index].concurrency = value;
         self.changed(next)
     }
+    pub fn set_profile_override(
+        &self,
+        id: &str,
+        profile_override: Option<crate::synergy::profile::PageProfileOverride>,
+    ) -> Result<Self, String> {
+        if let Some(profile) = &profile_override {
+            profile.validate().map_err(|err| err.to_string())?;
+        }
+        let index = self.index(id)?;
+        let mut next = self.clone();
+        next.tabs[index].profile_override = profile_override;
+        self.changed(next)
+    }
+    pub fn set_residency(
+        &self,
+        id: &str,
+        residency: crate::synergy::profile::PageResidency,
+    ) -> Result<Self, String> {
+        let index = self.index(id)?;
+        let mut next = self.clone();
+        next.tabs[index].residency = Some(residency);
+        self.changed(next)
+    }
+    pub fn transition_residency(
+        &self,
+        id: &str,
+        event: crate::synergy::profile::PageResidencyEvent,
+    ) -> Result<(Self, crate::synergy::profile::PageResidencyTransition), String> {
+        let index = self.index(id)?;
+        let current = self.tabs[index].residency.unwrap_or_default();
+        let transition = current.transition(event);
+        let next = self.set_residency(id, transition.to)?;
+        Ok((next, transition))
+    }
     pub fn add_directory(
         &self,
         project: &str,
@@ -649,6 +692,8 @@ impl SubtabState {
             root: root.into(),
             kind: SubtabKind::InPlace,
             concurrency: 1,
+            profile_override: None,
+            residency: None,
         });
         next.active_id = id;
         next.validate(project, base)?;
@@ -686,6 +731,8 @@ impl SubtabState {
             root: root.into(),
             kind: SubtabKind::Worktree,
             concurrency: 1,
+            profile_override: None,
+            residency: None,
         });
         next.active_id = id;
         next.validate(project, base)?;

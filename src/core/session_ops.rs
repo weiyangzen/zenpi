@@ -1326,7 +1326,7 @@ pub(super) fn restore_resource_state(
     let snapshot = loader.reload(cancelled).map_err(resource_agent_error)?;
     let mut expected = BTreeMap::<String, String>::new();
     let mut events_iter = session.events().iter();
-    let mut turns_iter = session.turns().iter();
+    let mut turns_iter = session.iter_turn_views();
     for record in session.records() {
         match record.kind.as_str() {
             "event" => {
@@ -1343,8 +1343,8 @@ pub(super) fn restore_resource_state(
             }
             "turn" => {
                 if let Some(turn) = turns_iter.next()
-                    && let Some(resource) =
-                        turn.metadata.as_ref().and_then(|meta| meta.get("resource"))
+                    && let Some(meta) = turn.metadata_cow()
+                    && let Some(resource) = meta.get("resource")
                     && resource["kind"] == "skill"
                     && let (Some(name), Some(hash)) =
                         (resource["name"].as_str(), resource["source_hash"].as_str())

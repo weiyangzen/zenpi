@@ -23,8 +23,136 @@ use thiserror::Error;
 
 use crate::{
     b3::{Handoff, HandoffRecord, RuntimeIntent, unix_ms_to_rfc3339},
-    core::Turn,
+    core::{Turn, TurnRole},
 };
+
+/// Zero-copy borrowed view over either a `PROT_READ` `.slab` turn frame or a
+/// legacy `.jsonl` in-memory [`Turn`]. Eliminates eager `Vec<Turn>` inflation
+/// across hot prompt/context/trajectory consumers (`ZPP-015` / `ZPP-016`).
+#[derive(Debug, Clone, Copy)]
+pub enum TurnView<'a> {
+    /// Zero-copy borrowed view directly inside a `PROT_READ | MAP_SHARED` `.slab` extent.
+    Slab {
+        entry: crate::slab::SpineEntryV1,
+        frame: crate::slab::TurnFrameView<'a>,
+    },
+    /// Borrowed view over a legacy `.jsonl` [`Turn`].
+    Owned(&'a Turn),
+}
+
+impl<'a> TurnView<'a> {
+    pub fn id(&self) -> &'a str {
+        match self {
+            Self::Slab { frame, .. } => frame.turn_id(),
+            Self::Owned(turn) => turn.id.as_str(),
+        }
+    }
+
+    pub fn parent_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Slab { frame, .. } => frame.parent_turn_id(),
+            Self::Owned(turn) => turn.parent_id.as_deref(),
+        }
+    }
+
+    pub fn role(&self) -> TurnRole {
+        match self {
+            Self::Slab { frame, .. } => frame.turn_role(),
+            Self::Owned(turn) => turn.role,
+        }
+    }
+
+    pub fn content(&self) -> &'a str {
+        match self {
+            Self::Slab { frame, .. } => frame.content_utf8(),
+            Self::Owned(turn) => turn.content.as_str(),
+        }
+    }
+
+    pub fn created_at_ms(&self) -> u64 {
+        match self {
+            Self::Slab { entry, .. } => entry.ts_ms(),
+            Self::Owned(turn) => turn.created_at_ms,
+        }
+    }
+
+    /// Borrow canonical JSON metadata bytes directly from the slab without parsing,
+    /// when this view is slab-backed.
+    pub fn canon_meta_json(&self) -> Option<&'a str> {
+        match self {
+            Self::Slab { frame, .. } => frame.canon_meta_json(),
+            Self::Owned(_) => None,
+        }
+    }
+
+    /// Access parsed metadata lazily (borrows for legacy `.jsonl`; parses on demand for `.slab`).
+    pub fn metadata_cow(&self) -> Option<Cow<'a, Value>> {
+        match self {
+            Self::Owned(turn) => turn.metadata.as_ref().map(Cow::Borrowed),
+            Self::Slab { frame, .. } => frame
+                .canon_meta_json()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(Cow::Owned),
+        }
+    }
+
+    /// Fast opaque provider state check without parsing metadata on slab frames.
+    pub fn has_opaque_provider_state(&self) -> bool {
+        match self {
+            Self::Slab { frame, .. } => {
+                frame.encrypted_reasoning()
+                    || frame.canon_meta_json().is_some_and(|raw| {
+                        raw.contains("\"native_history\"")
+                            || raw.contains("\"signature\"")
+                            || raw.contains("\"thinking_signature\"")
+                    })
+            }
+            Self::Owned(turn) => crate::context::has_opaque_provider_state(turn),
+        }
+    }
+
+    /// Underlying slab frame view when pre-escaped `ContentAtomV1` slices are available.
+    pub fn slab_frame(&self) -> Option<crate::slab::TurnFrameView<'a>> {
+        match self {
+            Self::Slab { frame, .. } => Some(*frame),
+            Self::Owned(_) => None,
+        }
+    }
+
+    /// Fast approximate serialized byte count (zero JSON re-serialization on slabs).
+    pub fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Slab { frame, .. } => {
+                let meta_len = frame.canon_meta_json().map_or(0, str::len) as u64;
+                (frame.content_utf8().len() as u64)
+                    .saturating_add(16)
+                    .saturating_add(meta_len)
+            }
+            Self::Owned(turn) => crate::context::estimate_single_turn_bytes(turn),
+        }
+    }
+
+    /// Materialize an owned [`Turn`] only on cold/mutation boundaries.
+    pub fn to_owned_turn(&self) -> Turn {
+        match self {
+            Self::Owned(turn) => (*turn).clone(),
+            Self::Slab { entry, frame } => frame.to_turn(entry.ts_ms()).unwrap_or_else(|_| Turn {
+                id: frame.turn_id().to_owned(),
+                parent_id: frame.parent_turn_id().map(str::to_owned),
+                role: frame.turn_role(),
+                content: frame.content_utf8().to_owned(),
+                created_at_ms: entry.ts_ms(),
+                metadata: None,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SlabBacking {
+    Writer(Box<crate::slab::LineageWriter>),
+    Reader(Box<crate::slab::LineageReader>),
+}
 
 pub const SESSION_VERSION: u32 = 1;
 pub const MAX_SESSION_RECORD_BYTES: usize = 1024 * 1024;
@@ -199,6 +327,7 @@ pub struct SessionStore {
     /// line is the journal's only defect; writable opens may quarantine it.
     torn_tail_offset: Option<u64>,
     tree: Option<crate::session_tree::SessionTree>,
+    slab: Option<SlabBacking>,
 }
 
 /// An unpublished journal is written through its exclusively created file,
@@ -539,6 +668,7 @@ impl SessionStore {
                 last_activity_ms: 0,
                 torn_tail_offset: None,
                 tree: None,
+                slab: None,
             };
             let header = store.header.clone();
             let result = store.append_json_to_file(&json!({"kind":"session", "version":header.version,
@@ -561,15 +691,168 @@ impl SessionStore {
     }
 
     /// Open or create a session at `path` and recover all valid records.
+    /// Automatically detects `SlabABI v1` directories (`branch.manifest`) vs
+    /// legacy `<path>.jsonl` session journals.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
-        Self::open_with_options(path, true, None)
+        let p = path.as_ref();
+        if is_slab_session_dir(p) {
+            return Self::open_slab(p);
+        }
+        Self::open_with_options(p, true, None)
+    }
+
+    /// Create a brand-new `SlabABI v1` WORM `PROT_READ` session directory.
+    pub fn create_slab(
+        session_dir: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
+    ) -> Result<Self, SessionError> {
+        let dir = session_dir.as_ref().to_path_buf();
+        let session_id = generate_id("session");
+        let created_at_ms = now_ms();
+        let cwd_str = cwd.as_ref().display().to_string();
+        let mut writer = crate::slab::LineageWriter::create(&dir, &session_id, created_at_ms)
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        let hdr_meta = json!({
+            "type": "session_header",
+            "version": SESSION_VERSION,
+            "session_id": session_id,
+            "created_at_ms": created_at_ms,
+            "cwd": cwd_str,
+        });
+        let _ = writer
+            .append_record(
+                crate::slab::RecordKind::TreeMeta,
+                created_at_ms,
+                &session_id,
+                None,
+                &cwd_str,
+                Some(&hdr_meta),
+            )
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        writer
+            .sync_all()
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        Ok(Self {
+            path_arc: Arc::new(dir.clone()),
+            path: dir,
+            header: SessionHeader {
+                version: SESSION_VERSION,
+                session_id,
+                created_at_ms,
+                cwd: cwd_str,
+            },
+            turns: Vec::new(),
+            handoffs: Vec::new(),
+            handoff_records: Vec::new(),
+            runtime_intents: Vec::new(),
+            events: 0,
+            event_values: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            needs_separator: false,
+            next_seq: 1,
+            observed_bytes: u64::from(writer.head_len()),
+            last_activity_ms: created_at_ms,
+            torn_tail_offset: None,
+            tree: None,
+            slab: Some(SlabBacking::Writer(Box::new(writer))),
+        })
+    }
+
+    /// Open an existing `SlabABI v1` session directory read-write (zero eager `Vec<Turn>` inflation!).
+    pub fn open_slab(session_dir: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let dir = session_dir.as_ref().to_path_buf();
+        let writer = crate::slab::LineageWriter::open(&dir)
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        let header = extract_slab_session_header_writer(&writer, &dir);
+        let next_seq = writer
+            .spine()
+            .entries()
+            .iter()
+            .map(|e| u64::from(e.seq_delta))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let observed_bytes = u64::from(writer.head_len());
+        let last_activity_ms = writer
+            .spine()
+            .entries()
+            .last()
+            .map(|e| e.ts_ms())
+            .unwrap_or(header.created_at_ms);
+        Ok(Self {
+            path_arc: Arc::new(dir.clone()),
+            path: dir,
+            header,
+            turns: Vec::new(),
+            handoffs: Vec::new(),
+            handoff_records: Vec::new(),
+            runtime_intents: Vec::new(),
+            events: 0,
+            event_values: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            needs_separator: false,
+            next_seq,
+            observed_bytes,
+            last_activity_ms,
+            torn_tail_offset: None,
+            tree: None,
+            slab: Some(SlabBacking::Writer(Box::new(writer))),
+        })
+    }
+
+    /// Open an existing `SlabABI v1` session directory read-only (`0` lingering read FDs).
+    pub fn open_slab_readonly(session_dir: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let dir = session_dir.as_ref().to_path_buf();
+        let reader = crate::slab::LineageReader::open(&dir)
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        let header = extract_slab_session_header_reader(&reader, &dir);
+        let next_seq = reader
+            .spine
+            .entries()
+            .iter()
+            .map(|e| u64::from(e.seq_delta))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let last_activity_ms = reader
+            .spine
+            .entries()
+            .last()
+            .map(|e| e.ts_ms())
+            .unwrap_or(header.created_at_ms);
+        Ok(Self {
+            path_arc: Arc::new(dir.clone()),
+            path: dir,
+            header,
+            turns: Vec::new(),
+            handoffs: Vec::new(),
+            handoff_records: Vec::new(),
+            runtime_intents: Vec::new(),
+            events: 0,
+            event_values: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            needs_separator: false,
+            next_seq,
+            observed_bytes: 0,
+            last_activity_ms,
+            torn_tail_offset: None,
+            tree: None,
+            slab: Some(SlabBacking::Reader(Box::new(reader))),
+        })
     }
 
     /// Open an existing session without creating, chmodding, or appending to
     /// it. Read-only hosts such as `session list` and `session inspect` use
     /// this path so observation cannot mutate a journal as a side effect.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, SessionError> {
-        Self::open_existing_bounded(path, MAX_SESSION_BYTES)
+        let p = path.as_ref();
+        if is_slab_session_dir(p) {
+            return Self::open_slab_readonly(p);
+        }
+        Self::open_existing_bounded(p, MAX_SESSION_BYTES)
     }
 
     pub(crate) fn open_existing_bounded(
@@ -1153,6 +1436,7 @@ impl SessionStore {
             last_activity_ms,
             torn_tail_offset,
             tree: None,
+            slab: None,
         };
         if writable && (!had_content || needs_header) {
             // A header is the only record whose absence changes the meaning of
@@ -1208,6 +1492,145 @@ impl SessionStore {
         &self.turns
     }
 
+    /// True when backed by the Non-Shrinking WORM `PROT_READ` `SlabABI v1` engine.
+    pub fn is_slab_backed(&self) -> bool {
+        self.slab.is_some()
+    }
+
+    /// Total committed turns (works identically for both `.slab` and legacy `.jsonl` sessions).
+    pub fn turn_count(&self) -> usize {
+        match &self.slab {
+            Some(SlabBacking::Writer(w)) => w
+                .spine()
+                .entries()
+                .iter()
+                .filter(|e| matches!(e.record_kind(), Ok(crate::slab::RecordKind::Turn)))
+                .count(),
+            Some(SlabBacking::Reader(r)) => r
+                .spine
+                .entries()
+                .iter()
+                .filter(|e| matches!(e.record_kind(), Ok(crate::slab::RecordKind::Turn)))
+                .count(),
+            None => self.turns.len(),
+        }
+    }
+
+    /// Zero-copy lazy iterator over all committed turns (`TurnView<'_>`), avoiding
+    /// eager `Vec<Turn>` allocation when backed by `PROT_READ` `.slab` extents.
+    pub fn iter_turn_views(&self) -> Box<dyn Iterator<Item = TurnView<'_>> + '_> {
+        match &self.slab {
+            Some(SlabBacking::Writer(w)) => Box::new(
+                w.iter_turns()
+                    .map(|(entry, frame)| TurnView::Slab { entry, frame }),
+            ),
+            Some(SlabBacking::Reader(r)) => Box::new(
+                r.iter_turns()
+                    .map(|(entry, frame)| TurnView::Slab { entry, frame }),
+            ),
+            None => Box::new(self.turns.iter().map(TurnView::Owned)),
+        }
+    }
+
+    /// Collect zero-copy `TurnView<'_>` handles (tiny stack-sized descriptors; zero content copy).
+    pub fn turn_views(&self) -> Vec<TurnView<'_>> {
+        self.iter_turn_views().collect()
+    }
+
+    /// Lookup a single turn lazily by ID without materializing the history.
+    pub fn find_turn_view(&self, turn_id: &str) -> Option<TurnView<'_>> {
+        self.iter_turn_views().find(|view| view.id() == turn_id)
+    }
+
+    /// Obtain an O(1) `Arc`-cloned `(LineageSnapshot, Arc<[SpineEntryV1]>)` for
+    /// zero-Tokio intra-process `/btw` readers (`ZPP-017`).
+    pub fn lineage_snapshot(
+        &self,
+    ) -> Option<(
+        Arc<crate::slab::LineageSnapshot>,
+        Arc<[crate::slab::SpineEntryV1]>,
+    )> {
+        match &self.slab {
+            Some(SlabBacking::Writer(w)) => Some(w.snapshot()),
+            Some(SlabBacking::Reader(r)) => {
+                Some((Arc::clone(&r.snapshot), Arc::from(r.spine.entries())))
+            }
+            None => None,
+        }
+    }
+
+    /// Reclaim clean slab pages when a page transitions to `PageResidency::Hibernated`.
+    pub fn advise_slab_cold(&self) {
+        match &self.slab {
+            Some(SlabBacking::Writer(w)) => w.advise_cold(),
+            Some(SlabBacking::Reader(r)) => r.snapshot.advise_cold(),
+            None => {}
+        }
+    }
+
+    /// Re-activate clean slab pages when a page wakes to `PageResidency::Active`.
+    pub fn advise_slab_willneed(&self) {
+        match &self.slab {
+            Some(SlabBacking::Writer(w)) => w.advise_willneed(),
+            Some(SlabBacking::Reader(r)) => r.snapshot.advise_willneed(),
+            None => {}
+        }
+    }
+
+    /// Hard-link fork a slab-backed session at `up_to_entries` (`0.25 KiB` write!).
+    pub fn fork_slab_at_leaf(
+        &self,
+        up_to_entries: Option<usize>,
+        destination_dir: impl AsRef<Path>,
+    ) -> Result<Self, SessionError> {
+        let Some(SlabBacking::Writer(w)) = &self.slab else {
+            return Err(SessionError::InvalidRecord(
+                "fork_slab_at_leaf requires a writable slab-backed session".into(),
+            ));
+        };
+        let dest = destination_dir.as_ref();
+        let child_id = generate_id("session");
+        let child_writer = w
+            .fork_to(
+                dest,
+                &child_id,
+                up_to_entries,
+                crate::slab::LinkMode::HardLinkWithExdevFallback,
+            )
+            .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+        let next_seq = child_writer
+            .spine()
+            .entries()
+            .iter()
+            .map(|e| u64::from(e.seq_delta))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let observed_bytes = u64::from(child_writer.head_len());
+        let mut header = self.header.clone();
+        header.session_id = child_id;
+        Ok(Self {
+            path_arc: Arc::new(dest.to_path_buf()),
+            path: dest.to_path_buf(),
+            header,
+            turns: Vec::new(),
+            handoffs: Vec::new(),
+            handoff_records: Vec::new(),
+            runtime_intents: Vec::new(),
+            events: 0,
+            event_values: Vec::new(),
+            records: Vec::new(),
+            warnings: Vec::new(),
+            needs_separator: false,
+            next_seq,
+            observed_bytes,
+            last_activity_ms: now_ms(),
+            torn_tail_offset: None,
+            tree: None,
+            slab: Some(SlabBacking::Writer(Box::new(child_writer))),
+        })
+    }
+
     pub fn handoffs(&self) -> &[Handoff] {
         &self.handoffs
     }
@@ -1222,7 +1645,7 @@ impl SessionStore {
             session_id: self.header.session_id.clone(),
             name: self.session_name().map(str::to_owned),
             created_at_ms: self.header.created_at_ms,
-            turn_count: self.turns.len(),
+            turn_count: self.turn_count(),
             handoff_count: self.handoffs.len() + self.handoff_records.len(),
             handoff_record_count: self.handoff_records.len(),
             runtime_intent_count: self.runtime_intents.len(),
@@ -1237,6 +1660,43 @@ impl SessionStore {
     pub fn append_turn(&mut self, turn: Turn) -> Result<(), SessionError> {
         turn.validate()
             .map_err(|error| SessionError::InvalidRecord(error.to_string()))?;
+        if let Some(SlabBacking::Writer(writer)) = &mut self.slab {
+            if let Some(existing) = writer
+                .iter_turns()
+                .find(|(_, frame)| frame.turn_id() == turn.id)
+            {
+                let existing_turn = existing
+                    .1
+                    .to_turn(existing.0.ts_ms())
+                    .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+                if existing_turn.content == turn.content && existing_turn.role == turn.role {
+                    return Ok(());
+                }
+                return Err(SessionError::InvalidRecord(
+                    "turn ID conflicts with its durable content".into(),
+                ));
+            }
+            let parent_node = turn.parent_id.as_deref().and_then(|pid| {
+                writer
+                    .iter_turns()
+                    .find(|(_, f)| f.turn_id() == pid)
+                    .map(|(e, _)| e.node_id)
+            });
+            writer
+                .append_turn(&turn, parent_node)
+                .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.observed_bytes = u64::from(writer.head_len());
+            self.last_activity_ms = turn.created_at_ms;
+            #[cfg(feature = "remote")]
+            crate::remote::wakeup::notify(self.session_id());
+            return Ok(());
+        }
+        if self.slab.is_some() {
+            return Err(SessionError::InvalidRecord(
+                "cannot append to read-only slab session".into(),
+            ));
+        }
         if let Some(existing) = self.turns.iter().find(|existing| existing.id == turn.id) {
             if existing == &turn {
                 return Ok(());
@@ -1461,6 +1921,34 @@ impl SessionStore {
         destination: impl AsRef<Path>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, SessionError> {
+        if let Some(SlabBacking::Writer(writer)) = &self.slab {
+            if cancelled() {
+                return Err(SessionError::InvalidRecord("tree fork cancelled".into()));
+            }
+            let dest = destination.as_ref();
+            if dest.exists() {
+                return Err(SessionError::InvalidRecord(
+                    "fork destination already exists".into(),
+                ));
+            }
+            let up_to = match leaf {
+                Some(leaf_turn_id) => writer
+                    .iter_turns()
+                    .enumerate()
+                    .find(|(_, (_, f))| f.turn_id() == leaf_turn_id)
+                    .map(|(_, (e, _))| {
+                        writer
+                            .spine()
+                            .entries()
+                            .iter()
+                            .position(|s| s.node_id == e.node_id)
+                            .map(|idx| idx + 1)
+                            .unwrap_or(writer.spine().len())
+                    }),
+                None => None,
+            };
+            return self.fork_slab_at_leaf(up_to, dest);
+        }
         require_clean_session(self)?;
         let tree = self.tree_snapshot(cancelled)?;
         let ancestry = tree.ancestry(leaf, cancelled)?;
@@ -1604,6 +2092,26 @@ impl SessionStore {
     }
 
     fn append_owned_event(&mut self, event: Value) -> Result<(), SessionError> {
+        if let Some(SlabBacking::Writer(writer)) = &mut self.slab {
+            let event_type = event["type"].as_str().unwrap_or("event");
+            writer
+                .append_record(
+                    crate::slab::RecordKind::Event,
+                    now_ms(),
+                    event_type,
+                    None,
+                    "",
+                    Some(&event),
+                )
+                .map_err(|e| SessionError::InvalidRecord(e.to_string()))?;
+            self.event_values.push(event);
+            self.events += 1;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.observed_bytes = u64::from(writer.head_len());
+            #[cfg(feature = "remote")]
+            crate::remote::wakeup::notify(self.session_id());
+            return Ok(());
+        }
         self.append_json(&json!({ "kind": "event", "event": &event }))?;
         self.event_values.push(event);
         self.events += 1;
@@ -2447,6 +2955,77 @@ pub(crate) fn reconnect_path(session: &Path) -> PathBuf {
     let mut path = session.as_os_str().to_owned();
     path.push(".reconnect");
     PathBuf::from(path)
+}
+
+fn is_slab_session_dir(path: &Path) -> bool {
+    path.is_dir() && path.join(crate::slab::BRANCH_MANIFEST_FILE).is_file()
+}
+
+fn extract_slab_session_header_writer(
+    writer: &crate::slab::LineageWriter,
+    dir: &Path,
+) -> SessionHeader {
+    for entry in writer.spine().entries() {
+        if matches!(entry.record_kind(), Ok(crate::slab::RecordKind::TreeMeta))
+            && let Ok(frame) = writer.frame_view(entry)
+            && let Some(raw) = frame.canon_meta_json()
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+            && v["type"] == "session_header"
+        {
+            return SessionHeader {
+                version: v["version"].as_u64().unwrap_or(u64::from(SESSION_VERSION)) as u32,
+                session_id: frame.turn_id().to_owned(),
+                created_at_ms: v["created_at_ms"].as_u64().unwrap_or(entry.ts_ms()),
+                cwd: v["cwd"]
+                    .as_str()
+                    .unwrap_or_else(|| frame.content_utf8())
+                    .to_owned(),
+            };
+        }
+    }
+    SessionHeader {
+        version: SESSION_VERSION,
+        session_id: dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("slab-session")
+            .to_owned(),
+        created_at_ms: now_ms(),
+        cwd: dir.display().to_string(),
+    }
+}
+
+fn extract_slab_session_header_reader(
+    reader: &crate::slab::LineageReader,
+    dir: &Path,
+) -> SessionHeader {
+    for (entry, frame) in reader.iter_frames() {
+        if matches!(entry.record_kind(), Ok(crate::slab::RecordKind::TreeMeta))
+            && let Some(raw) = frame.canon_meta_json()
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+            && v["type"] == "session_header"
+        {
+            return SessionHeader {
+                version: v["version"].as_u64().unwrap_or(u64::from(SESSION_VERSION)) as u32,
+                session_id: frame.turn_id().to_owned(),
+                created_at_ms: v["created_at_ms"].as_u64().unwrap_or(entry.ts_ms()),
+                cwd: v["cwd"]
+                    .as_str()
+                    .unwrap_or_else(|| frame.content_utf8())
+                    .to_owned(),
+            };
+        }
+    }
+    SessionHeader {
+        version: SESSION_VERSION,
+        session_id: dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("slab-session")
+            .to_owned(),
+        created_at_ms: reader.spine_header.created_at_ms,
+        cwd: dir.display().to_string(),
+    }
 }
 
 fn guard_transport_writer(path: &Path) -> Result<Option<File>, SessionError> {

@@ -1,6 +1,6 @@
 //! Authoritative workspace, project tab, and worktree/subtab data model (`ZPT-013`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,8 @@ use crate::approval::ApprovalMode;
 use crate::project_workspace::ProjectWorkspace;
 use crate::session::SessionStore;
 use crate::synergy::bento::{LayoutModel, TabId};
+use crate::synergy::btw_contract::BtwStatus;
+use crate::synergy::profile::{GlobalProfileDefaults, HibernatablePageBuffers, ProjectTabProfile};
 use crate::synergy::{ConnectionPhase, RemoteHostSummary};
 use crate::tui::chrome::{ChromePage, ChromePageKind, ChromeWorkspace};
 use crate::tui::rail::{RailMachine, RailMachineHealth, RailWorkspace};
@@ -186,6 +188,18 @@ impl Default for ProjectSavedDraft {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiBtwPaneState {
+    pub request_id: String,
+    pub question: String,
+    pub status: BtwStatus,
+    pub answer: String,
+    pub error: Option<String>,
+    pub shared_prefix_extents: usize,
+    pub shared_prefix_bytes: usize,
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspaceStore {
     pub project_workspace: Option<ProjectWorkspace>,
@@ -198,6 +212,13 @@ pub(crate) struct WorkspaceStore {
     pub git_cache: Option<(PathBuf, Option<(String, bool)>)>,
     pub checkpoint_dirty: bool,
     pub checkpoint_error: Option<String>,
+    pub global_profile: GlobalProfileDefaults,
+    pub tab_profiles: BTreeMap<String, ProjectTabProfile>,
+    pub named_profiles: BTreeMap<String, ProjectTabProfile>,
+    pub page_buffers: BTreeMap<(String, String), HibernatablePageBuffers>,
+    pub active_btw: BTreeMap<(String, String), TuiBtwPaneState>,
+    pub last_btw_answer: Option<String>,
+    pub confirmed_pages: BTreeSet<(String, String)>,
 }
 impl Default for WorkspaceStore {
     fn default() -> Self {
@@ -214,6 +235,13 @@ impl Default for WorkspaceStore {
             git_cache: None,
             checkpoint_dirty: false,
             checkpoint_error: None,
+            global_profile: GlobalProfileDefaults::default(),
+            tab_profiles: BTreeMap::new(),
+            named_profiles: BTreeMap::new(),
+            page_buffers: BTreeMap::new(),
+            active_btw: BTreeMap::new(),
+            last_btw_answer: None,
+            confirmed_pages: BTreeSet::new(),
         }
     }
 }
@@ -324,6 +352,8 @@ impl WorkspaceStore {
                     root,
                     kind: SubtabKind::Main,
                     concurrency: 1,
+                    profile_override: None,
+                    residency: None,
                 }],
                 active_id: "main".into(),
             });

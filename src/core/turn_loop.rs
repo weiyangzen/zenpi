@@ -703,20 +703,20 @@ impl Agent {
         let extension_input = if let Some(runtime) = &self.extensions {
             let turn = self
                 .session
-                .turns()
-                .iter()
-                .find(|turn| turn.id == turn_id)
+                .find_turn_view(turn_id)
                 .ok_or(AgentError::NoActiveTurn)?;
-            let input = if turn.metadata.as_ref().is_some_and(|m| {
+            let meta = turn.metadata_cow();
+            let input = if meta.as_deref().is_some_and(|m| {
                 matches!(m["resource"]["kind"].as_str(), Some("template" | "skill"))
             }) {
                 self.active_resource_inputs
                     .get(turn_id)
-                    .unwrap_or(&turn.content)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| turn.content())
             } else {
-                &turn.content
+                turn.content()
             };
-            let input = input.clone();
+            let input = input.to_owned();
             let pump = crate::input_queue::InputPump::new(
                 &mut self.session,
                 self.input_port.clone(),
@@ -830,12 +830,12 @@ impl Agent {
                 // rebuild turn values, so look it up by id.
                 let provenance: BTreeMap<String, Value> = self
                     .session
-                    .turns()
-                    .iter()
+                    .iter_turn_views()
                     .filter_map(|turn| {
-                        let resource = &turn.metadata.as_ref()?["resource"];
+                        let meta = turn.metadata_cow()?;
+                        let resource = &meta["resource"];
                         (resource["kind"] == "template" || resource["kind"] == "skill")
-                            .then(|| (turn.id.clone(), resource.clone()))
+                            .then(|| (turn.id().to_owned(), resource.clone()))
                     })
                     .collect();
                 for turn in &mut prepared.turns {
@@ -1111,7 +1111,7 @@ impl Agent {
                 ));
             }
             let mut calls = completion.tool_calls;
-            validate_provider_calls(&calls, self.session.turns(), turn_id)?;
+            validate_provider_calls(&calls, self.session.iter_turn_views(), turn_id)?;
             // Oversized calls fail on their own with an error result; their
             // arguments are not persisted so the journal record stays bounded.
             let over_budget = over_budget_calls(&calls);

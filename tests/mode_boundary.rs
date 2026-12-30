@@ -49,3 +49,100 @@ fn solo_mode_fails_closed_without_tty_before_session_creation() {
         "non-TTY --solo must fail BEFORE creating any session journal"
     );
 }
+
+#[test]
+fn platform_and_sibling_leaf_rust_import_boundaries_hold() {
+    use std::path::{Path, PathBuf};
+
+    fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    let allowlist = ["src/core/cli.rs"];
+
+    for rel in [
+        "src/synergy",
+        "src/slab",
+        "src/core",
+        "src/worktree",
+        "src/protocols",
+    ] {
+        let mut files = Vec::new();
+        walk_rs(&root.join(rel), &mut files);
+        for rs in files {
+            let rel_path = rs
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allowlist.contains(&rel_path.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&rs).unwrap();
+            for (idx, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("crate::tui")
+                    || code.contains("zenpi::tui")
+                    || code.contains("crate::ssh")
+                    || code.contains("zenpi::ssh")
+                {
+                    violations.push(format!("{rel_path}:{}: {code}", idx + 1));
+                }
+            }
+        }
+    }
+    for rel in ["src/session.rs", "src/session_tree.rs"] {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("crate::tui")
+                || code.contains("zenpi::tui")
+                || code.contains("crate::ssh")
+                || code.contains("zenpi::ssh")
+            {
+                violations.push(format!("{rel}:{}: {code}", idx + 1));
+            }
+        }
+    }
+    let mut tui_files = Vec::new();
+    walk_rs(&root.join("src/tui"), &mut tui_files);
+    for rs in tui_files {
+        let rel_path = rs.strip_prefix(root).unwrap().to_string_lossy();
+        let text = std::fs::read_to_string(&rs).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("crate::ssh") || code.contains("zenpi::ssh") {
+                violations.push(format!("tui->ssh {rel_path}:{}: {code}", idx + 1));
+            }
+        }
+    }
+    let mut ssh_files = Vec::new();
+    walk_rs(&root.join("src/ssh"), &mut ssh_files);
+    for rs in ssh_files {
+        let rel_path = rs.strip_prefix(root).unwrap().to_string_lossy();
+        let text = std::fs::read_to_string(&rs).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("crate::tui") || code.contains("zenpi::tui") {
+                violations.push(format!("ssh->tui {rel_path}:{}: {code}", idx + 1));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Rust import boundary violations found:\n{}",
+        violations.join("\n")
+    );
+}

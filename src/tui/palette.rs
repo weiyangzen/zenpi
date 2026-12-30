@@ -33,6 +33,7 @@ pub enum PaletteMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PaletteItemKind {
     Command,
+    Profile,
     Skill,
     Template,
     File,
@@ -42,12 +43,48 @@ impl PaletteItemKind {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Command => "cmd",
+            Self::Profile => "prof",
             Self::Skill => "skill",
             Self::Template => "tmpl",
             Self::File => "file",
         }
     }
 }
+
+/// Named L1/L2 profile entry exposed by the fuzzy palette switcher (`ZPT-014`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteProfileEntry {
+    pub name: String,
+    pub detail: String,
+}
+
+const V6_PALETTE_SPECS: &[(&str, &str, &str)] = &[
+    (
+        "profile tab",
+        "/profile tab ",
+        "switch L1 tab profile (accent, model, approval)",
+    ),
+    (
+        "profile page",
+        "/profile page ",
+        "override or inherit L2 page profile",
+    ),
+    (
+        "profile page inherit",
+        "/profile page inherit",
+        "clear L2 page override and inherit L1 tab profile",
+    ),
+    (
+        "btw",
+        "/btw ",
+        "ephemeral read-only side question (zero file copy)",
+    ),
+    (
+        "copy btw",
+        "/copy btw",
+        "copy latest /btw answer to clipboard",
+    ),
+];
 
 /// Dynamic skill or prompt template registered for slash completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +119,7 @@ pub struct PaletteState {
     mode: PaletteMode,
     query: String,
     resources: Vec<PaletteResourceEntry>,
+    profiles: Vec<PaletteProfileEntry>,
     workspace_files: Vec<String>,
     items: Vec<PaletteItem>,
     selected: usize,
@@ -96,6 +134,7 @@ impl Default for PaletteState {
             mode: PaletteMode::Slash,
             query: String::new(),
             resources: Vec::new(),
+            profiles: Vec::new(),
             workspace_files: Vec::new(),
             items: Vec::new(),
             selected: 0,
@@ -156,6 +195,14 @@ impl PaletteState {
 
     pub fn set_resources(&mut self, resources: Vec<PaletteResourceEntry>) {
         self.resources = resources;
+        if self.open && self.mode == PaletteMode::Slash {
+            self.rebuild_items();
+        }
+    }
+
+    /// Populate named L1/L2 profile switcher candidates for fuzzy `/profile` lookup.
+    pub fn set_profiles(&mut self, profiles: Vec<PaletteProfileEntry>) {
+        self.profiles = profiles;
         if self.open && self.mode == PaletteMode::Slash {
             self.rebuild_items();
         }
@@ -395,6 +442,44 @@ impl PaletteState {
                                 detail: spec.summary.to_owned(),
                             },
                         ));
+                    }
+                }
+                for &(name, insert, summary) in V6_PALETTE_SPECS {
+                    let head = name.split_whitespace().next().unwrap_or(name);
+                    if is_retired(head) {
+                        continue;
+                    }
+                    if let Some(rank) = match_rank(&q, name, summary) {
+                        scored.push((
+                            rank,
+                            PaletteItem {
+                                kind: PaletteItemKind::Command,
+                                label: format!("/{name}"),
+                                insert_text: insert.to_owned(),
+                                detail: summary.to_owned(),
+                            },
+                        ));
+                    }
+                }
+                for prof in &self.profiles {
+                    for (scope, prefix) in [("tab", "profile tab"), ("page", "profile page")] {
+                        let key = format!("{prefix} {}", prof.name);
+                        let det = if prof.detail.is_empty() {
+                            format!("switch {scope} profile to {}", prof.name)
+                        } else {
+                            prof.detail.clone()
+                        };
+                        if let Some(rank) = match_rank(&q, &key, &det) {
+                            scored.push((
+                                rank,
+                                PaletteItem {
+                                    kind: PaletteItemKind::Profile,
+                                    label: format!("/{key}"),
+                                    insert_text: format!("/{key}"),
+                                    detail: det,
+                                },
+                            ));
+                        }
                     }
                 }
                 for res in &self.resources {

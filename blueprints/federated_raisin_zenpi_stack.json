@@ -1,0 +1,176 @@
+{
+  "schema_version": "b3ehive-federated-stack/v1",
+  "federation_id": "zenpi-v6-raisin-shared-memory",
+  "created_at": "2026-12-29",
+  "carbon_grill_receipt": "Docs/learn/v6-carbon-grill/V6_CARBON_GRILL_RECEIPT.md",
+  "frozen_rubric": {
+    "axes": "verify/rubrics/v6_axes.json",
+    "rubric": "verify/rubrics/v6_rubric.json",
+    "scoring": "well-v1",
+    "target_score": 94.0,
+    "criteria_count": 21,
+    "veto_count": 17,
+    "rubric_sha256": "bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452"
+  },
+  "master_stack": {
+    "repo_id": "zenpi",
+    "repo_path": ".",
+    "branch": "main",
+    "stack_manifest": "blueprints/blueprint_stack.json",
+    "master_blueprint": "blueprints/00_Zenpi_Master_Blueprint.md",
+    "master_entry_item": "zpm#ZPM-011",
+    "spec": "blueprints/ZENPI_V6_MEMORY_PROFILE_RAISIN_SPEC.md",
+    "items": [
+      "zpm#ZPM-011",
+      "zpp#ZPP-014",
+      "zpp#ZPP-015",
+      "zpp#ZPP-016",
+      "zpp#ZPP-017",
+      "zpo#ZPO-006",
+      "zpt#ZPT-014",
+      "zpm#ZPM-012"
+    ]
+  },
+  "child_stacks": [
+    {
+      "repo_id": "raisin",
+      "repo_path": "../raisin",
+      "branch": "zenpi",
+      "stack_manifest": "blueprint_stack.json",
+      "child_master_blueprint": "docs/00_Master_Blueprint.md",
+      "child_master_item": "top#M-022",
+      "spec": "docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md",
+      "items": [
+        "top#M-022",
+        "plt#PLT-022",
+        "x86#X86-022",
+        "ver#VER-022",
+        "top#M-023",
+        "plt#PLT-023",
+        "plt#PLT-024",
+        "x86#X86-023",
+        "ver#VER-023",
+        "top#M-024",
+        "plt#PLT-025",
+        "plt#PLT-026",
+        "x86#X86-024",
+        "ver#VER-024",
+        "top#M-025",
+        "top#M-026",
+        "plt#PLT-027",
+        "arm#ARM-001",
+        "arm#ARM-002",
+        "arm#ARM-003",
+        "ver#VER-025",
+        "top#M-027"
+      ]
+    }
+  ],
+  "shared_contracts": [
+    {
+      "name": "SlabABI_v1_ZeroPad_32B_Spine",
+      "zenpi_owner": "zpp#ZPP-015",
+      "raisin_owner": "plt#PLT-024",
+      "invariants": [
+        "64B SlabHeaderV1 + 64B TurnFrameHeaderV1 (all 8 RecordKinds + RelSpan32 + 16B ContentAtomV1) + exact 32B zero-padding LE SpineEntryV1 + 256B BranchManifestV1",
+        "Strict Non-Shrinking WORM Inode Law: 0 ftruncate on live slabs, 0 flock-close SIGBUS race on macOS/Linux, 0 SYS_mseal on dynamic VMAs",
+        "Atomic cross-process commit: pwrite(frame) advances st_size BEFORE pwrite(32B SpineEntryV1); Arc<MmapSegment> dynamic growth remap"
+      ]
+    },
+    {
+      "name": "Catalog_ROSlab_And_SPKI_Pins_v1",
+      "zenpi_owner": "zpp#ZPP-017",
+      "raisin_owner": "plt#PLT-024",
+      "invariants": [
+        "Static ModelRegistry/prompts stay in kernel-shared binary .rodata; lazy catalog.roslab stores ONLY dynamic user config/skills + pre-extracted provider SPKI SHA-256 pins",
+        "Zero plaintext credentials; 0600 permissions; O_NOFOLLOW verified; 0 idle VmRSS tax on G-LOAD(2000)"
+      ]
+    },
+    {
+      "name": "Lean4_SlabAbi_Profile_Lineage_Oracle_v1",
+      "zenpi_owner": "zpm#ZPM-011",
+      "raisin_owner": "top#M-022",
+      "invariants": [
+        "Read-only formal/Specs/Contracts/V20_22Contracts.lean and V24Arm64Contracts.lean frozen outside VER-022..025 owned_paths",
+        "Single executable Lean 4 spec + shared verify/conformance/slab_abi_v1.tsv certifies Rust zenpi, x86-64 raisin, and ARM64 raisin decoders, ProfileCascadeV1 non-escalation, and LineageGcV1 depth-8 hard-link GC",
+        "Both repos certified via verify_lean.py self-check (leanchecker + #print axioms on 10 B3ELean theorems) + verify_lean.py stack + external leanchecker on formal/Proofs (0 --skip-lean)"
+      ]
+    },
+    {
+      "name": "RaisinSlabKernel_C_ABI_FFI_v1",
+      "zenpi_owner": "zpm#ZPM-012",
+      "raisin_owner": "x86#X86-023",
+      "invariants": [
+        "PIE ET_REL raisin_slab_kernel.o (Linux x86-64 & Linux aarch64) + Mach-O MH_OBJECT raisin_slab_kernel_arm64.o (macOS Apple Silicon) + --emit header raisin_slab_kernel.h (<= 6 GPRs per @export)",
+        "Clean zero-warning pure-Rust fallback on unsupported targets (e.g., Windows)",
+        "0-byte differential equivalence across 10,000+ valid and corrupt-tail frames"
+      ]
+    },
+    {
+      "name": "Arm64_MikroTik_128MB_Flash_And_MachO_v1",
+      "zenpi_owner": "zpm#ZPM-012",
+      "raisin_owner": "arm#ARM-002",
+      "invariants": [
+        "Freestanding static Linux aarch64 raisin-pi <= 256 KiB (target <= 192 KiB, >= 18x smaller than 4.5 MB Rust on 128 MB MikroTik flash), attach client <= 64 KiB, FROM scratch RouterOS container tar <= 512 KiB (< 0.4% of 128 MB flash)",
+        "ARMv8.0-A baseline LL/SC ldaxr/stlxr atomics + runtime AT_HWCAP & AT_PAGESZ (4K/16K/64K) dispatch with 0-SIGILL scalar fallback on Cortex-A53/A72",
+        "Apple Silicon arm64 Mach-O MH_OBJECT (0 x18 clobber, 0 Linux svc #0) natively linked into macOS zenpi via ARM-003"
+      ]
+    }
+  ],
+  "execution_waves": [
+    {
+      "wave": "Wave-0-Canon-And-Contracts-Freeze",
+      "can_run_in_parallel": true,
+      "zenpi_items": [
+        "zpm#ZPM-011"
+      ],
+      "raisin_items": [
+        "top#M-022"
+      ]
+    },
+    {
+      "wave": "Wave-1-Concurrent-Stage1-Rust-Extreme-And-Raisin-W21-W22",
+      "can_run_in_parallel": true,
+      "zenpi_items": [
+        "zpp#ZPP-014",
+        "zpp#ZPP-015",
+        "zpp#ZPP-016",
+        "zpp#ZPP-017",
+        "zpo#ZPO-006",
+        "zpt#ZPT-014"
+      ],
+      "raisin_items": [
+        "plt#PLT-022",
+        "x86#X86-022",
+        "ver#VER-022",
+        "top#M-023",
+        "plt#PLT-023",
+        "plt#PLT-024",
+        "x86#X86-023",
+        "ver#VER-023",
+        "top#M-024"
+      ]
+    },
+    {
+      "wave": "Wave-2-Raisin-Pi-Zygote-And-Arm64-MikroTik-MachO",
+      "can_run_in_parallel": true,
+      "zenpi_items": [
+        "zpm#ZPM-012"
+      ],
+      "raisin_items": [
+        "plt#PLT-025",
+        "plt#PLT-026",
+        "x86#X86-024",
+        "ver#VER-024",
+        "top#M-025",
+        "top#M-026",
+        "plt#PLT-027",
+        "arm#ARM-001",
+        "arm#ARM-002",
+        "arm#ARM-003",
+        "ver#VER-025",
+        "top#M-027"
+      ]
+    }
+  ]
+}

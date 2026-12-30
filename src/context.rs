@@ -35,34 +35,56 @@ pub struct PreparedContext {
     pub estimate: TokenEstimate,
 }
 
+pub(crate) fn estimate_single_turn_bytes(turn: &Turn) -> u64 {
+    let metadata = turn.metadata.as_ref().map_or(0, |value| {
+        let size = |value: &serde_json::Value| {
+            serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64)
+        };
+        // The trajectory request record is local bookkeeping that is never
+        // sent to a provider, so it must not move compaction thresholds.
+        match value.get(crate::trajectory::REQUEST_METADATA_KEY) {
+            Some(_) if value.as_object().is_some_and(|map| map.len() == 1) => 0,
+            Some(request) => {
+                let key = crate::trajectory::REQUEST_METADATA_KEY.len() as u64;
+                // `"request":` plus the separating comma.
+                let bookkeeping = size(request).saturating_add(key + 4);
+                size(value).saturating_sub(bookkeeping)
+            }
+            None => size(value),
+        }
+    });
+    (turn.content.len() as u64)
+        .saturating_add(16)
+        .saturating_add(metadata)
+}
+
 pub fn estimate_tokens(turns: &[Turn]) -> TokenEstimate {
     let bytes = turns.iter().fold(0_u64, |total, turn| {
-        let metadata = turn.metadata.as_ref().map_or(0, |value| {
-            let size = |value: &serde_json::Value| {
-                serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64)
-            };
-            // The trajectory request record is local bookkeeping that is never
-            // sent to a provider, so it must not move compaction thresholds.
-            match value.get(crate::trajectory::REQUEST_METADATA_KEY) {
-                Some(_) if value.as_object().is_some_and(|map| map.len() == 1) => 0,
-                Some(request) => {
-                    let key = crate::trajectory::REQUEST_METADATA_KEY.len() as u64;
-                    // `"request":` plus the separating comma.
-                    let bookkeeping = size(request).saturating_add(key + 4);
-                    size(value).saturating_sub(bookkeeping)
-                }
-                None => size(value),
-            }
-        });
-        total
-            .saturating_add(turn.content.len() as u64)
-            .saturating_add(16)
-            .saturating_add(metadata)
+        total.saturating_add(estimate_single_turn_bytes(turn))
     });
     TokenEstimate {
         input_tokens: bytes.div_ceil(4),
         approximate: true,
     }
+}
+
+/// Lazy zero-copy token estimation over [`crate::session::TurnView`] (`ZPP-016`):
+/// avoids materializing `Vec<Turn>` or re-serializing slab metadata JSON.
+pub fn estimate_tokens_from_views<'a>(
+    views: impl IntoIterator<Item = crate::session::TurnView<'a>>,
+) -> TokenEstimate {
+    let bytes = views.into_iter().fold(0_u64, |total, view| {
+        total.saturating_add(view.estimated_bytes())
+    });
+    TokenEstimate {
+        input_tokens: bytes.div_ceil(4),
+        approximate: true,
+    }
+}
+
+/// Zero-copy opaque provider state check over [`crate::session::TurnView`].
+pub fn has_opaque_provider_state_view(view: &crate::session::TurnView<'_>) -> bool {
+    view.has_opaque_provider_state()
 }
 
 /// Opaque protocol state must remain byte-for-byte available to its adapter.

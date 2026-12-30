@@ -181,6 +181,18 @@ Completely transform `zenpi`'s TUI visual craft and layout expressiveness to mat
   - capability: [antislop-theme-render, v5-occam-teardown, herdr-adaptive-tui]
   - canon: [C-ZPI-V5-REFACTOR-SPEC, C-V5-CARBON-GRILL]
 
+- [x] [ZPT-014] TUI L1 Tab & L2 Page Profile Chrome (`V182`-Aligned), 3-State Hibernation Indicator, Profile Switcher & Zero-Tokio `/btw` UX (`src/tui/{chrome,workspace,palette,slash,solo/}.rs`, `tests/tui_v6_profiles_btw.rs`): render Zenterm-parity L1 Tab accent + compact profile pill (`codex·xhigh`) and L2 Page strip showing inherited vs overridden profile badge (`⚡flash`) and calm `◌` (`Hibernated`) / `●` (`BusyBackground`) residency indicators (strict `K0 = 0%` anti-slop discipline, zero floating canvas top-right occlusion per `zenterm` `V182` `Q3`); add `/profile tab <name>` and `/profile page <name|inherit>` slash commands + fuzzy palette switcher triggering live `EffectiveProfile` & 3-state `PageResidency` transitions on Tab/Page switch (never dropping active streams, approvals, or pinned `/btw` state!); wire zero-Tokio `/btw <question>` into `--solo` (compact inline side-question card with `Esc` instant cancel & `/copy btw`) and `--mode tui` (instant side-pane Bento split over parent `Arc<LineageSnapshot>`, zero file copy); lock visual golden, 50-hibernated-page dirty RAM (`<= 128 KiB`, `< 2 ms` wake), and interaction tests in `tests/tui_v6_profiles_btw.rs`
+  - layer: L8
+  - depends_on: [zpm#ZPM-011, zpp#ZPP-014, zpp#ZPP-017, ZPT-013]
+  - owned_paths: src/tui/chrome.rs, src/tui/workspace.rs, src/tui/palette.rs, src/tui/slash.rs, src/tui/solo/, tests/tui_v6_profiles_btw.rs, verify/gates/gate_zpt_v6_profiles_btw.sh
+  - oracle: verify/gates/gate_zpt_v6_profiles_btw.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 980
+  - estimate_basis: chrome.rs/workspace.rs L1/L2 profile badges & 3-state PageResidency wiring (~330) + palette.rs/slash.rs /profile & /btw routing (~240) + tui/solo/ inline /btw card (~190) + tests/tui_v6_profiles_btw.rs & gate (~220)
+  - capability: [tab-page-layered-profiles, two-tier-btw-roslab, antislop-theme-render]
+  - canon: [C-ZPI-V6-MEM-PROFILE-SPEC, C-V6-CARBON-GRILL]
+
 ## Decisions
 
 - DECIDE extract_new_tui_modules_under_src_tui_dir=true because `src/tui.rs` is already `24,312` LOC; building `theme.rs`, `chrome.rs`, `bento.rs`, and `dashboard.rs` as focused submodules under `src/tui/` keeps every item well under empirical LOC budgets and allows `ZPT-002` (Dual BentoBox) and `ZPT-003` (Dashboard + DAG) to execute in parallel after `ZPT-001`.

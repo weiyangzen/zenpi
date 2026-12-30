@@ -241,6 +241,7 @@ fn sample_recovery() -> SessionRecoverySnapshot {
         pty_ids: vec!["pty-1".into(), "pty-2".into()],
         headless_sequences: Default::default(),
         scrollback_tail: Default::default(),
+        effective_profile: None,
         updated_ms: 1_735_000_000_000,
     }
 }

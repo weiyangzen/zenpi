@@ -437,15 +437,16 @@ pub(super) fn execute_headless_slash(
                 });
             };
             let limit = limit.unwrap_or(20).clamp(1, 128);
-            let turns = agent.history();
-            let start = turns.len().saturating_sub(limit);
-            let entries = turns[start..]
-                .iter()
+            let total = agent.history_len();
+            let start = total.saturating_sub(limit);
+            let entries = agent
+                .iter_history_views()
+                .skip(start)
                 .map(|turn| {
                     json!({
-                        "id": turn.id,
-                        "role": turn.role,
-                        "content": bound_slash_text(&turn.content, 4096),
+                        "id": turn.id(),
+                        "role": turn.role(),
+                        "content": bound_slash_text(turn.content(), 4096),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -496,13 +497,17 @@ pub(super) fn execute_headless_slash(
                     message: "trajectory is temporarily unavailable while the agent is busy".into(),
                 });
             };
-            let history = agent
-                .selected_history()
-                .map_err(|error| SlashDispatchError {
-                    code: "session_error",
-                    message: error.to_string(),
-                })?;
-            let trajectory = crate::trajectory::Trajectory::from_turns(&history, None);
+            let trajectory = if agent.session().is_slab_backed() {
+                crate::trajectory::Trajectory::from_turn_views(agent.iter_history_views(), None)
+            } else {
+                let history = agent
+                    .selected_history()
+                    .map_err(|error| SlashDispatchError {
+                        code: "session_error",
+                        message: error.to_string(),
+                    })?;
+                crate::trajectory::Trajectory::from_turns(&history, None)
+            };
             Ok(SlashExecution::Response(trajectory.summary_json()))
         }
         SlashCommand::Cancel => Ok(SlashExecution::Cancel),

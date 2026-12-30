@@ -407,9 +407,11 @@ where
                     Ok(()) => match shared.try_lock() {
                         Ok(agent) => {
                             let snap = agent.snapshot();
-                            let stats =
-                                crate::trajectory::Trajectory::from_turns(agent.history(), None)
-                                    .stats;
+                            let stats = crate::trajectory::Trajectory::from_turn_views(
+                                agent.iter_history_views(),
+                                None,
+                            )
+                            .stats;
                             let model_id = snap.model.as_deref().unwrap_or("");
                             let usage = crate::backend::Usage {
                                 input_tokens: stats.input_tokens,

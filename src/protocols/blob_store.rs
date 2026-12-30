@@ -312,6 +312,27 @@ impl MediaBlobStore {
         report.retained_bytes = total_bytes;
         Ok(report)
     }
+
+    /// Reference-safe GC wired to `.slab` `HAS_BLOBS` ref scanning (`ZPP-015`).
+    ///
+    /// Scans every directory/file in `slab_roots` via `PROT_READ` `slab::collect_slab_blob_refs`,
+    /// unions all referenced SHA-256 digests with `referenced_sha256s`, and runs [`Self::gc`].
+    pub fn gc_with_slab_roots(
+        &self,
+        referenced_sha256s: &BTreeSet<String>,
+        slab_roots: &[&Path],
+        now_ms: u64,
+        ttl_ms: u64,
+        max_total_bytes: u64,
+    ) -> io::Result<BlobGcReport> {
+        let mut merged = referenced_sha256s.clone();
+        for root in slab_roots {
+            if let Ok(slab_refs) = crate::slab::collect_slab_blob_refs(root) {
+                merged.extend(slab_refs);
+            }
+        }
+        self.gc(&merged, now_ms, ttl_ms, max_total_bytes)
+    }
 }
 
 pub fn default_blob_root() -> PathBuf {

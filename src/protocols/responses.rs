@@ -143,6 +143,23 @@ fn annotate_reasoning_history(
     Ok(())
 }
 
+/// Build a zero-copy `ContentAtomV1` scatter-gather OpenAI Responses body (`ZPP-016`).
+pub(crate) fn build_scatter_body<'a>(
+    model: &str,
+    instructions: Option<&str>,
+    turns: &[crate::session::TurnView<'a>],
+    ephemeral_btw_question: Option<&str>,
+    store: bool,
+) -> super::scatter::ScatterWirePlan<'a> {
+    super::scatter::build_openai_responses_scatter_body(
+        model,
+        instructions,
+        turns,
+        ephemeral_btw_question,
+        store,
+    )
+}
+
 /// Validate any Responses opaque reasoning annotation on `turn` against `ctx`.
 /// Unsigned, unscoped, tampered, DeepSeek, or wrong-scope opaque history fails
 /// closed with `"Responses opaque history requires a verified identity scope"`.

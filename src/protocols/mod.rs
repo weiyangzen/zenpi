@@ -5,7 +5,8 @@ pub(crate) mod chat;
 pub(crate) mod content;
 pub(crate) mod google;
 pub(crate) mod history;
-mod responses;
+pub(crate) mod responses;
+pub(crate) mod scatter;
 
 use crate::backend::{
     AttachmentKind, BackendError, Completion, CompletionRequest, MAX_ERROR_BODY_BYTES,

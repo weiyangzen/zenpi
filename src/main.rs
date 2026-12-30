@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zenpi::config::ConfigFile;
+use zenpi::slab::LineageReader;
+use zenpi::slab::ffi::{backend_name as slab_ffi_backend, is_native_ffi_active};
 use zenpi::ssh::recovery::SceneRestorer;
-use zenpi::ssh::transport::{SshInvocationOptions, build_remote_resume_request, build_ssh_argv};
+use zenpi::ssh::transport::{
+    RemoteBtwRequest, SshInvocationOptions, build_remote_resume_request, build_ssh_argv,
+};
 use zenpi::ssh::{ResolvedHost, SshConfig, load_ssh_config};
 use zenpi::synergy::agent_graph::{
     PartitionOptions, discover_project_agent_graph, partition_agent_graph_with_options,
@@ -15,7 +20,11 @@ use zenpi::synergy::bento::{
     BentoLayoutSpec, FreeformLayoutSpec, FreeformNode, LayoutPreset, LivePaneFilter,
     MAX_BENTO_SPEC_BYTES, PageViewMode, PresetKind,
 };
+use zenpi::synergy::btw_contract::{BtwExecutionTier, BtwRequest};
 use zenpi::synergy::durable::{is_retired_goal_cursor_key, load_checkpoint};
+use zenpi::synergy::profile::{
+    ApprovalLevel, EffectiveProfile, PageProfileOverride, ProjectTabProfile, TabPageProfileSpec,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,6 +51,8 @@ fn try_synergy_subcommand(args: &[String]) -> Option<Result<(), String>> {
         Some("layout") => Some(cmd_layout(&args[1..])),
         Some("dag") => Some(cmd_dag(&args[1..])),
         Some("ssh") => Some(cmd_ssh(&args[1..])),
+        Some("profile") => Some(cmd_profile(&args[1..])),
+        Some("btw") => Some(cmd_btw(&args[1..])),
         _ => None,
     }
 }
@@ -378,4 +389,331 @@ fn parse_ssh_host_port_opt(host_port: &str) -> Result<(String, Option<u16>), Str
     } else {
         Ok((host_port.to_owned(), None))
     }
+}
+
+fn default_zenpi_config_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".zenpi/config.toml")
+    } else {
+        PathBuf::from(".zenpi/config.toml")
+    }
+}
+
+fn load_config_for_cli(path: Option<&Path>) -> Result<(PathBuf, ConfigFile), String> {
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_zenpi_config_path);
+    if !target.is_file() {
+        return Ok((target, ConfigFile::default()));
+    }
+    let raw = std::fs::read_to_string(&target)
+        .map_err(|e| format!("read config `{}`: {e}", target.display()))?;
+    let cfg: ConfigFile =
+        toml::from_str(&raw).map_err(|e| format!("parse config `{}`: {e}", target.display()))?;
+    Ok((target, cfg))
+}
+
+fn cmd_profile(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let mut config_path: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" => {
+                        i += 1;
+                        config_path = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| "--config requires a path".to_owned())?,
+                        ));
+                    }
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+                i += 1;
+            }
+            let (path, cfg) = load_config_for_cli(config_path.as_deref())?;
+            let names: Vec<String> = cfg.profiles.keys().cloned().collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "config": path.display().to_string(),
+                    "default_profile": cfg.default_profile,
+                    "profiles": names,
+                    "slab_backend": slab_ffi_backend(),
+                    "raisin_slab_native": is_native_ffi_active(),
+                })
+            );
+            Ok(())
+        }
+        Some("show") => {
+            let mut config_path: Option<PathBuf> = None;
+            let mut tab_approval: Option<ApprovalLevel> = None;
+            let mut page_approval: Option<ApprovalLevel> = None;
+            let mut tab_model: Option<String> = None;
+            let mut page_model: Option<String> = None;
+            let mut explicit_confirm = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" => {
+                        i += 1;
+                        config_path = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| "--config requires a path".to_owned())?,
+                        ));
+                    }
+                    "--tab-approval" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--tab-approval requires a level".to_owned())?;
+                        tab_approval = Some(
+                            ApprovalLevel::parse(raw)
+                                .ok_or_else(|| format!("invalid approval level `{raw}`"))?,
+                        );
+                    }
+                    "--page-approval" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--page-approval requires a level".to_owned())?;
+                        page_approval = Some(
+                            ApprovalLevel::parse(raw)
+                                .ok_or_else(|| format!("invalid approval level `{raw}`"))?,
+                        );
+                    }
+                    "--tab-model" => {
+                        i += 1;
+                        tab_model = Some(
+                            args.get(i)
+                                .ok_or_else(|| "--tab-model requires a model".to_owned())?
+                                .clone(),
+                        );
+                    }
+                    "--page-model" => {
+                        i += 1;
+                        page_model = Some(
+                            args.get(i)
+                                .ok_or_else(|| "--page-model requires a model".to_owned())?
+                                .clone(),
+                        );
+                    }
+                    "--confirm" => explicit_confirm = true,
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+                i += 1;
+            }
+            let (_, cfg) = load_config_for_cli(config_path.as_deref())?;
+            let global = cfg.global_profile_defaults(None);
+            let tab = ProjectTabProfile {
+                approval_mode: tab_approval,
+                model: tab_model,
+                ..ProjectTabProfile::default()
+            };
+            let page = PageProfileOverride {
+                approval_mode: page_approval,
+                model: page_model,
+                ..PageProfileOverride::default()
+            };
+            let effective = EffectiveProfile::resolve(
+                &global,
+                Some(&tab),
+                Some(&page),
+                explicit_confirm,
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "schema_version": TabPageProfileSpec::default().schema_version,
+                    "effective": effective,
+                    "approval_clamped": effective.approval_clamped,
+                })
+            );
+            Ok(())
+        }
+        Some("set") => {
+            let mut scope = "tab".to_owned();
+            let mut approval: Option<ApprovalLevel> = None;
+            let mut model: Option<String> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut explicit_confirm = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scope" => {
+                        i += 1;
+                        scope = args
+                            .get(i)
+                            .ok_or_else(|| "--scope requires tab|page".to_owned())?
+                            .clone();
+                    }
+                    "--approval" => {
+                        i += 1;
+                        let raw = args
+                            .get(i)
+                            .ok_or_else(|| "--approval requires a level".to_owned())?;
+                        approval = Some(
+                            ApprovalLevel::parse(raw)
+                                .ok_or_else(|| format!("invalid approval level `{raw}`"))?,
+                        );
+                    }
+                    "--model" => {
+                        i += 1;
+                        model = Some(
+                            args.get(i)
+                                .ok_or_else(|| "--model requires a model name".to_owned())?
+                                .clone(),
+                        );
+                    }
+                    "--out" => {
+                        i += 1;
+                        out_path = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| "--out requires a path".to_owned())?,
+                        ));
+                    }
+                    "--confirm" => explicit_confirm = true,
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+                i += 1;
+            }
+            let mut spec = TabPageProfileSpec::default();
+            match scope.as_str() {
+                "tab" => {
+                    spec.tab = Some(ProjectTabProfile {
+                        approval_mode: approval,
+                        model,
+                        ..ProjectTabProfile::default()
+                    });
+                }
+                "page" => {
+                    spec.page = Some(PageProfileOverride {
+                        approval_mode: approval,
+                        model,
+                        ..PageProfileOverride::default()
+                    });
+                }
+                other => return Err(format!("invalid --scope `{other}` (expected tab or page)")),
+            }
+            let effective = spec.resolve(explicit_confirm).map_err(|e| e.to_string())?;
+            let bytes = serde_json::to_vec_pretty(&spec).map_err(|e| e.to_string())?;
+            if let Some(dest) = &out_path {
+                if let Some(parent) = dest.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir `{}`: {e}", parent.display()))?;
+                }
+                std::fs::write(dest, &bytes)
+                    .map_err(|e| format!("write `{}`: {e}", dest.display()))?;
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": true,
+                    "scope": scope,
+                    "effective": effective,
+                    "written": out_path.as_ref().map(|p| p.display().to_string()),
+                })
+            );
+            Ok(())
+        }
+        _ => Err(
+            "usage: zenpi profile <list [--config <path>] | show [--tab-approval <lvl>] [--page-approval <lvl>] [--confirm] | set --scope <tab|page> [--model <m>] [--approval <lvl>] [--out <file>]>"
+                .to_owned(),
+        ),
+    }
+}
+
+fn cmd_btw(args: &[String]) -> Result<(), String> {
+    let mut parent: Option<String> = None;
+    let mut session_dir: Option<PathBuf> = None;
+    let mut remote_uri: Option<String> = None;
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent" => {
+                i += 1;
+                parent = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--parent requires a session id".to_owned())?
+                        .clone(),
+                );
+            }
+            "--session-dir" => {
+                i += 1;
+                session_dir =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        "--session-dir requires a directory".to_owned()
+                    })?));
+            }
+            "--remote" => {
+                i += 1;
+                remote_uri = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--remote requires an ssh:// URI".to_owned())?
+                        .clone(),
+                );
+            }
+            "--dry-run" => {}
+            flag if flag.starts_with('-') => return Err(format!("unknown flag `{flag}`")),
+            part => prompt_parts.push(part.to_owned()),
+        }
+        i += 1;
+    }
+    let parent_id = parent.ok_or_else(|| {
+        "usage: zenpi btw --parent <session_id> [--session-dir <dir> | --remote <ssh://...>] <prompt>"
+            .to_owned()
+    })?;
+    let prompt = prompt_parts.join(" ");
+    if prompt.trim().is_empty() {
+        return Err("zenpi btw requires a non-empty prompt".to_owned());
+    }
+    let req = BtwRequest::new(format!("cli-btw-{parent_id}"), parent_id.clone(), prompt);
+    req.validate().map_err(|e| e.to_string())?;
+    let tier = if remote_uri.is_some() {
+        BtwExecutionTier::RemoteHeadlessJsonl
+    } else {
+        BtwExecutionTier::IntraProcessReadOnly
+    };
+    if let Some(uri) = remote_uri {
+        let wire = RemoteBtwRequest::new(&uri, req).map_err(|e| e.to_string())?;
+        let jsonl = wire.to_lf_jsonl().map_err(|e| e.to_string())?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "tier": tier,
+                "parent_session_id": parent_id,
+                "remote_uri": uri,
+                "local_mmap_attempted": false,
+                "jsonl": jsonl.trim_end(),
+            })
+        );
+        return Ok(());
+    }
+    let mut prefix_entries: usize = 0;
+    let mut extent_count: usize = 0;
+    if let Some(dir) = &session_dir {
+        let reader =
+            LineageReader::open(dir).map_err(|e| format!("open slab `{}`: {e}", dir.display()))?;
+        prefix_entries = reader.spine.entries().len();
+        extent_count = reader.snapshot.extent_count();
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "tier": tier,
+            "parent_session_id": parent_id,
+            "prompt": req.question,
+            "prefix_entries": prefix_entries,
+            "extent_count": extent_count,
+            "slab_backend": slab_ffi_backend(),
+            "raisin_slab_native": is_native_ffi_active(),
+            "read_only": matches!(tier, BtwExecutionTier::IntraProcessReadOnly),
+        })
+    );
+    Ok(())
 }

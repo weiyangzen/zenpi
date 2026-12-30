@@ -15,6 +15,10 @@ dev-fixtures = []
 # Android/desktop remote host: TLS listener, pairing QR code and certificate
 # generation. Off by default; the core binary never builds it.
 remote = ["dep:rcgen", "dep:qrcode", "dep:rustls"]
+# Optional Lean-4-certified Raisin SlabABI v1 native object kernel FFI
+# (Linux x86_64 ET_REL, Linux aarch64 ET_REL, macOS aarch64 Mach-O; clean
+# zero-warning pure-Rust fallback when unavailable or on unsupported targets).
+raisin-slab = []
 
 [dependencies]
 base64 = "0.23"

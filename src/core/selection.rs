@@ -14,6 +14,24 @@ impl Agent {
         self.session.turns()
     }
 
+    /// Lazy zero-copy iterator over all committed turns (`TurnView<'_>`), avoiding
+    /// eager `Vec<Turn>` inflation on slab-backed sessions (`ZPP-016`).
+    pub fn iter_history_views(
+        &self,
+    ) -> Box<dyn Iterator<Item = crate::session::TurnView<'_>> + '_> {
+        self.session.iter_turn_views()
+    }
+
+    /// Collect zero-copy [`crate::session::TurnView`] descriptors.
+    pub fn history_views(&self) -> Vec<crate::session::TurnView<'_>> {
+        self.session.turn_views()
+    }
+
+    /// Total committed turns across either `.slab` or legacy `.jsonl` backing.
+    pub fn history_len(&self) -> usize {
+        self.session.turn_count()
+    }
+
     /// The opaque per-process owner id used for request-scope correlation.
     pub fn request_owner_id(&self) -> &str {
         &self.request_owner_id

@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod attachments;
+pub mod btw;
 mod cli;
 mod cli_auth;
 mod compaction;

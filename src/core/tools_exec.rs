@@ -988,9 +988,9 @@ impl Agent {
     }
 }
 
-pub(super) fn validate_provider_calls(
+pub(super) fn validate_provider_calls<'a>(
     calls: &[crate::tools::ToolCall],
-    history: &[Turn],
+    history: impl IntoIterator<Item = crate::session::TurnView<'a>>,
     turn_id: &str,
 ) -> Result<(), AgentError> {
     let invalid = |message: &str| AgentError::InvalidTurn(message.to_owned());
@@ -999,14 +999,11 @@ pub(super) fn validate_provider_calls(
     }
     let mut seen = BTreeSet::new();
     for turn in history
-        .iter()
-        .filter(|turn| turn.parent_id.as_deref() == Some(turn_id))
+        .into_iter()
+        .filter(|turn| turn.parent_id() == Some(turn_id))
     {
-        if let Some(prior) = turn
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("tool_calls"))
-            .and_then(Value::as_array)
+        if let Some(meta) = turn.metadata_cow()
+            && let Some(prior) = meta.get("tool_calls").and_then(Value::as_array)
         {
             for call in prior {
                 if let Some(id) = call.get("id").and_then(Value::as_str) {

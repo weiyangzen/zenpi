@@ -68,6 +68,41 @@ impl RequestFingerprint {
         }
     }
 
+    /// Lazy zero-copy prefix fingerprint over [`crate::session::TurnView`] (`ZPP-016`),
+    /// hashing directly from `PROT_READ` slab content without materializing `Vec<Turn>`.
+    pub fn from_turn_views<'a>(
+        instructions: &str,
+        tools: &[ToolDefinition],
+        views: impl IntoIterator<Item = crate::session::TurnView<'a>>,
+    ) -> Self {
+        let tools = tools
+            .iter()
+            .map(|tool| json!([tool.name, tool.description, tool.input_schema]))
+            .collect::<Vec<_>>();
+        let mut previous = [0_u8; 32];
+        let chain = views
+            .into_iter()
+            .map(|view| {
+                let mut hasher = Sha256::new();
+                hasher.update(previous);
+                hasher.update(role_label(view.role()).as_bytes());
+                hasher.update([0]);
+                hasher.update(view.content().as_bytes());
+                if let Some(wire) = wire_metadata_from_cow(view.metadata_cow().as_deref()) {
+                    hasher.update([0]);
+                    hasher.update(wire.to_string().as_bytes());
+                }
+                previous = hasher.finalize().into();
+                previous
+            })
+            .collect();
+        Self {
+            instructions: short_digest(instructions.as_bytes()),
+            tools: short_digest(Value::Array(tools).to_string().as_bytes()),
+            chain,
+        }
+    }
+
     /// Number of leading context turns identical to `previous`'s.
     pub fn shared_turns(&self, previous: &Self) -> usize {
         self.chain
@@ -351,6 +386,52 @@ impl Trajectory {
                 }
             };
             let record = project_record(turn, trajectory.records.len() + 1, group + 1);
+            let ended = record
+                .request
+                .as_ref()
+                .map_or(record.timestamp_ms, |request| request.completed_ms);
+            let turn_group = &mut trajectory.turns[group];
+            turn_group.ended_ms = turn_group.ended_ms.max(ended);
+            turn_group.records.push(trajectory.records.len());
+            trajectory.records.push(record);
+        }
+        trajectory.mark_unfinished_turns();
+        trajectory.check_cache();
+        trajectory.stats = trajectory.compute_stats();
+        trajectory
+    }
+
+    /// Lazy projection directly over [`crate::session::TurnView`] (`ZPP-016`),
+    /// eliminating eager `Vec<Turn>` copies for slab-backed sessions.
+    pub fn from_turn_views<'a>(
+        views: impl IntoIterator<Item = crate::session::TurnView<'a>>,
+        active_root: Option<&str>,
+    ) -> Self {
+        let mut trajectory = Self::default();
+        let mut root_of: std::collections::HashMap<String, usize> = Default::default();
+        for view in views {
+            let joined = view
+                .parent_id()
+                .and_then(|parent| root_of.get(parent).copied())
+                .or_else(|| view.parent_id().and(trajectory.turns.len().checked_sub(1)));
+            let group = match joined {
+                Some(group) => group,
+                None => {
+                    let id = view.id().to_owned();
+                    let ts = view.created_at_ms();
+                    trajectory.turns.push(TurnGroup {
+                        number: trajectory.turns.len() + 1,
+                        root_id: id.clone(),
+                        started_ms: ts,
+                        ended_ms: ts,
+                        records: Vec::new(),
+                        in_progress: active_root == Some(view.id()),
+                    });
+                    root_of.insert(id, trajectory.turns.len() - 1);
+                    trajectory.turns.len() - 1
+                }
+            };
+            let record = project_record_view(&view, trajectory.records.len() + 1, group + 1);
             let ended = record
                 .request
                 .as_ref()
@@ -660,15 +741,55 @@ fn cache_verdict(
 }
 
 fn project_record(turn: &Turn, index: usize, group: usize) -> TrajectoryRecord {
-    let metadata = turn.metadata.as_ref();
+    project_record_parts(
+        turn.id.as_str(),
+        turn.parent_id.as_deref(),
+        turn.role,
+        turn.content.as_str(),
+        turn.created_at_ms,
+        turn.metadata.as_ref(),
+        index,
+        group,
+    )
+}
+
+fn project_record_view(
+    view: &crate::session::TurnView<'_>,
+    index: usize,
+    group: usize,
+) -> TrajectoryRecord {
+    let meta = view.metadata_cow();
+    project_record_parts(
+        view.id(),
+        view.parent_id(),
+        view.role(),
+        view.content(),
+        view.created_at_ms(),
+        meta.as_deref(),
+        index,
+        group,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_record_parts(
+    id: &str,
+    parent_id: Option<&str>,
+    role: TurnRole,
+    content: &str,
+    created_at_ms: u64,
+    metadata: Option<&Value>,
+    index: usize,
+    group: usize,
+) -> TrajectoryRecord {
     let field = |key: &str| metadata.and_then(|m| m.get(key));
-    let kind = match turn.role {
+    let kind = match role {
         TurnRole::System => RecordKind::System,
         TurnRole::Tool => RecordKind::ToolResult,
         TurnRole::User if field("origin").and_then(Value::as_str) == Some("user_shell") => {
             RecordKind::ToolResult
         }
-        TurnRole::User if turn.parent_id.is_some() => RecordKind::Steer,
+        TurnRole::User if parent_id.is_some() => RecordKind::Steer,
         TurnRole::User => RecordKind::User,
         TurnRole::Assistant if field("tool_calls").is_some_and(Value::is_array) => {
             RecordKind::ToolCall
@@ -704,7 +825,7 @@ fn project_record(turn: &Turn, index: usize, group: usize) -> TrajectoryRecord {
                         .join(", ")
                 })
                 .unwrap_or_default();
-            let text = one_line(&turn.content);
+            let text = one_line(content);
             if text.is_empty() {
                 calls
             } else {
@@ -714,18 +835,18 @@ fn project_record(turn: &Turn, index: usize, group: usize) -> TrajectoryRecord {
         RecordKind::ToolResult => format!(
             "{} {}",
             tool_name.as_deref().unwrap_or("result"),
-            tool_result_summary(&turn.content)
+            tool_result_summary(content)
         ),
-        _ => one_line(&turn.content),
+        _ => one_line(content),
     };
     TrajectoryRecord {
         index,
-        record_id: turn.id.clone(),
+        record_id: id.to_owned(),
         turn: group,
         kind,
-        timestamp_ms: turn.created_at_ms,
+        timestamp_ms: created_at_ms,
         summary: truncate_chars(&summary, SUMMARY_CHARS),
-        detail: turn.content.clone(),
+        detail: content.to_owned(),
         tool_name,
         model: field("model").and_then(Value::as_str).map(str::to_owned),
         usage: field("usage").and_then(|usage| serde_json::from_value(usage.clone()).ok()),
@@ -733,8 +854,15 @@ fn project_record(turn: &Turn, index: usize, group: usize) -> TrajectoryRecord {
         status,
         error,
         cache: None,
-        metadata: turn.metadata.clone(),
+        metadata: metadata.cloned(),
     }
+}
+
+fn wire_metadata_from_cow(metadata: Option<&Value>) -> Option<Value> {
+    let mut object = metadata?.as_object()?.clone();
+    object.remove(REQUEST_METADATA_KEY);
+    object.remove("usage");
+    (!object.is_empty()).then_some(Value::Object(object))
 }
 
 /// A tool result's status and payload without the `{call_id, output, ..}`

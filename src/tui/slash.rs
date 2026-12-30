@@ -3,21 +3,38 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::approval::{
     ApprovalCoordinator, ApprovalDecision, ApprovalError, ApprovalMode, ApprovalResponse,
 };
+use crate::core::btw::{BtwEngine, BtwHandle, BtwRunnerFn};
 use crate::core::{Agent, AgentPhase};
 use crate::project_workspace::OwnerControl;
 use crate::protocol::TreeAction;
+use crate::slab::{BranchManifestV1, ExtentDescriptorV1, LineageSnapshot, SpineEntryV1};
 use crate::slash::{
     self, LayoutAction, PaneAction, ProjectAction, SessionAction, SlashCommand, WorktreeAction,
 };
-use crate::synergy::bento::{LayoutModel, PageViewMode};
-use crate::tui::app::{MAX_MESSAGE_BYTES, MessageRole, TuiState};
+use crate::synergy::bento::{Direction, LayoutModel, PageViewMode};
+use crate::synergy::btw_contract::{BtwReceipt, BtwRequest, BtwStatus};
+use crate::synergy::profile::{
+    ApprovalLevel, EffectiveProfile, GlobalProfileDefaults, HibernatablePageBuffers,
+    PageActivitySnapshot, PageProfileOverride, PageResidency, PageResidencyEvent,
+    PageResidencyTransition, ProfileError, ProjectTabProfile,
+};
+use crate::synergy::tokens::AccentToken;
+use crate::tui::app::{MAX_MESSAGE_BYTES, MessageRole, TuiEffect, TuiState};
+use crate::tui::bento::BentoSlotRecord;
+use crate::tui::chrome::{
+    ChromePageProfileBadge, ChromeTabProfileBadge, format_page_override_badge,
+    format_tab_profile_pill,
+};
 use crate::tui::host::{bind_agent_to_active_project, reload_state_from_agent};
 use crate::tui::loop_ops::refresh_session_list;
-use crate::tui::workspace::{SubTabKind, inline_token, truncate_bytes};
+use crate::tui::palette::PaletteProfileEntry;
+use crate::tui::theme::StatusTone;
+use crate::tui::workspace::{SubTabKind, TuiBtwPaneState, inline_token, truncate_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashDispatchAction {
@@ -1163,6 +1180,828 @@ fn format_resource_summary(snap: &crate::resources::ResourceSnapshot) -> String 
         snap.workspace.truncated,
         snap.processes.total
     )
+}
+
+// ============================================================================
+// ZPT-014: L1 Tab / L2 Page Profile Switcher, 3-State PageResidency & /btw UX
+// ============================================================================
+
+/// Parsed `/profile` slash command (`ZPT-014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileSlashCommand {
+    Show,
+    Tab {
+        name: String,
+        explicit_confirm: bool,
+    },
+    Page {
+        name: String,
+        explicit_confirm: bool,
+    },
+    PageInherit,
+}
+
+/// Parsed `/btw` or `/copy btw` slash command (`ZPT-014`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtwSlashCommand {
+    Ask { question: String },
+    Cancel,
+    Copy,
+}
+
+/// Parse `/profile [show | tab <name> [--confirm] | page <name|inherit> [--confirm]]`.
+pub fn parse_profile_command(input: &str) -> Option<Result<ProfileSlashCommand, String>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let head = parts.first()?.trim_start_matches('/').to_ascii_lowercase();
+    if head != "profile" {
+        return None;
+    }
+    let args = &parts[1..];
+    if args.is_empty() || args[0].eq_ignore_ascii_case("show") {
+        return Some(Ok(ProfileSlashCommand::Show));
+    }
+    let scope = args[0].to_ascii_lowercase();
+    let rest = &args[1..];
+    let explicit_confirm = rest
+        .iter()
+        .any(|t| *t == "--confirm" || *t == "--yes" || *t == "confirm");
+    let target = rest
+        .iter()
+        .copied()
+        .find(|t| !matches!(*t, "--confirm" | "--yes" | "confirm"));
+    match (scope.as_str(), target) {
+        ("tab", Some(name)) => Some(Ok(ProfileSlashCommand::Tab {
+            name: name.to_owned(),
+            explicit_confirm,
+        })),
+        ("page", Some(name)) if name.eq_ignore_ascii_case("inherit") => {
+            Some(Ok(ProfileSlashCommand::PageInherit))
+        }
+        ("page", Some(name)) => Some(Ok(ProfileSlashCommand::Page {
+            name: name.to_owned(),
+            explicit_confirm,
+        })),
+        _ => Some(Err(
+            "usage: /profile [show | tab <name> [--confirm] | page <name|inherit> [--confirm]]"
+                .into(),
+        )),
+    }
+}
+
+/// Parse `/btw <question>`, `/btw cancel`, or `/copy btw`.
+pub fn parse_btw_command(input: &str) -> Option<Result<BtwSlashCommand, String>> {
+    let trimmed = input.trim();
+    let rest_btw = trimmed
+        .strip_prefix("/btw")
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+    if let Some(rest) = rest_btw {
+        let q = rest.trim();
+        if q.is_empty() {
+            return Some(Err("usage: /btw <question> | /btw cancel".into()));
+        }
+        if q.eq_ignore_ascii_case("cancel") {
+            return Some(Ok(BtwSlashCommand::Cancel));
+        }
+        return Some(Ok(BtwSlashCommand::Ask {
+            question: q.to_owned(),
+        }));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2
+        && parts[0].eq_ignore_ascii_case("/copy")
+        && parts[1].eq_ignore_ascii_case("btw")
+    {
+        return Some(Ok(BtwSlashCommand::Copy));
+    }
+    None
+}
+
+/// Dispatch `/profile tab <name>` and `/profile page <name|inherit>` updating live
+/// `EffectiveProfile`, enforcing non-escalation without explicit confirmation,
+/// and syncing L1/L2 chrome badges.
+pub fn dispatch_profile_input(
+    state: &mut TuiState,
+    agent: Option<&mut Agent>,
+    input: &str,
+) -> bool {
+    let Some(parsed) = parse_profile_command(input) else {
+        return false;
+    };
+    match parsed {
+        Err(err) => state.push_message(MessageRole::Error, err),
+        Ok(ProfileSlashCommand::Show) => {
+            let eff = state.active_effective_profile();
+            let pill = format_tab_profile_pill(&eff, true).unwrap_or_else(|| "default".into());
+            let res = state.page_residency(state.active_project(), state.active_subtab());
+            state.push_message(
+                MessageRole::System,
+                format!(
+                    "profile: {pill} · approval={} · accent={} · residency={res:?}",
+                    eff.approval_mode.as_str(),
+                    eff.accent.name()
+                ),
+            );
+        }
+        Ok(ProfileSlashCommand::Tab {
+            name,
+            explicit_confirm,
+        }) => match state.apply_tab_profile_by_name(&name, explicit_confirm) {
+            Ok(eff) => {
+                if let Some(ag) = agent {
+                    let mut policy = ag.configured_approval_policy().unwrap_or_default();
+                    policy.mode = eff.approval_mode.to_approval_mode();
+                    ag.set_approval_policy(policy);
+                }
+                let clamp_note = if eff.approval_clamped {
+                    " (approval clamped; pass --confirm to widen)"
+                } else {
+                    ""
+                };
+                state.push_message(
+                    MessageRole::System,
+                    format!(
+                        "tab profile: {name} · approval={}{clamp_note}",
+                        eff.approval_mode.as_str()
+                    ),
+                );
+            }
+            Err(err) => state.push_message(MessageRole::Error, err),
+        },
+        Ok(ProfileSlashCommand::PageInherit) => {
+            match state.apply_page_profile_by_name("inherit", false) {
+                Ok(eff) => state.push_message(
+                    MessageRole::System,
+                    format!(
+                        "page profile: inherit ({} · approval={})",
+                        format_tab_profile_pill(&eff, true).unwrap_or_else(|| "default".into()),
+                        eff.approval_mode.as_str()
+                    ),
+                ),
+                Err(err) => state.push_message(MessageRole::Error, err),
+            }
+        }
+        Ok(ProfileSlashCommand::Page {
+            name,
+            explicit_confirm,
+        }) => match state.apply_page_profile_by_name(&name, explicit_confirm) {
+            Ok(eff) => {
+                let clamp_note = if eff.approval_clamped {
+                    " (approval clamped to tab ceiling; pass --confirm to widen)"
+                } else {
+                    ""
+                };
+                state.push_message(
+                    MessageRole::System,
+                    format!(
+                        "page profile: {name} · approval={}{clamp_note}",
+                        eff.approval_mode.as_str()
+                    ),
+                );
+            }
+            Err(err) => state.push_message(MessageRole::Error, err),
+        },
+    }
+    true
+}
+
+/// Dispatch `/btw <question>`, `/btw cancel`, and `/copy btw` in `--mode tui`,
+/// opening an instant right-hand Bento split sharing parent `Arc<LineageSnapshot>`.
+pub fn dispatch_btw_input(state: &mut TuiState, agent: Option<&mut Agent>, input: &str) -> bool {
+    let Some(parsed) = parse_btw_command(input) else {
+        return false;
+    };
+    match parsed {
+        Err(err) => state.push_message(MessageRole::Error, err),
+        Ok(BtwSlashCommand::Cancel) => {
+            if state.cancel_tui_btw() {
+                state.push_message(MessageRole::System, "btw cancelled");
+            } else {
+                state.push_message(MessageRole::System, "no active /btw side-pane");
+            }
+        }
+        Ok(BtwSlashCommand::Copy) => match state.copy_last_btw() {
+            Some(answer) => {
+                state.push_effect(TuiEffect::CopyText(answer));
+                state.push_message(MessageRole::System, "copied /btw answer");
+            }
+            None => state.push_message(MessageRole::Error, "no /btw answer available to copy"),
+        },
+        Ok(BtwSlashCommand::Ask { question }) => {
+            let (session_id, prefix, spine, fallback_summary) = match agent {
+                Some(ag) => {
+                    let sid = ag.session().session_id().to_owned();
+                    let (snap, sp) = ag
+                        .session()
+                        .lineage_snapshot()
+                        .unwrap_or_else(empty_lineage_snapshot);
+                    let turns = ag.history().len();
+                    (sid, snap, sp, format!("{turns} turns in parent session"))
+                }
+                None => {
+                    let (snap, sp) = empty_lineage_snapshot();
+                    (
+                        format!("tui-{}", state.active_project()),
+                        snap,
+                        sp,
+                        format!("{} messages in chat", state.message_count()),
+                    )
+                }
+            };
+            let runner: BtwRunnerFn = Arc::new(move |req, snap, sp, _agent, cancelled, _emit| {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                let latest = sp
+                    .last()
+                    .and_then(|e| snap.frame_view(e).ok())
+                    .map(|v| v.content_utf8().chars().take(120).collect::<String>())
+                    .unwrap_or_else(|| fallback_summary.clone());
+                Ok(format!(
+                    "[read-only /btw] {} (context: {}, extents={})",
+                    req.question,
+                    latest,
+                    snap.extent_count()
+                ))
+            });
+            match state.launch_tui_btw(question, session_id, prefix, spine, runner) {
+                Ok(handle) => {
+                    let receipt = handle.join();
+                    state.apply_btw_receipt(&receipt);
+                }
+                Err(err) => state.push_message(MessageRole::Error, err),
+            }
+        }
+    }
+    true
+}
+
+/// Unified v6 slash dispatcher handling `/profile`, `/btw`, and `/copy btw`.
+pub fn dispatch_v6_slash_input(
+    state: &mut TuiState,
+    agent: Option<&mut Agent>,
+    input: &str,
+) -> bool {
+    if parse_profile_command(input).is_some() {
+        return dispatch_profile_input(state, agent, input);
+    }
+    if parse_btw_command(input).is_some() {
+        return dispatch_btw_input(state, agent, input);
+    }
+    false
+}
+
+fn empty_lineage_snapshot() -> (Arc<LineageSnapshot>, Arc<[SpineEntryV1]>) {
+    let manifest =
+        BranchManifestV1::new(&[ExtentDescriptorV1::default()]).expect("default branch manifest");
+    (
+        Arc::new(LineageSnapshot {
+            manifest,
+            extents: Vec::new(),
+        }),
+        Arc::from(Vec::<SpineEntryV1>::new()),
+    )
+}
+
+fn builtin_named_profile(name: &str) -> ProjectTabProfile {
+    let low = name.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "codex" | "codex-xhigh" => ProjectTabProfile {
+            provider_profile: Some("codex".into()),
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: Some("xhigh".into()),
+            approval_mode: Some(ApprovalLevel::ReadOnly),
+            accent: Some(AccentToken::Cobalt),
+            ..ProjectTabProfile::default()
+        },
+        "flash" => ProjectTabProfile {
+            provider_profile: Some("flash".into()),
+            model: Some("gemini-2.5-flash".into()),
+            approval_mode: Some(ApprovalLevel::ReadOnly),
+            accent: Some(AccentToken::Amber),
+            ..ProjectTabProfile::default()
+        },
+        "readonly" | "read_only" => ProjectTabProfile {
+            provider_profile: Some("readonly".into()),
+            approval_mode: Some(ApprovalLevel::ReadOnly),
+            accent: Some(AccentToken::Sage),
+            ..ProjectTabProfile::default()
+        },
+        "workspace" | "workspace-write" | "workspace_write" => ProjectTabProfile {
+            provider_profile: Some("workspace".into()),
+            approval_mode: Some(ApprovalLevel::WorkspaceWrite),
+            accent: Some(AccentToken::Teal),
+            ..ProjectTabProfile::default()
+        },
+        "full" | "full-access" | "full_access" => ProjectTabProfile {
+            provider_profile: Some("full".into()),
+            approval_mode: Some(ApprovalLevel::FullAccess),
+            accent: Some(AccentToken::Coral),
+            ..ProjectTabProfile::default()
+        },
+        _ => ProjectTabProfile {
+            provider_profile: Some(name.trim().to_owned()),
+            ..ProjectTabProfile::default()
+        },
+    }
+}
+
+impl TuiState {
+    pub fn set_global_profile(&mut self, global: GlobalProfileDefaults) {
+        self.workspace.global_profile = global;
+        self.sync_profile_chrome();
+    }
+
+    pub fn register_named_profile(
+        &mut self,
+        name: impl Into<String>,
+        profile: ProjectTabProfile,
+    ) -> Result<(), ProfileError> {
+        profile.validate()?;
+        self.workspace.named_profiles.insert(name.into(), profile);
+        self.sync_profile_chrome();
+        Ok(())
+    }
+
+    pub fn set_tab_profile(
+        &mut self,
+        project: &str,
+        profile: ProjectTabProfile,
+    ) -> Result<EffectiveProfile, ProfileError> {
+        profile.validate()?;
+        self.workspace
+            .tab_profiles
+            .insert(project.to_owned(), profile);
+        let idx = self.workspace.active_subtab_index(project);
+        let eff = self.effective_profile_for(project, idx);
+        if let Some(meta) = self.workspace.project_metadata.get_mut(project) {
+            meta.approval_mode = eff.approval_mode.to_approval_mode();
+        }
+        self.sync_profile_chrome();
+        Ok(eff)
+    }
+
+    fn resolve_named_profile(&self, name: &str) -> ProjectTabProfile {
+        self.workspace
+            .named_profiles
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| builtin_named_profile(name))
+    }
+
+    /// Switch the active L1 Tab profile by name, enforcing fail-closed approval
+    /// non-escalation when widening without `explicit_confirm`.
+    pub fn apply_tab_profile_by_name(
+        &mut self,
+        name: &str,
+        explicit_confirm: bool,
+    ) -> Result<EffectiveProfile, String> {
+        let proj = self.active_project().to_owned();
+        let current_level = self.active_effective_profile().approval_mode;
+        let mut next = self.resolve_named_profile(name);
+        next.validate().map_err(|e| e.to_string())?;
+        let mut clamped = false;
+        if let Some(req_level) = next.approval_mode
+            && !explicit_confirm
+            && req_level.rank() > current_level.rank()
+        {
+            next.approval_mode = Some(current_level);
+            clamped = true;
+        }
+        self.workspace.tab_profiles.insert(proj.clone(), next);
+        let page_idx = self.active_subtab();
+        let mut eff = self.effective_profile_for(&proj, page_idx);
+        eff.approval_clamped |= clamped;
+        if let Some(meta) = self.workspace.project_metadata.get_mut(&proj) {
+            meta.approval_mode = eff.approval_mode.to_approval_mode();
+        }
+        self.sync_profile_chrome();
+        Ok(eff)
+    }
+
+    /// Override (or inherit) the active L2 Page profile by name, enforcing
+    /// `ProfileCascadeV1` non-escalation when `explicit_confirm == false`.
+    pub fn apply_page_profile_by_name(
+        &mut self,
+        target: &str,
+        explicit_confirm: bool,
+    ) -> Result<EffectiveProfile, String> {
+        let proj = self.active_project().to_owned();
+        let mut st = self.workspace.ensure_subtabs(&proj);
+        let active_id = st.active_id.clone();
+        let tab_prof = self.workspace.tab_profiles.get(&proj);
+        if target.eq_ignore_ascii_case("inherit") {
+            st = st.set_profile_override(&active_id, None)?;
+            self.workspace
+                .confirmed_pages
+                .remove(&(proj.clone(), active_id));
+            self.workspace.set_host_subtabs(&proj, st);
+            self.sync_profile_chrome();
+            return Ok(self.active_effective_profile());
+        }
+        let chosen = self.resolve_named_profile(target);
+        let candidate = PageProfileOverride {
+            provider_profile: chosen.provider_profile,
+            model: chosen.model,
+            reasoning_effort: chosen.reasoning_effort,
+            approval_mode: chosen.approval_mode,
+            tools_policy: chosen.tools_policy,
+            memory_tier: chosen.default_memory_tier,
+            ..PageProfileOverride::default()
+        };
+        let eff = EffectiveProfile::resolve(
+            &self.workspace.global_profile,
+            tab_prof,
+            Some(&candidate),
+            explicit_confirm,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut stored = candidate;
+        stored.approval_mode = if eff.approval_clamped {
+            None
+        } else {
+            Some(eff.approval_mode)
+        };
+        if eff.explicit_confirm_used {
+            self.workspace
+                .confirmed_pages
+                .insert((proj.clone(), active_id.clone()));
+        } else {
+            self.workspace
+                .confirmed_pages
+                .remove(&(proj.clone(), active_id.clone()));
+        }
+        st = st.set_profile_override(&active_id, Some(stored))?;
+        self.workspace.set_host_subtabs(&proj, st);
+        self.sync_profile_chrome();
+        Ok(eff)
+    }
+
+    pub fn effective_profile_for(&self, project: &str, page_idx: usize) -> EffectiveProfile {
+        let tab = self.workspace.tab_profiles.get(project);
+        let sub = self
+            .workspace
+            .host_subtabs
+            .get(project)
+            .and_then(|st| st.tabs.get(page_idx));
+        let page = sub.and_then(|t| t.profile_override.as_ref());
+        let confirmed = sub.is_some_and(|t| {
+            self.workspace
+                .confirmed_pages
+                .contains(&(project.to_owned(), t.id.clone()))
+        });
+        EffectiveProfile::resolve(&self.workspace.global_profile, tab, page, confirmed)
+            .unwrap_or_else(|_| {
+                EffectiveProfile::resolve(&GlobalProfileDefaults::default(), None, None, false)
+                    .expect("default global profile always resolves")
+            })
+    }
+
+    pub fn active_effective_profile(&self) -> EffectiveProfile {
+        self.effective_profile_for(self.active_project(), self.active_subtab())
+    }
+
+    pub fn page_residency(&self, project: &str, page_idx: usize) -> PageResidency {
+        self.workspace
+            .host_subtabs
+            .get(project)
+            .and_then(|st| st.tabs.get(page_idx))
+            .and_then(|t| t.residency)
+            .unwrap_or(PageResidency::Active)
+    }
+
+    pub fn page_buffers_mut(
+        &mut self,
+        project: &str,
+        page_id: &str,
+    ) -> &mut HibernatablePageBuffers {
+        self.workspace
+            .page_buffers
+            .entry((project.to_owned(), page_id.to_owned()))
+            .or_default()
+    }
+
+    fn current_page_activity(
+        &self,
+        project: &str,
+        page_id: &str,
+        page_idx: usize,
+    ) -> PageActivitySnapshot {
+        let eff = self.effective_profile_for(project, page_idx);
+        let pinned_btw = usize::from(
+            self.workspace
+                .active_btw
+                .get(&(project.to_owned(), page_id.to_owned()))
+                .is_some_and(|b| {
+                    b.pinned || matches!(b.status, BtwStatus::Queued | BtwStatus::Streaming)
+                }),
+        );
+        let pending_approvals = self.project_approvals.get(project).map_or(0, Vec::len);
+        PageActivitySnapshot {
+            phase_idle: !self.busy && self.streaming_job_id.is_none(),
+            is_streaming: self.streaming_job_id.is_some(),
+            pending_approvals,
+            pinned_btw,
+            memory_tier: eff.memory_tier,
+        }
+    }
+
+    fn apply_page_residency_event(
+        &mut self,
+        project: &str,
+        page_idx: usize,
+        event: PageResidencyEvent,
+    ) -> Option<PageResidencyTransition> {
+        let st = self.workspace.ensure_subtabs(project);
+        let page_id = st.tabs.get(page_idx)?.id.clone();
+        let (next_st, tr) = st.transition_residency(&page_id, event).ok()?;
+        self.workspace.set_host_subtabs(project, next_st);
+        let buf = self.page_buffers_mut(project, &page_id);
+        let _ = buf.apply(event);
+        if tr.drop_render_caches {
+            buf.active_stream_scratch.clear();
+            buf.active_stream_scratch.shrink_to(0);
+        }
+        Some(tr)
+    }
+
+    /// Switch L2 Page within the active project, applying 3-state `PageResidency`:
+    /// active streaming/approval/pinned `/btw` -> `BusyBackground` (never drops state);
+    /// quiescent pages -> `Hibernated` (`shrink_to(0)` render caches).
+    pub fn switch_page_with_residency(
+        &mut self,
+        next_index: usize,
+    ) -> Option<PageResidencyTransition> {
+        let proj = self.active_project().to_owned();
+        let st = self.workspace.ensure_subtabs(&proj);
+        if next_index >= st.tabs.len() {
+            return None;
+        }
+        let cur_idx = self.active_subtab();
+        if cur_idx == next_index {
+            return None;
+        }
+        let cur_id = st.tabs[cur_idx].id.clone();
+        let next_id = st.tabs[next_index].id.clone();
+        let act = self.current_page_activity(&proj, &cur_id, cur_idx);
+        let tr = self.apply_page_residency_event(&proj, cur_idx, PageResidencyEvent::Blur(act))?;
+        // Select incoming subtab directly without blocking hot wake on synchronous `git status`.
+        let st_after_blur = self.workspace.ensure_subtabs(&proj);
+        if let Ok(selected) = st_after_blur.select(&next_id) {
+            self.workspace.set_host_subtabs(&proj, selected);
+        }
+        let _ = self.apply_page_residency_event(&proj, next_index, PageResidencyEvent::Focus);
+        self.workspace.checkpoint_dirty = true;
+        self.sync_profile_chrome();
+        Some(tr)
+    }
+
+    /// Switch L1 Project Tab applying 3-state `PageResidency` to the departing
+    /// tab's active page and waking the incoming tab's active page.
+    pub fn switch_tab_with_residency(
+        &mut self,
+        next_tab: usize,
+    ) -> Option<PageResidencyTransition> {
+        if next_tab >= self.project_tab_count() || next_tab == self.active_project_index() {
+            return None;
+        }
+        let prev_proj = self.active_project().to_owned();
+        let prev_st = self.workspace.ensure_subtabs(&prev_proj);
+        let prev_idx = self.active_subtab();
+        let prev_id = prev_st.tabs[prev_idx].id.clone();
+        let act = self.current_page_activity(&prev_proj, &prev_id, prev_idx);
+        let tr =
+            self.apply_page_residency_event(&prev_proj, prev_idx, PageResidencyEvent::Blur(act))?;
+        let _ = self.select_project_tab(next_tab);
+        let next_proj = self.active_project().to_owned();
+        let next_idx = self.active_subtab();
+        let _ = self.apply_page_residency_event(&next_proj, next_idx, PageResidencyEvent::Focus);
+        self.sync_profile_chrome();
+        Some(tr)
+    }
+
+    /// Transition a `BusyBackground` page to `Hibernated` once its live work completes.
+    pub fn notify_background_page_quiesced(
+        &mut self,
+        project: &str,
+        page_idx: usize,
+    ) -> Option<PageResidencyTransition> {
+        let eff = self.effective_profile_for(project, page_idx);
+        let act = PageActivitySnapshot {
+            phase_idle: true,
+            is_streaming: false,
+            pending_approvals: 0,
+            pinned_btw: 0,
+            memory_tier: eff.memory_tier,
+        };
+        let tr = self.apply_page_residency_event(
+            project,
+            page_idx,
+            PageResidencyEvent::BackgroundQuiesced(act),
+        )?;
+        self.sync_profile_chrome();
+        Some(tr)
+    }
+
+    /// Total estimated dirty heap bytes across all currently `Hibernated` pages.
+    pub fn total_hibernated_dirty_bytes(&self) -> usize {
+        self.workspace
+            .page_buffers
+            .values()
+            .filter(|b| b.residency == PageResidency::Hibernated)
+            .map(HibernatablePageBuffers::estimated_dirty_bytes)
+            .sum()
+    }
+
+    /// Synchronize L1 Tab profile pills/accents, L2 Page override badges + calm
+    /// residency glyphs (`◌`/`●`), and palette profile switcher candidates.
+    pub fn sync_profile_chrome(&mut self) {
+        let unicode = self.shell.unicode();
+        self.shell.chrome.clear_profile_badges();
+        let tabs = self.workspace.project_tabs.clone();
+        for proj in &tabs {
+            let tab_prof = self.workspace.tab_profiles.get(proj);
+            let eff =
+                EffectiveProfile::resolve(&self.workspace.global_profile, tab_prof, None, false)
+                    .ok();
+            let accent = tab_prof.and_then(|t| t.accent);
+            let profile_pill = eff
+                .as_ref()
+                .and_then(|e| format_tab_profile_pill(e, unicode));
+            if accent.is_some() || profile_pill.is_some() {
+                self.shell.chrome.set_workspace_profile_badge(
+                    proj.clone(),
+                    ChromeTabProfileBadge {
+                        accent,
+                        profile_pill,
+                    },
+                );
+            }
+        }
+        let active_proj = self.active_project().to_owned();
+        let tab_prof = self.workspace.tab_profiles.get(&active_proj);
+        if let Some(st) = self.workspace.host_subtabs.get(&active_proj) {
+            for (i, sub) in st.tabs.iter().enumerate() {
+                let chrome_page_id = format!("subtab-{i}");
+                let override_pill =
+                    format_page_override_badge(tab_prof, sub.profile_override.as_ref(), unicode);
+                let residency = sub.residency.unwrap_or(PageResidency::Active);
+                let has_pinned_btw = self
+                    .workspace
+                    .active_btw
+                    .get(&(active_proj.clone(), sub.id.clone()))
+                    .is_some_and(|b| b.pinned);
+                if override_pill.is_some() || residency != PageResidency::Active || has_pinned_btw {
+                    self.shell.chrome.set_page_profile_badge(
+                        chrome_page_id,
+                        ChromePageProfileBadge {
+                            override_pill,
+                            residency,
+                            has_pinned_btw,
+                        },
+                    );
+                }
+            }
+        }
+        let palette_profiles: Vec<PaletteProfileEntry> = self
+            .workspace
+            .named_profiles
+            .iter()
+            .map(|(name, p)| PaletteProfileEntry {
+                name: name.clone(),
+                detail: p
+                    .model
+                    .clone()
+                    .or_else(|| p.approval_mode.map(|a| a.as_str().to_owned()))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        self.palette.set_profiles(palette_profiles);
+        self.sync_synergy_chrome();
+        self.dirty = true;
+    }
+
+    /// Launch a zero-Tokio read-only `/btw <question>` side-branch in `--mode tui`,
+    /// opening an instant right-hand Bento split inheriting parent `Arc<LineageSnapshot>`
+    /// with ZERO file copy.
+    pub fn launch_tui_btw(
+        &mut self,
+        question: impl Into<String>,
+        parent_session_id: impl Into<String>,
+        prefix: Arc<LineageSnapshot>,
+        spine: Arc<[SpineEntryV1]>,
+        runner: BtwRunnerFn,
+    ) -> Result<BtwHandle, String> {
+        let q = question.into();
+        let req_id = format!("btw-tui-{}", self.next_toast_id());
+        let mut req = BtwRequest::new(req_id.clone(), parent_session_id, q.clone());
+        req.effective_profile = Some(self.active_effective_profile());
+
+        let shared_extents = prefix.extent_count();
+        let shared_bytes: usize = prefix.extents.iter().map(|e| e.effective_len()).sum();
+        let engine = BtwEngine::default();
+        let handle = engine
+            .spawn_read_only(req, prefix, spine, runner, None)
+            .map_err(|e| e.to_string())?;
+
+        let proj = self.active_project().to_owned();
+        let page_id = self.workspace.ensure_subtabs(&proj).active_id;
+        let state_entry = TuiBtwPaneState {
+            request_id: req_id,
+            question: q.clone(),
+            status: BtwStatus::Streaming,
+            answer: String::new(),
+            error: None,
+            shared_prefix_extents: shared_extents,
+            shared_prefix_bytes: shared_bytes,
+            pinned: true,
+        };
+        self.workspace
+            .active_btw
+            .insert((proj, page_id), state_entry);
+
+        let rec = BentoSlotRecord::new("btw", format!("btw · {}", inline_token(&q, 24)))
+            .with_status(StatusTone::Running)
+            .with_lines([format!("Q: {q}"), "streaming… (Esc cancel)".into()]);
+        self.shell.bento.register_slot(rec);
+        if !self.shell.bento.freeform.slots().iter().any(|s| s == "btw") {
+            let _ = self.shell.bento.split_dir("btw", Direction::Right);
+        }
+        self.sync_profile_chrome();
+        Ok(handle)
+    }
+
+    /// Apply a terminal [`BtwReceipt`] to the active `--mode tui` `/btw` Bento split.
+    pub fn apply_btw_receipt(&mut self, receipt: &BtwReceipt) {
+        let proj = self.active_project().to_owned();
+        let page_id = self.workspace.ensure_subtabs(&proj).active_id;
+        if let Some(entry) = self.workspace.active_btw.get_mut(&(proj, page_id)) {
+            entry.status = receipt.status;
+            entry.answer.clone_from(&receipt.answer);
+            entry.error.clone_from(&receipt.error);
+            entry.pinned = matches!(receipt.status, BtwStatus::Completed);
+            let tone = match receipt.status {
+                BtwStatus::Completed => StatusTone::Ok,
+                BtwStatus::Cancelled => StatusTone::Warn,
+                BtwStatus::Failed => StatusTone::Error,
+                _ => StatusTone::Running,
+            };
+            let mut lines = vec![format!("Q: {}", entry.question)];
+            if !receipt.answer.is_empty() {
+                lines.extend(receipt.answer.lines().take(24).map(str::to_owned));
+            } else if let Some(err) = &receipt.error {
+                lines.push(format!("error: {err}"));
+            } else if matches!(receipt.status, BtwStatus::Cancelled) {
+                lines.push("cancelled".into());
+            }
+            let rec = BentoSlotRecord::new("btw", "btw · side-question")
+                .with_status(tone)
+                .with_lines(lines);
+            self.shell.bento.register_slot(rec);
+        }
+        if !receipt.answer.is_empty() {
+            self.workspace.last_btw_answer = Some(receipt.answer.clone());
+        }
+        self.sync_profile_chrome();
+    }
+
+    /// Cancel/dismiss the active `/btw` side-pane Bento split on the active page.
+    pub fn cancel_tui_btw(&mut self) -> bool {
+        let proj = self.active_project().to_owned();
+        let page_id = self.workspace.ensure_subtabs(&proj).active_id;
+        let removed = self.workspace.active_btw.remove(&(proj, page_id)).is_some();
+        if self.shell.bento.freeform.slots().iter().any(|s| s == "btw") {
+            let _ = self.shell.bento.freeform.close_slot("btw");
+            self.shell.bento.slots.remove("btw");
+        }
+        if removed {
+            self.sync_profile_chrome();
+        }
+        removed
+    }
+
+    pub fn active_btw_state(&self) -> Option<&TuiBtwPaneState> {
+        let proj = self.active_project();
+        let page_id = self
+            .workspace
+            .host_subtabs
+            .get(proj)
+            .map(|st| st.active_id.as_str())
+            .unwrap_or("main");
+        self.workspace
+            .active_btw
+            .get(&(proj.to_owned(), page_id.to_owned()))
+    }
+
+    pub fn copy_last_btw(&self) -> Option<String> {
+        self.active_btw_state()
+            .filter(|b| !b.answer.trim().is_empty())
+            .map(|b| b.answer.clone())
+            .or_else(|| self.workspace.last_btw_answer.clone())
+    }
 }
 
 #[cfg(test)]

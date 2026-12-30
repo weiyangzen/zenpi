@@ -1,9 +1,14 @@
 //! Lean max-2-row Workspace / Page+Worktree chrome bar (`herdr × zenterm`).
 //! Pure projection emitting typed [`ChromeEffect`] mutations; max 2 rows ALWAYS.
 
+use std::collections::BTreeMap;
+
 use crate::synergy::ConnectionPhase;
 use crate::synergy::bento::{PageViewMode, PresetKind};
-use crate::synergy::tokens::ColorDepth;
+use crate::synergy::profile::{
+    EffectiveProfile, PageProfileOverride, PageResidency, ProjectTabProfile,
+};
+use crate::synergy::tokens::{AccentToken, ColorDepth};
 use crate::tui::cells::truncate_end;
 use crate::tui::navigator::visible_path;
 use crate::tui::theme::{BadgeKind, StatusTone, TuiTheme};
@@ -15,6 +20,103 @@ use ratatui::widgets::StatefulWidget;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 pub const CHROME_DRAG_THRESHOLD_COLS: u16 = 2;
+
+/// L1 Tab profile chrome badge (`zenterm` `V182`-aligned, `K0 = 0%`, inline in L1 pill).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChromeTabProfileBadge {
+    pub accent: Option<AccentToken>,
+    pub profile_pill: Option<String>,
+}
+
+/// L2 Page profile override & 3-state residency badge (`V182`-aligned, `K0 = 0%`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChromePageProfileBadge {
+    /// Set ONLY when L2 overrides L1 (e.g. `⚡flash`); `None` means calmly inherited.
+    pub override_pill: Option<String>,
+    pub residency: PageResidency,
+    pub has_pinned_btw: bool,
+}
+
+/// Map a named [`AccentToken`] to its canonical index in [`AccentToken::ALL`].
+pub const fn accent_token_index(token: AccentToken) -> usize {
+    match token {
+        AccentToken::Sage => 0,
+        AccentToken::Cobalt => 1,
+        AccentToken::Amber => 2,
+        AccentToken::Orchid => 3,
+        AccentToken::Teal => 4,
+        AccentToken::Coral => 5,
+    }
+}
+
+/// Format a compact calm L1 Tab profile pill (e.g. `codex·xhigh`), returning `None`
+/// when no profile/model is configured so default tabs stay strictly `K0 = 0%`.
+pub fn format_tab_profile_pill(effective: &EffectiveProfile, unicode: bool) -> Option<String> {
+    let base = effective
+        .provider_profile
+        .as_deref()
+        .or(effective.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sep = if unicode { "·" } else { "-" };
+    match effective
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(effort) => Some(format!("{base}{sep}{effort}")),
+        None => Some(base.to_owned()),
+    }
+}
+
+/// Format a compact L2 Page override badge (e.g. `⚡flash`) ONLY when L2 overrides
+/// L1 profile settings; returns `None` for calmly inherited pages (`K0 = 0%`).
+pub fn format_page_override_badge(
+    tab: Option<&ProjectTabProfile>,
+    page: Option<&PageProfileOverride>,
+    unicode: bool,
+) -> Option<String> {
+    let page = page?;
+    let label = page
+        .provider_profile
+        .as_deref()
+        .or(page.model.as_deref())
+        .or(page.reasoning_effort.as_deref())
+        .or_else(|| page.approval_mode.map(|lvl| lvl.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let same_as_tab = tab.is_some_and(|t| {
+        page.provider_profile == t.provider_profile
+            && page.model == t.model
+            && page.reasoning_effort == t.reasoning_effort
+            && page.approval_mode == t.approval_mode
+    });
+    if same_as_tab {
+        return None;
+    }
+    let bolt = if unicode { "⚡" } else { "*" };
+    let sep = if unicode { "·" } else { "-" };
+    let suffix = match (
+        page.provider_profile.as_deref().or(page.model.as_deref()),
+        page.reasoning_effort.as_deref().filter(|e| !e.is_empty()),
+    ) {
+        (Some(_), Some(eff)) => format!("{label}{sep}{eff}"),
+        _ => label.to_owned(),
+    };
+    Some(format!("{bolt}{suffix}"))
+}
+
+/// Calm residency glyph for unfocused L2 pages (`◌` Hibernated, `●` BusyBackground).
+pub const fn residency_glyph(residency: PageResidency, unicode: bool) -> &'static str {
+    match (residency, unicode) {
+        (PageResidency::Hibernated, true) => "◌",
+        (PageResidency::Hibernated, false) => "o",
+        (PageResidency::BusyBackground, true) => "●",
+        (PageResidency::BusyBackground, false) => "*",
+        (PageResidency::Active, _) => "",
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChromeWorkspace {
     pub id: String,
@@ -317,6 +419,10 @@ pub struct ChromeState {
     pub mouse_capture: bool,
     pub workspace_scroll: usize,
     pub page_scroll: usize,
+    /// Per-workspace L1 accent & compact profile pill (`V182`-aligned, inline in Row 0).
+    pub tab_profiles: BTreeMap<String, ChromeTabProfileBadge>,
+    /// Per-page L2 override pill & 3-state residency indicator (inline in Row 1).
+    pub page_profiles: BTreeMap<String, ChromePageProfileBadge>,
 }
 impl Default for ChromeState {
     fn default() -> Self {
@@ -335,12 +441,32 @@ impl Default for ChromeState {
             mouse_capture: true,
             workspace_scroll: 0,
             page_scroll: 0,
+            tab_profiles: BTreeMap::new(),
+            page_profiles: BTreeMap::new(),
         }
     }
 }
 type RenameResult = (Option<ChromeRenameOutcome>, Option<ChromeEffect>);
 type MouseResult = (ChromeMouseOutcome, Option<ChromeEffect>);
 impl ChromeState {
+    pub fn set_workspace_profile_badge(
+        &mut self,
+        workspace_id: impl Into<String>,
+        badge: ChromeTabProfileBadge,
+    ) {
+        self.tab_profiles.insert(workspace_id.into(), badge);
+    }
+    pub fn set_page_profile_badge(
+        &mut self,
+        page_id: impl Into<String>,
+        badge: ChromePageProfileBadge,
+    ) {
+        self.page_profiles.insert(page_id.into(), badge);
+    }
+    pub fn clear_profile_badges(&mut self) {
+        self.tab_profiles.clear();
+        self.page_profiles.clear();
+    }
     /// ALWAYS `1` or `2` (never expands to a 3rd row on rename error).
     pub fn desired_height(&self) -> u16 {
         let on2 =
@@ -682,14 +808,25 @@ pub fn render_chrome(s: &ChromeState, t: &TuiTheme, a: Rect, b: &mut Buffer, h: 
     let mut pills1 = Vec::with_capacity(s.workspaces.len());
     for (i, ws) in s.workspaces.iter().enumerate() {
         let base = pill_base(s, t, Hit::WorkspaceTab(i), i == s.active_workspace, true);
+        let tab_prof = s.tab_profiles.get(&ws.id);
         let mut bd: Vec<Badge> = ssh_badge(ws, uni, wide, base, t).into_iter().collect();
+        if let Some(pill) = tab_prof
+            .and_then(|tp| tp.profile_pill.as_deref())
+            .filter(|p| !p.is_empty())
+        {
+            bd.push((tr(pill, 16), bs(B::Info)));
+        }
         if let Some(e) = &ws.env_tag {
             bd.push((format!(" {} ", tr(e, 10)), bs(B::Env)));
         }
         if ws.attention_count > 0 {
             bd.push((format!("!{}", ws.attention_count), bs(B::Attention)));
         }
-        let ic = base.fg(t.accent_color(ws.accent_index));
+        let accent_c = tab_prof.and_then(|tp| tp.accent).map_or_else(
+            || t.accent_color(ws.accent_index),
+            |tok| t.accent_token_color(tok),
+        );
+        let ic = base.fg(accent_c);
         let ren = ren_for(s, RT::Workspace(i), 22);
         pills1.push((base, dot, ic, tr(&ws.label, 22), bd, ws.closable, ren));
     }
@@ -723,6 +860,7 @@ pub fn render_chrome(s: &ChromeState, t: &TuiTheme, a: Rect, b: &mut Buffer, h: 
     let mut pills2 = Vec::with_capacity(s.pages.len());
     for (i, p) in s.pages.iter().enumerate() {
         let base = pill_base(s, t, Hit::PageTab(i), i == s.active_page, false);
+        let pg_prof = s.page_profiles.get(&p.id);
         let (ag, ug) = match p.status {
             StatusTone::Running | StatusTone::Reconnecting => ("~", "◐"),
             StatusTone::WaitingApproval => ("!", "◆"),
@@ -731,7 +869,34 @@ pub fn render_chrome(s: &ChromeState, t: &TuiTheme, a: Rect, b: &mut Buffer, h: 
             StatusTone::Disconnected => ("x", "○"),
             _ => ("*", "●"),
         };
+        let (d, ic) = match pg_prof.map(|pp| pp.residency) {
+            Some(PageResidency::Hibernated) => (
+                residency_glyph(PageResidency::Hibernated, uni),
+                base.patch(t.dim_style()),
+            ),
+            Some(PageResidency::BusyBackground) => {
+                let tone = if matches!(p.status, StatusTone::WaitingApproval) {
+                    StatusTone::WaitingApproval
+                } else {
+                    StatusTone::Running
+                };
+                (
+                    residency_glyph(PageResidency::BusyBackground, uni),
+                    base.patch(t.status_style(tone)),
+                )
+            }
+            _ => (
+                [ag, ug][usize::from(uni)],
+                base.patch(t.status_style(p.status)),
+            ),
+        };
         let mut bd = Vec::new();
+        if let Some(ov) = pg_prof
+            .and_then(|pp| pp.override_pill.as_deref())
+            .filter(|o| !o.is_empty())
+        {
+            bd.push((tr(ov, 14), bs(B::Mode)));
+        }
         if let Some(br) = &p.branch {
             let txt = format!("{br_g}{}{}", tr(br, 16), if p.dirty { dg } else { "" });
             bd.push((txt, bs(if p.dirty { B::BranchDirty } else { B::Branch })));
@@ -740,8 +905,6 @@ pub fn render_chrome(s: &ChromeState, t: &TuiTheme, a: Rect, b: &mut Buffer, h: 
             bd.push((format!("!{}", p.attention_count), bs(B::Attention)));
         }
         let lbl = [p.label.as_str(), p.kind.label()][usize::from(p.label.is_empty())];
-        let d = [ag, ug][usize::from(uni)];
-        let ic = base.patch(t.status_style(p.status));
         let ren = ren_for(s, RT::Page(i), 18);
         pills2.push((base, d, ic, tr(lbl, 18), bd, p.closable, ren));
     }

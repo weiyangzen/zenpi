@@ -1,0 +1,112 @@
+{
+  "round": 2,
+  "rubric_sha256": "bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452",
+  "notes": "Round 2 after replacing all 6 Round-1 arithmetic-only Lean lemmas in V20ProverHardening.lean & V21ExtentAndSlabAbi.lean with executable machine semantics + negative counterexample witnesses (frozen Contracts/ untouched) and re-auditing via fresh independent non-author reviewer.",
+  "grades": [
+    {
+      "id": "profile_chrome.soundness_safety",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpp_v6_profiles.sh PASS (tests/tab_page_profile.rs PROF-001..004) && verify/gates/gate_zpo_v6_ssh_btw.sh PASS (tests/ssh_v6_profile_btw.rs fail-closed SSH reconnect non-escalation & env_refs allowlist)."
+    },
+    {
+      "id": "profile_chrome.memory_perf",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpt_v6_profiles_btw.sh PASS (tests/tui_v6_profiles_btw.rs: 50 hibernated pages dirty RAM <= 128 KiB and wake latency < 2.0 ms)."
+    },
+    {
+      "id": "profile_chrome.interop_reuse",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpm_v6_canon.sh PASS: TabPageProfileSpec v1 & PageResidencyState v1 owned in src/synergy/profile.rs with 0 V182 F1-F5 regressions and zenterm MetaMap round-trip."
+    },
+    {
+      "id": "rust_slab_btw.soundness_safety",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpp_v6_slab.sh PASS (src/slab/vm.rs 239 LOC <= 240, 0 ftruncate, 0 SYS_mseal, 28/28 shared Lean slab_abi_v1.tsv vectors in tests/slab_prefix_cache.rs) && verify/gates/gate_zpp_v6_lazy_wire.sh PASS (tests/slab_lazy_wire.rs)."
+    },
+    {
+      "id": "rust_slab_btw.formal_lean",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpm_v6_canon.sh PASS: verify_lean.py self-check (leanchecker + #print axioms on 10 B3ELean theorems) + verify_lean.py stack CERTIFIED on zenpi stack + 28/28 shared slab_abi_v1.tsv conformance vectors."
+    },
+    {
+      "id": "rust_slab_btw.memory_perf",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpp_v6_btw_ceiling.sh PASS + Docs/quality/load/v6-rust-memory-ceiling.json (g_load_idle_median_phys_mib=2.469 MiB <= 5.50 MiB, multi_proc_private_dirty_kib=2528.33 KiB > 512 -> stage2_raisin_escalation_triggered=true, zero-Tokio Condvar(16) + 128K stack)."
+    },
+    {
+      "id": "rust_slab_btw.interop_reuse",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpm_v6_canon.sh + tests/mode_boundary.rs PASS: 0 crate::{tui,ssh} reverse or sibling imports across src/{synergy,slab,core,worktree,protocols}, 100% shared across tui/solo/headless/ssh."
+    },
+    {
+      "id": "raisin_compiler.soundness_safety",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/PLT-022.sh + X86-023.sh + M-027.sh PASS on commit 7c9d6e1 (252/252 regressions, 117/117 twins, 170/170 live pass mutants, 0 survivors, F02/StackTier1 ArenaFreeze rejected)."
+    },
+    {
+      "id": "raisin_compiler.formal_lean",
+      "grade": "good",
+      "evidence": "Fresh Round 2 independent non-author reviewer (conv f064c2b7-f716-4531-a0e6-0b9753789e58) verified Contracts/ untouched, all 6 Round-1 lemmas upgraded to executable machine semantics + negative witnesses (refineEdgeGuardNe, WormInodeState+SIGBUS, sliceRelSpan+OOB, readTableArraySlot+OOB, padTo8), VER-022 & VER-023 PASS (973 public Lean thms, 28/28 TSV, leanchecker + strict axioms, 0 --skip-lean, 100.00/100)."
+    },
+    {
+      "id": "raisin_compiler.interop_reuse",
+      "grade": "good",
+      "evidence": "Independent non-author research reviewer (conv 30e4fcf8-a0a8-4334-b53f-88f6ce52a522) verified 0 .py files, 0 external crates across all 7 Cargo.toml/Cargo.lock files, 0 IoUring, 100% of Closed issues (#49-#56, #8, #25 incl. UDP GSO/GRO + rt_sigprocmask + recvmsg_scm_rights, #7, #24) implemented & tested, #9 honestly deferred."
+    },
+    {
+      "id": "ffi_slab_bridge.soundness_safety",
+      "grade": "good",
+      "evidence": "cargo test --features raisin-slab --test v6_slab_interop -- --nocapture PASS on Apple Silicon Mach-O (backend=raisin-slab-native-ffi native_ffi=true, 10,240 valid & corrupt-tail frames 0-byte divergence, 0 x18, 0 svc, ld64 -dead_strip safe) + Linux x86_64/aarch64 artifacts verified."
+    },
+    {
+      "id": "ffi_slab_bridge.formal_lean",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/VER-023.sh PASS: single Lean 4 V20_22Contracts SlabAbiV1 + ProfileCascadeV1 + LineageGcV1 spec certifies both zenpi and raisin via shared slab_abi_v1.tsv (28/28 vectors)."
+    },
+    {
+      "id": "ffi_slab_bridge.interop_reuse",
+      "grade": "good",
+      "evidence": "verify/gates/gate_zpm_v6_canon.sh + ../raisin/verify/artifacts/raisin_slab_kernel{_arm64,}.h: single SlabABI v1 wire format & auto-generated C99 header serves zenpi FFI, raisin-pi, and ConformanceRunner."
+    },
+    {
+      "id": "raisin_pi_merge.soundness_safety",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/PLT-026.sh + X86-024.sh + commit 7c9d6e1 PASS: 16B-key TLS 1.3 0x1301, RSA-2048/P-256 CertificateVerify + .roslab SPKI pins, HRR cipher selection, NewSessionTicket skip, tls13_seal_gather, Zygote fork FD isolation & getrandom re-seed."
+    },
+    {
+      "id": "raisin_pi_merge.formal_lean",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/VER-024.sh + M-025.sh + M-027.sh PASS: Proofs.V22AesAndZygote.v22_all_sound certified by external leanchecker + strict axioms + b3elean self-check & stack (97 nodes, 188 edges)."
+    },
+    {
+      "id": "raisin_pi_merge.memory_perf",
+      "grade": "good",
+      "evidence": "../raisin/verify/GRAND_TABLE_V130_ARM64.md + GRAND_TABLE_V120_PI.md linted via raisin table --lint-file: Zen 4 200-proc Zygote 17.0 KiB/proc marginal PSS (<=450 KiB), 16.0 KiB attach (<=96 KiB), 100% Shared_Clean, 0.0 KiB frozen CoW dirty."
+    },
+    {
+      "id": "raisin_pi_merge.interop_reuse",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/M-027.sh PASS: 97/97 [x], 0 .py, 0 crates, SPDX clean, 12/13 issues honestly closed (#9 deferred), cleanly merged & pushed to origin/main."
+    },
+    {
+      "id": "arm64_mikrotik.soundness_safety",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/ARM-001.sh + ARM-002.sh + ARM-003.sh PASS: ARMv8.0-A LL/SC baseline (0 LSE, 0 x18), runtime AT_HWCAP + AT_PAGESZ (64 KiB p_align), 100% asm-generic syscalls, Darwin Mach-O 0 svc / 0 x18 + ld64 -dead_strip verified live."
+    },
+    {
+      "id": "arm64_mikrotik.formal_lean",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/VER-025.sh PASS: V24Arm64Contracts.lean untouched, Proofs.V24Arm64Refinement.v24_all_sound certified by external leanchecker + strict axiom allowlist + live raisin-verify score 100.00/100."
+    },
+    {
+      "id": "arm64_mikrotik.memory_perf",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/ARM-002.sh + M-027.sh PASS: raisin-pi-arm64=241,408 B (235.8 KiB <= 256 KiB), attach=7,232 B (7.1 KiB <= 64 KiB), MikroTik FROM scratch tar=253,440 B (247.5 KiB = 0.19% of 128 MB flash <= 512 KiB)."
+    },
+    {
+      "id": "arm64_mikrotik.interop_reuse",
+      "grade": "good",
+      "evidence": "../raisin/verify/gates/PLT-027.sh + M-027.sh + zenpi tests/v6_slab_interop.rs PASS: shared platform/raisin_core/src/codegen_common.rs with 0 x86<->arm imports, 56/56 stdlib modules compiled for aarch64, #24 closed, Apple Silicon zenpi links raisin_slab_kernel_arm64.o natively."
+    }
+  ]
+}

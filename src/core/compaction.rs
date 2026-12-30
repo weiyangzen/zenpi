@@ -565,8 +565,12 @@ impl Agent {
                 "resolve interrupted operations before compaction".into(),
             ));
         }
-        let source_turns = self.session.turns().len();
-        let before = crate::context::estimate_tokens(&self.context_source_for_provider()?);
+        let source_turns = self.session.turn_count();
+        let before = if self.session.is_slab_backed() {
+            crate::context::estimate_tokens_from_views(self.session.iter_turn_views())
+        } else {
+            crate::context::estimate_tokens(&self.context_source_for_provider()?)
+        };
         let previous = self
             .session
             .latest_semantic_checkpoint(crate::context::ContextBudget {

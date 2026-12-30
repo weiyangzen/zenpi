@@ -118,6 +118,8 @@ fn parse_saved_subtabs(subs: Vec<SubTab>, active_subtab: usize) -> Option<Subtab
             root: PathBuf::from(t.root),
             kind: SubtabKind::from(&t.kind),
             concurrency: t.concurrency.clamp(1, 64),
+            profile_override: None,
+            residency: None,
         })
         .collect();
     if tabs.is_empty() {
@@ -440,6 +442,8 @@ impl TuiState {
             root,
             kind: SubtabKind::InPlace,
             concurrency: 1,
+            profile_override: None,
+            residency: None,
         });
         st.active_id = id;
         self.workspace.host_subtabs.insert(p, st);

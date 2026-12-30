@@ -515,12 +515,12 @@ impl Agent {
             .ok_or_else(|| AgentError::Recovery("unknown tool operation is not pending".into()))?;
         // A crash before result persistence leaves an unmatched assistant
         // call. Supply a truthful error, never an invented successful output.
-        if !self.session.turns().iter().any(|turn| {
-            (turn.role == TurnRole::Tool
-                || (pending.tool == "user_shell" && turn.role == TurnRole::User))
+        if !self.session.iter_turn_views().any(|turn| {
+            (turn.role() == TurnRole::Tool
+                || (pending.tool == "user_shell" && turn.role() == TurnRole::User))
                 && turn
-                    .metadata
-                    .as_ref()
+                    .metadata_cow()
+                    .as_deref()
                     .and_then(|metadata| metadata.get("operation_id"))
                     .and_then(Value::as_str)
                     == Some(operation_id)

@@ -82,9 +82,22 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
   - capability: [v5-occam-teardown, ssh-disconnect-recovery]
   - canon: [C-ZPI-V5-REFACTOR-SPEC, C-V5-CARBON-GRILL]
 
+- [x] [ZPO-006] SSH Workspace L1/L2 Profile Reconnect Non-Escalation Guard & Remote Headless LF-JSONL `/btw` Routing (`src/ssh/{recovery,transport}.rs`, `tests/ssh_v6_profile_btw.rs`): preserve resolved L1/L2 `ApprovalMode` and `tools_policy` inside `SessionRecoverySnapshot` across SSH disconnect/reconnect cycles in `src/ssh/recovery.rs` (fail-closed: never silently relax a `ReadOnly` page back to `WorkspaceWrite` on reconnect, zero plaintext secrets or literal env values sent across recovery checkpoints); route `/btw <question>` on remote `ssh://` workspaces over the existing LF-JSONL headless transport in `src/ssh/transport.rs` with zero local `mmap` attempts on remote paths and instant cancel propagation; lock end-to-end fault-injection coverage in `tests/ssh_v6_profile_btw.rs`
+  - layer: L8
+  - depends_on: [zpm#ZPM-001, zpp#ZPP-001, ZPO-005, zpp#ZPP-014, zpp#ZPP-017]
+  - owned_paths: src/ssh/recovery.rs, src/ssh/transport.rs, tests/ssh_v6_profile_btw.rs, verify/gates/gate_zpo_v6_ssh_btw.sh
+  - oracle: verify/gates/gate_zpo_v6_ssh_btw.sh
+  - tier: T2
+  - budget: loc<1200
+  - est_loc: 680
+  - estimate_basis: src/ssh/recovery.rs effective-profile reconnect guard (~210) + src/ssh/transport.rs remote LF-JSONL /btw routing (~210) + tests/ssh_v6_profile_btw.rs & gate (~260)
+  - capability: [ssh-profile-remote-btw, tab-page-layered-profiles, ssh-disconnect-recovery]
+  - canon: [C-ZPI-V6-MEM-PROFILE-SPEC, C-V6-CARBON-GRILL]
+
 ## Decisions
 
 - DECIDE fail_closed_ssh_on_reconnect=true because silent host-key changes during an auto-reconnect loop can indicate an active MITM attack; `ZPO-002` MUST re-verify `known_hosts` on every reconnect attempt and immediately halt auto-reconnect into an explicit MITM alert state if the remote fingerprint changes.
 - DECIDE non_blocking_reconnect_per_host=true because a dropped VPN or Wi-Fi switch on one remote host must NEVER stall local workspaces, local PTYs, or other healthy hosts; every SSH transport and backoff loop runs asynchronously off the TUI thread and publishes immutable status snapshots via `src/synergy`.
 - DECIDE idempotent_sequence_replay_over_reconnect=true because restarting a headless `pi` prompt from scratch after a brief SSH blip causes duplicate file writes or commands; `ZPO-002` pairs remote durable job supervision with `zenpi`'s existing `from_sequence` JSONL cursor so reattachment is lossless and idempotent.
 - DECIDE preserve_ssh_recovery_during_v5_slimming=true because SSH disconnect scene recovery (`ZPO-001..004`) is an explicit cross-repo synergy commitment with `zenterm`; `ZPO-005` trims uncalled boilerplate and relocates inline tests without dropping any TOFU/MITM, `ProxyJump`, reconnect, or `SeenSequenceTracker` capability.
+- DECIDE ssh_reconnect_enforces_effective_profile_and_remote_btw_uses_lf_jsonl=true because reconnecting a remote SSH tab without preserving its L1/L2 `ApprovalMode` would silently escalate a `ReadOnly` workspace on blip recovery, and attempting local `mmap` on an `ssh://` session path fails; keeping `SessionRecoverySnapshot` in `src/synergy/` and routing remote `/btw` via LF-JSONL preserves zero leaf-to-leaf coupling.

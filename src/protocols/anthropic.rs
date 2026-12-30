@@ -90,6 +90,25 @@ pub(crate) fn validate_effort(model: &str, effort: Option<&str>) -> Result<(), B
     Ok(())
 }
 
+/// Build a zero-copy `ContentAtomV1` scatter-gather Anthropic Messages body (`ZPP-016`).
+pub(crate) fn build_scatter_body<'a>(
+    model: &str,
+    system_prompt: Option<&str>,
+    max_tokens: u64,
+    turns: &[crate::session::TurnView<'a>],
+    ephemeral_btw_question: Option<&str>,
+    rolling_cache_control: bool,
+) -> super::scatter::ScatterWirePlan<'a> {
+    super::scatter::build_anthropic_scatter_body(
+        model,
+        system_prompt,
+        max_tokens,
+        turns,
+        ephemeral_btw_question,
+        rolling_cache_control,
+    )
+}
+
 pub(crate) fn validate_history_wire(turns: &[Turn], wire: &str) -> Result<(), BackendError> {
     for turn in turns {
         for a in turn

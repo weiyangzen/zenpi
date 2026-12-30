@@ -9,7 +9,7 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
 > **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) + v4.1 Linge 4-PR (`4/4 [x]`) + v5 Full Occam Teardown, `--solo`, 3-Tier Memory/Blob Offload, `pi`-Parity GPT/Codex & Visual Anti-Slop Wave (`11/11 [x]`) — ALL `41/41 [x]` ACCEPTED**.
+> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) + v4.1 Linge 4-PR (`4/4 [x]`) + v5 Full Occam Teardown (`11/11 [x]`) + v6 Cross-Repo Tab/Page Profile + Asymmetric Non-Shrinking WORM `PROT_READ` Engine + Frozen `well-v1` Rubric (`100.0/100` Round 2) + Multi-Arch `raisin-slab` FFI & `raisin` ARM64/MikroTik Wave (`8/8 [x]` in `zenpi` + `22/22 [x]` in `../raisin` `97/97 [x]`, `19/19` Carbon Audit Locked) — ALL `49/49 [x]` ACCEPTED**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -54,6 +54,10 @@ flowchart TD
 | C-ZPI-V5-REFACTOR-SPEC | `blueprints/ZENPI_V5_REFACTOR_SPEC.md` | 2026-12-25 | V | ZPM-009, ZPP-009..013, ZPO-005, ZPT-011..013, ZPM-010 |
 | C-PI-CODEX-SOLO-LEARN | `Docs/learn/pi-codex-solo/PI_CODEX_SOLO_1TO1_LEARN.md` | bbb61e34a+b3b3d262 | V | ZPM-009, ZPP-012, ZPP-013, ZPT-011, ZPT-012, ZPM-010 |
 | C-V5-CARBON-GRILL | `Docs/learn/v5-full-audit/V5_FULL_AUDIT_GRILL_RECEIPT.md` | 4089754f | V | ZPM-009, ZPP-009..013, ZPO-005, ZPT-011..013, ZPM-010 |
+| C-ZPI-V6-MEM-PROFILE-SPEC | `blueprints/ZENPI_V6_MEMORY_PROFILE_RAISIN_SPEC.md` | 2026-12-29-r2 | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
+| C-V6-CARBON-GRILL | `Docs/learn/v6-carbon-grill/V6_CARBON_GRILL_RECEIPT.md` | 2026-12-29 | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
+| C-V6-WELL-RUBRIC | `verify/rubrics/v6_rubric.json` | bac169ce01037d4b | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
+| C-RAISIN-ZENPI-SUB-SPEC | `../raisin/docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md` | zenpi-branch-r3-arm64 | V | ZPM-011, ZPM-012, ZPP-015, ZPP-017 |
 
 ## Checklist
 
@@ -170,6 +174,31 @@ flowchart TD
   - estimate_basis: Cargo.toml/bench_runtime/runtime-budget-v2 (~110) + hard-delete folder_source/directory_picker & Zone/ZoneModels removal (~240) + RunMode::Solo & default_mode CLI/config wiring (~170) + tests/mode_boundary/config/directory_picker & README (~230) + closure gate (~210)
   - canon: [C-ZPI-V5-REFACTOR-SPEC, C-PI-CODEX-SOLO-LEARN, C-V5-CARBON-GRILL]
 
+- [x] [ZPM-011] Freeze `zenpi` v6 Master Canon, Byte-Exact `SlabABI v1`, Frozen `well-v1` Cartesian Rubric, Carbon 19/19 Grill Lock-In, ARM64/MikroTik 128 MB Flash Addendum & Dual-Repo `b3elean` Gate (`blueprints/ZENPI_V6_MEMORY_PROFILE_RAISIN_SPEC.md`, `blueprints/federated_raisin_zenpi_stack.json`, `Docs/learn/v6-carbon-grill/V6_CARBON_GRILL_RECEIPT.md`, `verify/rubrics/v6_{axes,rubric}.json`): freeze the 3-stage plan with all 13 `[P0-TRAP]`, 4 `[P1-ADJUST]`, and 2 `[P2-OPTIMIZE]` Carbon findings resolved plus Wave-24 Native ARM64 (`#24` -> `12/13` issues closed, freestanding `<= 256 KiB` static `aarch64` ELF64 for 128 MB MikroTik flash vs `4.5 MB` Rust, and Apple Silicon Mach-O `.o` FFI on `../raisin` branch `zenpi` leaving `main` untouched); lock the `21`-criterion / `17`-veto `well-v1` Cartesian rubric (`rubric_sha256: bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`); validate both repo stacks, boundaries (incl. `0` `x86 <-> arm` leaf imports), fresh Gantts, Rust `crate::{tui,ssh}` import boundaries, **`verify_lean.py self-check` + `verify_lean.py stack` on BOTH repos**, zero `.py` files + SPDX in `raisin`, cross-repo contract integrity, and `zenterm x zenpi` synergy via `verify/gates/gate_zpm_v6_canon.sh`
+  - layer: L5
+  - learn_shard: false
+  - depends_on: [ZPM-010]
+  - owned_paths: blueprints/ZENPI_V6_MEMORY_PROFILE_RAISIN_SPEC.md, blueprints/federated_raisin_zenpi_stack.json, blueprints/blueprint_stack.json, Docs/learn/v6-carbon-grill/, verify/rubrics/, verify/gates/gate_zpm_v6_canon.sh
+  - oracle: verify/gates/gate_zpm_v6_canon.sh
+  - tier: T0
+  - budget: loc<1200
+  - est_loc: 720
+  - estimate_basis: ZENPI_V6_MEMORY_PROFILE_RAISIN_SPEC.md (~230) + V6_CARBON_GRILL_RECEIPT.md (~90) + v6_{axes,rubric}.json (~210) + federated_raisin_zenpi_stack.json & gate_zpm_v6_canon.sh (~190)
+  - canon: [C-ZPI-V6-MEM-PROFILE-SPEC, C-V6-CARBON-GRILL, C-V6-WELL-RUBRIC, C-RAISIN-ZENPI-SUB-SPEC]
+
+- [x] [ZPM-012] Wire v6 CLI (`zenpi profile`, `zenpi btw`), Multi-Arch `raisin-slab` FFI Bridge (`linux/x86_64` + `linux/aarch64` MikroTik + `macos/aarch64` Mach-O), AST Boundary Test, Frozen `well-v1` Rubric Scoring & Cross-Repo Closure (`teardown`): expose `zenpi profile list|show|set` and `zenpi btw --parent <session_id> <prompt>` in `src/main.rs` / `src/lib.rs`; add optional Cargo feature `raisin-slab` linking `../raisin`'s Lean-4-certified `raisin_slab_kernel.o` (`<= 6` GPRs/export) natively across **Linux `x86_64` (`x86#X86-023`), Linux `aarch64` (`arm#ARM-001`/`ARM-002`), AND macOS Apple Silicon `aarch64` Mach-O (`arm#ARM-003`)** via `build.rs` + audited `src/slab/ffi.rs` (`<= 120 LOC`) with clean zero-warning pure-Rust fallback on unsupported targets (preserving `cargo clippy/test --all-features` everywhere!) and `0`-byte differential parity across `10,000+` valid & corrupt-tail frames in `tests/v6_slab_interop.rs` + shared Lean `slab_abi_v1.tsv`; add full Rust `crate::{tui,ssh}` boundary check to `tests/mode_boundary.rs`; run `tools/bench_memory_ceiling.py` (`zpp#ZPP-017`) verifying `G-LOAD(2000)` `VmRSS <= 5.50 MiB`, `100%` clean prefix sharing, and Stage-1 ceiling receipt (`> 512 KiB/proc` multi-proc `Private_Dirty` or `128 MB` flash budget triggers Stage-2/3), score against frozen `verify/rubrics/v6_rubric.json` (`rubric-score --expected-sha bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`), emit single unified per-column medal Grand Table (`🏅 🥈 🥉`), update `README.md`, and pass `verify/gates/gate_zpm_v6_closure.sh` (full `G-RUST`, `verify_lean.py self-check` + `verify_lean.py stack`, `gate_zpm_v6_canon.sh`, and `../zenterm/verify/gates/gate_synergy_blueprints.sh`)
+  - layer: L9
+  - teardown: true
+  - depends_on: [ZPM-010, ZPM-011, zpp#ZPP-017, zpo#ZPO-006, zpt#ZPT-014]
+  - owned_paths: Cargo.toml, Cargo.lock, build.rs, src/slab/ffi.rs, src/slab/mod.rs, src/main.rs, src/lib.rs, tests/mode_boundary.rs, tests/v6_slab_interop.rs, README.md, verify/gates/gate_zpm_v6_closure.sh
+  - oracle: verify/gates/gate_zpm_v6_closure.sh
+  - tier: T2
+  - budget: loc<1600
+  - est_loc: 860
+  - estimate_basis: Cargo.toml/build.rs/src/slab/ffi.rs multi-arch FFI (~240) + src/main.rs/lib.rs CLI wiring (~140) + tests/{mode_boundary,v6_slab_interop}.rs (~280) + README.md & gate_zpm_v6_closure.sh (~200)
+  - capability: [tab-page-layered-profiles, prot-read-lineage-extent, lazy-slab-turnview-wire, two-tier-btw-roslab, ssh-profile-remote-btw, raisin-slab-ffi-bridge]
+  - canon: [C-ZPI-V6-MEM-PROFILE-SPEC, C-V6-CARBON-GRILL, C-V6-WELL-RUBRIC, C-RAISIN-ZENPI-SUB-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -177,3 +206,8 @@ flowchart TD
 - DECIDE preserve_headless_rss_ceiling=6_5_mib because `zenpi`'s core competitive edge is running `2,000` headless Rust `pi` agents at `~5.8 MiB` p99 idle RSS; `ZPM-003` gates `G-LOAD(2000)` so TUI craft and SSH transport modules add zero idle memory regression in `--mode headless`.
 - DECIDE solo_is_headless_plus_thin_main_screen_shell=true because hiding panels inside `SynergyTuiShell`/`ProjectRuntimeHost` would still force `EnterAlternateScreen`, `EnableMouseCapture`, multi-project pools, and 28k LOC of workbench state (destroying native scrollback, copy/paste, and `pi`'s minimal ethos), whereas building `src/tui/solo/` (`<= 1,450` LOC) directly over `core::Agent` + `InlineTerminal` + reused pure widgets (`composer`, `approvals`, `palette`, `theme`) achieves true `pi`/`codex` craft with zero forked engine.
 - DECIDE separate_idle_fleet_from_active_and_multimodal_memory=true because keeping `G-LOAD(2000)` idle RSS `<= 5.0 MiB` via lazy `0 B` working buffers while allocating generous active own-session (`4 MiB` async / `16–32 MiB` working window) + inter-session (`8 MiB` host comm ring / `32 MiB` streaming `SessionMailbox`) buffers and offloading large multimodal/mail blobs to `0600` disk files (`MediaBlobStore`) lets `zenpi` excel at both 2,000-agent fleets AND heavy single/multi-session multimodal coding with GPT-5/Codex.
+- DECIDE push_rust_prot_read_to_limit_before_raisin_escalation=true because Stage 1 (`ZPP-014..016`, `ZPT-014`) delivers immediate zero-OS-mod gains (`~24 KiB` in-process `/btw` prefix RSS and `100%` physical prefix page sharing via asymmetric WORM `PROT_READ|MAP_SHARED`) while producing the exact empirical multi-process RSS floor (`~3–6 MiB/proc`) that justifies Stage 2 (`raisin_slab_kernel.o` FFI) and Stage 3 (Zygote `raisin-pi`) on `../raisin`'s isolated `zenpi` branch without risking `raisin/main`.
+- DECIDE tab_page_layered_profile_with_lazy_hibernation=true because `zenpi` workspaces mirror `zenterm`'s L1 Tab / L2 Page hierarchy, and resolving sparse `Global -> L1 Tab -> L2 Page` overlays with 3-state `PageResidency::{Active, BusyBackground, Hibernated}`, allowlisted key-only `env_refs`, and non-escalating `ApprovalMode` (preserved across SSH reconnects in `ZPO-006`) keeps 50+ cold pages under `<= 128 KiB` dirty RAM without ever losing live streaming turns, approvals, or pinned `/btw` questions.
+- DECIDE non_shrinking_worm_slab_and_zero_tokio_btw=true because Carbon's forensic audit proved `flock(LOCK_SH)`+`close(fd)` releases locks immediately on macOS XNU (`SIGBUS` risk on `ftruncate`), `SYS_mseal` breaks `SYS_munmap` (`-EPERM`), and `zenpi` forbids `tokio`; enforcing the Strict Non-Shrinking WORM Inode Law (`0` `ftruncate` on live slabs, `0` `SYS_mseal` on dynamic VMAs, exact `32B` zero-padding LE `SpineEntryV1`, `Arc<MmapSegment>` remap) plus zero-Tokio `Condvar(16)` + `128 KiB`-stack `/btw` and `cfg(linux+x86_64)` FFI fallback guarantees cross-OS soundness and 100% `--all-features` green builds on macOS arm64 and Linux x86-64.
+- DECIDE freeze_well_v1_rubric_and_dual_b3elean_cert=true because locking `verify/rubrics/v6_rubric.json` (`21` criteria, `17` hard vetoes, `scoring: "well-v1"`, `sha256: bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`) alongside `verify_lean.py self-check` + `verify_lean.py stack` on both repos and shared read-only Lean 4 `V20_22Contracts.lean` + `V24Arm64Contracts.lean` + `slab_abi_v1.tsv` prevents tautological proof theater and catches concentrated soundness regressions before merge.
+- DECIDE promote_raisin_arm64_for_mikrotik_128mb_flash_and_apple_macho=true because MikroTik ARM64 routers carry only `128 MB` on-board flash where a `4.5 MB` Rust binary + rootfs/dirty RSS is prohibitive; promoting Raisin `#24` into Wave-24 (`arm` leaf + Rule-of-Two `codegen_common.rs`, `0` `x86 <-> arm` imports) delivers `<= 256 KiB` static ARMv8.0-A `raisin-pi` (`<= 512 KiB` RouterOS `FROM scratch` tar, `< 0.4%` of 128 MB flash) AND native Apple Silicon `Mach-O` `raisin_slab_kernel_arm64.o` FFI for `zenpi#ZPM-012`, honestly closing `12/13` Raisin open issues.

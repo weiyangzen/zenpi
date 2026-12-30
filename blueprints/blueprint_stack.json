@@ -11,7 +11,12 @@
     "L1",
     "L2",
     "L3",
-    "L4"
+    "L4",
+    "L5",
+    "L6",
+    "L7",
+    "L8",
+    "L9"
   ],
   "blueprints": [
     {
@@ -63,7 +68,13 @@
     "pi-gpt-responses-parity",
     "subagent-session-bus",
     "solo-minimal-tui",
-    "antislop-theme-render"
+    "antislop-theme-render",
+    "tab-page-layered-profiles",
+    "prot-read-lineage-extent",
+    "lazy-slab-turnview-wire",
+    "two-tier-btw-roslab",
+    "ssh-profile-remote-btw",
+    "raisin-slab-ffi-bridge"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

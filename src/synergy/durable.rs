@@ -652,6 +652,7 @@ impl SceneCheckpoint {
             pty_ids: page.panes.iter().map(|pane| pane.pty_id.clone()).collect(),
             headless_sequences,
             scrollback_tail: BTreeMap::new(),
+            effective_profile: None,
             updated_ms: self.updated_ms,
         })
     }

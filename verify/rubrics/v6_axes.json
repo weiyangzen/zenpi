@@ -1,0 +1,310 @@
+{
+  "title": "ZenPi v6 x Raisin zenpi-Branch Unified well-v1 Acceptance & Safe-Merge Rubric",
+  "scoring": "well-v1",
+  "target_score": 94.0,
+  "normalize_weights": true,
+  "default_check_type": "gate",
+  "default_oracle": "verify/gates/gate_zpm_v6_closure.sh",
+  "grade_scale": {
+    "good": 1.0,
+    "mid": 0.5,
+    "poor": 0.0
+  },
+  "axes": [
+    {
+      "name": "surface",
+      "values": [
+        {
+          "id": "profile_chrome",
+          "label": "L1/L2 Profiles & 3-State Hibernation",
+          "weight": 1.0
+        },
+        {
+          "id": "rust_slab_btw",
+          "label": "ZenPi Rust PROT_READ Slab & Zero-Tokio /btw",
+          "weight": 1.4
+        },
+        {
+          "id": "raisin_compiler",
+          "label": "Raisin W21-22 Prover, [T;N], ExtentPool & ArenaFreeze",
+          "weight": 1.4
+        },
+        {
+          "id": "ffi_slab_bridge",
+          "label": "Cross-Repo SlabABI v1 & raisin_slab_kernel.o FFI",
+          "weight": 1.2
+        },
+        {
+          "id": "raisin_pi_merge",
+          "label": "Raisin W23 AES-GCM/TLS, Zygote raisin-pi & Safe-Merge",
+          "weight": 1.3
+        },
+        {
+          "id": "arm64_mikrotik",
+          "label": "Raisin W24 ARM64 Backend, MikroTik 128 MB Flash & Apple Silicon Mach-O",
+          "weight": 1.3
+        }
+      ]
+    },
+    {
+      "name": "property",
+      "values": [
+        {
+          "id": "soundness_safety",
+          "label": "VM, Memory, Concurrency & Security Soundness",
+          "weight": 1.6
+        },
+        {
+          "id": "formal_lean",
+          "label": "Non-Tautological Lean 4 & b3elean --cert",
+          "weight": 1.3
+        },
+        {
+          "id": "memory_perf",
+          "label": "Physical PSS/RSS Ceiling, Latency & KV-Cache Hit",
+          "weight": 1.3
+        },
+        {
+          "id": "interop_reuse",
+          "label": "3-Repo Platform Reuse, Boundaries & Honest Closure",
+          "weight": 1.0
+        }
+      ]
+    }
+  ],
+  "excluded_cells": [
+    {
+      "axis_tuple": [
+        "profile_chrome",
+        "formal_lean"
+      ],
+      "reason": "DECIDE deduplicate_profile_formal_cell=true because ProfileCascadeV1 non-escalation is formally proved once in shared ffi_slab_bridge.formal_lean (VER-023) rather than duplicating a separate UI-chrome Lean cell."
+    },
+    {
+      "axis_tuple": [
+        "raisin_compiler",
+        "memory_perf"
+      ],
+      "reason": "DECIDE benchmark_runtime_surfaces_not_ir=true because runtime PSS/latency is measured on rust_slab_btw, ffi_slab_bridge, and raisin_pi_merge silicon gates while raisin_compiler gates compile-time DBM node bounds under soundness_safety."
+    },
+    {
+      "axis_tuple": [
+        "ffi_slab_bridge",
+        "memory_perf"
+      ],
+      "reason": "DECIDE merge_ffi_perf_into_rust_and_zygote_tables=true because FFI decode throughput and PSS delta are scored in the unified Grand Table under rust_slab_btw.memory_perf and raisin_pi_merge.memory_perf."
+    }
+  ],
+  "cell_overrides": {
+    "profile_chrome.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpp_v6_profiles.sh && verify/gates/gate_zpo_v6_ssh_btw.sh",
+      "anchors": {
+        "good": "0 implicit approval escalations (local + SSH reconnect), 0 literal values or LD_*/DYLD_*/PATH/HOME/SSH_*/GIT_SSH* keys in env_refs, 3-state PageResidency preserves live streaming/approvals/pinned /btw, K0=0%.",
+        "mid": "Non-escalation and 0 secrets hold, but minor edge gap in SSH reconnect or hibernation cache trim.",
+        "poor": "Any approval escalation, secret/env value persisted in checkpoint, or live turn/btw data loss on tab switch."
+      }
+    },
+    "profile_chrome.memory_perf": {
+      "veto": false,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpt_v6_profiles_btw.sh",
+      "anchors": {
+        "good": "50 hibernated pages add <= 128 KiB private dirty RAM total (< 3 KiB/page) and wake in < 2.0 ms.",
+        "mid": "50 hibernated pages add <= 512 KiB private dirty RAM and wake in < 5.0 ms.",
+        "poor": "> 512 KiB dirty RAM for 50 hibernated pages or >= 5.0 ms wake latency."
+      }
+    },
+    "profile_chrome.interop_reuse": {
+      "veto": false,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpm_v6_canon.sh",
+      "anchors": {
+        "good": "TabPageProfileSpec v1 & PageResidencyState v1 live in src/synergy/profile.rs with 0 V182 F1-F5 regressions and clean zenterm MetaMap round-trip.",
+        "mid": "Schema lives in src/synergy/profile.rs with minor adapter glue.",
+        "poor": "Duplicated profile structs across TUI/SSH/Solo or V182 F1/F5 canvas occlusion reintroduced."
+      }
+    },
+    "rust_slab_btw.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpp_v6_slab.sh && verify/gates/gate_zpp_v6_lazy_wire.sh",
+      "anchors": {
+        "good": "32B zero-padding SpineEntryV1, non-shrinking WORM GC (0 ftruncate on live slabs, 0 flock-close race on macOS/Linux), 0 SYS_mseal on dynamic VMAs, dynamic Arc<MmapSegment> remap safe, all 8 RecordKinds + MediaBlobStore GC + EXDEV fallback green.",
+        "mid": "All WORM/CRC/RecordKind invariants hold; minor fallback copy overhead on EXDEV.",
+        "poor": "Any SIGBUS/SIGSEGV hazard, uninitialized padding write, lost non-Turn record, or MediaBlobStore GC deleting active slab blobs."
+      }
+    },
+    "rust_slab_btw.formal_lean": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpm_v6_canon.sh",
+      "anchors": {
+        "good": "verify_lean.py self-check (leanchecker + #print axioms on 10 B3ELean theorems) + verify_lean.py stack pass on zenpi stack AND zenpi passes 100% of shared Lean ConformanceRunner slab_abi_v1.tsv vectors.",
+        "mid": "b3elean stack passes without self-check or <100% edge vectors.",
+        "poor": "b3elean fails or zenpi diverges from Lean SlabABI v1 vectors."
+      }
+    },
+    "rust_slab_btw.memory_perf": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpp_v6_btw_ceiling.sh",
+      "anchors": {
+        "good": "100 MiB prefix x 21 shares 100% clean pages, marginal zero-Tokio in-proc /btw PSS <= 48 KiB (128 KiB stack + Condvar(16)), fork write <= 0.5 KiB, G-LOAD(2000) VmRSS <= 5.50 MiB, and Stage-1 ceiling receipt triggers Stage-2 iff multi-proc Rust Private_Dirty floor > 512 KiB/proc.",
+        "mid": "100% prefix sharing and G-LOAD(2000) <= 5.50 MiB pass; marginal /btw PSS 48..128 KiB.",
+        "poor": "G-LOAD(2000) > 5.50 MiB, eager Vec<Turn> heap inflation remains, tokio added, or prefix pages duplicated."
+      }
+    },
+    "rust_slab_btw.interop_reuse": {
+      "veto": false,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpm_v6_canon.sh",
+      "anchors": {
+        "good": "100% reuse across --mode tui, --solo, --mode headless, dag_spawn & SSH; Rust AST/import scan confirms 0 crate::{tui,ssh} reverse/sibling imports across all platform dirs.",
+        "mid": "Shared across all modes with minor wrapper duplication.",
+        "poor": "Any platform -> leaf or leaf -> leaf import violation."
+      }
+    },
+    "raisin_compiler.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/PLT-022.sh && ../raisin/verify/gates/X86-023.sh",
+      "anchors": {
+        "good": "All #49-#53,#56 prover fixes sound (1-pivot Fourier-Motzkin DBM splice, finite CFG slice_len_intervals meet, strict unsigned/shift-width guard), [T;N] runtime+SoA parity 5-way green, ArenaFreeze rejects Tier-1 stack arenas & F02 sibling aliases & MemCopy/crypto/OsCall writes, 0 SYS_mseal in ArenaFreeze.",
+        "mid": "All soundness checks hold; [T;N] restricts nested arrays cleanly via diagnostic.",
+        "poor": "Any F02/F04 unsound acceptance, stack-arena mprotect SIGSEGV, or RefEval != Native discrepancy."
+      }
+    },
+    "raisin_compiler.formal_lean": {
+      "veto": true,
+      "check_type": "review",
+      "oracle": "Non-author audit of ../raisin/formal/Specs/Contracts/V20_22Contracts.lean + ../raisin/verify/gates/VER-022.sh + ../raisin/verify/gates/VER-023.sh",
+      "anchors": {
+        "good": "Read-only Contracts/ untouched by worker diffs; verify_lean.py oracle (leanchecker + #print axioms) + live ConformanceRunner (0 --skip-lean) pass; every theorem proves executable machine semantics with negative counterexample witnesses (0 V19-style standalone Nat omega tautologies).",
+        "mid": "Executable machine theorems pass leanchecker & ConformanceRunner; <=2 helper lemmas are arithmetic-only.",
+        "poor": "Worker mutated Contracts/, --skip-lean used, or arithmetic tautology theater disconnected from machine step functions."
+      }
+    },
+    "raisin_compiler.interop_reuse": {
+      "veto": true,
+      "check_type": "review",
+      "oracle": "Non-author audit of ../raisin/docs/OPEN_ISSUES_SUMMARY.md vs ../raisin/verify/gates/M-024.sh",
+      "anchors": {
+        "good": "0 .py files, 0 external crates, 0 IoUring; every issue marked Closed (#49-#56, #8, #25 incl. UDP GSO/GRO + rt_sigprocmask + recvmsg_scm_rights) has 100% of sub-requirements implemented & regression-tested.",
+        "mid": "Partial issues transparently marked Partially Resolved with exact remaining scope.",
+        "poor": "Any issue claimed Closed while leaving a documented sub-requirement unimplemented."
+      }
+    },
+    "ffi_slab_bridge.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpm_v6_closure.sh",
+      "anchors": {
+        "good": "0-byte differential equivalence between pure-Rust zenpi slab/spine/scatter kernel and raisin_slab_kernel.o across Linux x86-64, Linux aarch64 (MikroTik), AND macOS aarch64 Apple Silicon Mach-O (10,000+ fuzzed/golden frames incl. corrupt tails), with clean pure-Rust fallback on unsupported targets.",
+        "mid": "0-byte parity on valid frames across x86-64 and arm64; minor diagnostic code difference on corrupt frames.",
+        "poor": "Any byte divergence, >6-GPR ABI mismatch, x18 clobber on macOS arm64, or --all-features build breakage."
+      }
+    },
+    "ffi_slab_bridge.formal_lean": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/VER-023.sh",
+      "anchors": {
+        "good": "Single Lean 4 SlabAbiV1 + ProfileCascadeV1 + LineageGcV1 spec certifies both zenpi and raisin via shared slab_abi_v1.tsv conformance.",
+        "mid": "Shared SlabAbiV1 conformance passes; lineage GC proved separately.",
+        "poor": "Separate or divergent binary specs across zenpi and raisin."
+      }
+    },
+    "ffi_slab_bridge.interop_reuse": {
+      "veto": false,
+      "check_type": "gate",
+      "oracle": "verify/gates/gate_zpm_v6_canon.sh",
+      "anchors": {
+        "good": "1 wire ABI (SlabABI v1) + 1 C header (--emit header) serves zenpi FFI, raisin-pi, and ConformanceRunner with 0 duplicate decoders in raisin.",
+        "mid": "1 wire ABI with thin adapter wrapper.",
+        "poor": "Forked slab formats between zenpi and raisin-pi."
+      }
+    },
+    "raisin_pi_merge.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/PLT-026.sh && ../raisin/verify/gates/X86-024.sh",
+      "anchors": {
+        "good": "TLS 1.3 0x1301 uses 16B HKDF key, verifies RSA-2048/P-256 CertificateVerify + fail-closed .roslab SPKI pins, handles NewSessionTicket (0x04), encrypts via tls13_seal_gather (never plaintext tcp_writev2!), and Zygote fork isolates epfd/sigfd/listen_fd + re-seeds via os::getrandom().",
+        "mid": "All TLS/AEAD/fork-entropy safety guards hold; SPKI pins require explicit refresh CLI.",
+        "poor": "Unverified self-signed MITM cert accepted, plaintext sent on TLS socket, pre-fork PRNG nonce reuse, or shared epoll/signalfd corruption."
+      }
+    },
+    "raisin_pi_merge.formal_lean": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/VER-024.sh && ../raisin/verify/gates/M-025.sh",
+      "anchors": {
+        "good": "VER-024 leanchecker + axiom audit + b3elean self-check & stack pass for AES-GCM non-wrap, tls13_seal_gather prefix identity, and Zygote 0-CoW frozen-arena invariant.",
+        "mid": "Theorems pass leanchecker; minor conformance vector coverage gap.",
+        "poor": "Any sorry/custom axiom, leanchecker failure, or missing StackCert."
+      }
+    },
+    "raisin_pi_merge.memory_perf": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/X86-024.sh && ../raisin/verify/gates/M-025.sh",
+      "anchors": {
+        "good": "200-proc Linux Zygote fleet achieves <= 450 KiB marginal PSS/proc, <= 96 KiB attach client PSS, 100% Shared_Clean prefix/roslab sharing, and mechanically verified Single Unified Grand Table with per-column 🏅 🥈 🥉 medals.",
+        "mid": "Marginal PSS 450..768 KiB/proc with 100% prefix sharing and verified single medal Grand Table.",
+        "poor": "Marginal PSS > 768 KiB/proc, CoW dirtying on frozen pages, or split/unmedaled comparison tables."
+      }
+    },
+    "raisin_pi_merge.interop_reuse": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/M-027.sh",
+      "anchors": {
+        "good": "raisin main untouched during dev; M-001..M-027 + ARM-001..003 + VER-007..VER-025 all green, 0 .py, 0 crates, SPDX clean on every added file, 12/13 issues honestly closed (#9 ET_DYN cleanly deferred) — ready for fast-forward zenpi -> main merge.",
+        "mid": "All prior gates green; minor doc/changelog polish needed before merge.",
+        "poor": "raisin/main dirtied prematurely, any M-001..021 regression, or SPDX/0-python violation."
+      }
+    },
+    "arm64_mikrotik.soundness_safety": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/ARM-001.sh && ../raisin/verify/gates/ARM-002.sh && ../raisin/verify/gates/ARM-003.sh",
+      "anchors": {
+        "good": "Baseline ARMv8.0-A uses LL/SC ldaxr/stlxr (0 unconditional LSE SIGILL on MikroTik Cortex-A53/A72), --cpu dispatch uses runtime AT_HWCAP + AT_PAGESZ (4K/16K/64K) with 0-SIGILL scalar fallback, 100% asm-generic Linux aarch64 syscalls (0 legacy x86 syscalls), 0 x18 clobbers on Darwin Mach-O, and 100% RefEval == ARM64 parity.",
+        "mid": "Core AAPCS64 and ARMv8.0-A parity hold; minor gap in optional LSE/Crypto dispatch path.",
+        "poor": "Any SIGILL on ARMv8.0-A MikroTik SoCs, x18 clobber on Apple Silicon, hardcoded 4096 page assumption, or RefEval != ARM64 divergence."
+      }
+    },
+    "arm64_mikrotik.formal_lean": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/VER-025.sh",
+      "anchors": {
+        "good": "Read-only V24Arm64Contracts.lean untouched by worker diffs; verify_lean.py oracle (leanchecker + #print axioms) + live ConformanceRunner (0 --skip-lean) prove AAPCS64 SP/x18 preservation, ARMv8.0-A no-LSE baseline, 64K ELF p_align across 4K/16K/64K pages, asm-generic syscalls, and SlabABI v1 LE parity.",
+        "mid": "Lean theorems pass leanchecker; minor conformance vector gap.",
+        "poor": "Worker mutated Contracts/, --skip-lean used, or any sorry/custom axiom."
+      }
+    },
+    "arm64_mikrotik.memory_perf": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/ARM-002.sh && ../raisin/verify/gates/M-027.sh",
+      "anchors": {
+        "good": "Freestanding static Linux aarch64 raisin-pi <= 256 KiB (target <= 192 KiB, >= 18x smaller than 4.5 MB Rust on 128 MB MikroTik flash), attach client <= 64 KiB, FROM scratch RouterOS container tar <= 512 KiB (< 0.4% of 128 MB flash), and <= 450 KiB marginal PSS/proc with 100% shared prefix pages.",
+        "mid": "Static aarch64 raisin-pi 256..512 KiB and container tar <= 1 MiB with <= 512 KiB marginal PSS/proc.",
+        "poor": "Static aarch64 binary > 512 KiB, requires glibc/musl, container tar > 1 MiB, or marginal PSS > 512 KiB/proc."
+      }
+    },
+    "arm64_mikrotik.interop_reuse": {
+      "veto": true,
+      "check_type": "gate",
+      "oracle": "../raisin/verify/gates/PLT-027.sh && ../raisin/verify/gates/M-027.sh",
+      "anchors": {
+        "good": "Rule-of-Two codegen_common.rs in platform/raisin_core reused by both x86 and arm leaves with 0 x86<->arm sibling imports, all 51 pure-.rsn stdlib modules inherit native ARM64 codegen, #24 honestly closed (ELF64 + NEON/Crypto + Mach-O), and Apple Silicon zenpi links raisin_slab_kernel_arm64.o natively.",
+        "mid": "Zero x86<->arm imports and #24 closed, with minor codegen helper duplication.",
+        "poor": "Any x86<->arm leaf import violation, platform->arm reverse import, or #24 sub-phase omitted."
+      }
+    }
+  }
+}

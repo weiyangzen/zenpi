@@ -51,6 +51,8 @@ impl ProjectId {
 pub struct ProjectTab {
     id: ProjectId,
     cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<crate::synergy::profile::ProjectTabProfile>,
 }
 
 impl ProjectTab {
@@ -60,6 +62,10 @@ impl ProjectTab {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn profile(&self) -> Option<&crate::synergy::profile::ProjectTabProfile> {
+        self.profile.as_ref()
     }
 
     /// Display text only; callers must use terminal cell widths for hit tests.
@@ -163,6 +169,7 @@ impl ProjectWorkspace {
             candidate.tabs.push(ProjectTab {
                 id: id.clone(),
                 cwd,
+                profile: None,
             });
             OpenOutcome::Opened(id.clone())
         };
@@ -183,6 +190,25 @@ impl ProjectWorkspace {
         }
         let mut candidate = self.clone();
         candidate.active = Some(id.clone());
+        Ok(candidate)
+    }
+
+    pub fn with_tab_profile(
+        &self,
+        id: &ProjectId,
+        profile: Option<crate::synergy::profile::ProjectTabProfile>,
+    ) -> Result<Self, ProjectWorkspaceError> {
+        if let Some(p) = &profile {
+            p.validate()
+                .map_err(|_| ProjectWorkspaceError::InvalidCheckpoint)?;
+        }
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| &tab.id == id)
+            .ok_or(ProjectWorkspaceError::UnknownProject)?;
+        let mut candidate = self.clone();
+        candidate.tabs[index].profile = profile;
         Ok(candidate)
     }
 
@@ -236,6 +262,11 @@ impl ProjectWorkspace {
         let mut ids = BTreeSet::new();
         for tab in &saved.tabs {
             if !tab.cwd.is_absolute() {
+                return Err(ProjectWorkspaceError::InvalidCheckpoint);
+            }
+            if let Some(profile) = &tab.profile
+                && profile.validate().is_err()
+            {
                 return Err(ProjectWorkspaceError::InvalidCheckpoint);
             }
             let canonical = normalize_directory(&tab.cwd, &tab.cwd)?;

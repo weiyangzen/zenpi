@@ -36,6 +36,43 @@ pub use crate::protocols::blob_store::{
     DEFAULT_MAX_BLOB_STORE_BYTES, INLINE_MEDIA_THRESHOLD_BYTES, MAX_MAILBOX_INLINE_SPILL_BYTES,
     MAX_SESSION_MEDIA_RAM_BYTES, MediaBlobStore,
 };
+pub use crate::protocols::scatter::{ScatterWirePlan, ScatterWireReader, WireChunk};
+
+/// Build a zero-copy `ContentAtomV1` scatter-gather Anthropic Messages body (`ZPP-016`).
+pub fn build_anthropic_scatter_body<'a>(
+    model: &str,
+    system_prompt: Option<&str>,
+    max_tokens: u64,
+    turns: &[crate::session::TurnView<'a>],
+    ephemeral_btw_question: Option<&str>,
+    rolling_cache_control: bool,
+) -> ScatterWirePlan<'a> {
+    crate::protocols::anthropic::build_scatter_body(
+        model,
+        system_prompt,
+        max_tokens,
+        turns,
+        ephemeral_btw_question,
+        rolling_cache_control,
+    )
+}
+
+/// Build a zero-copy `ContentAtomV1` scatter-gather OpenAI Responses body (`ZPP-016`).
+pub fn build_openai_responses_scatter_body<'a>(
+    model: &str,
+    instructions: Option<&str>,
+    turns: &[crate::session::TurnView<'a>],
+    ephemeral_btw_question: Option<&str>,
+    store: bool,
+) -> ScatterWirePlan<'a> {
+    crate::protocols::responses::build_scatter_body(
+        model,
+        instructions,
+        turns,
+        ephemeral_btw_question,
+        store,
+    )
+}
 
 /// Keep provider responses bounded even when an endpoint omits a content
 /// length.  The core applies the smaller per-turn text limit afterwards.

@@ -374,6 +374,7 @@ fn mid_stream_headless_drop_resumes_from_sequence_with_zero_duplicate_tool_calls
         pty_ids: vec!["pty-main".to_owned()],
         headless_sequences: watermarks,
         scrollback_tail: BTreeMap::new(),
+        effective_profile: None,
         updated_ms: 2_000,
     };
     let mut alive_ptys = BTreeSet::new();

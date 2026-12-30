@@ -6,16 +6,21 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Serialize};
 
 use crate::security::{child_environment, redact_text};
+use crate::synergy::btw_contract::{
+    BTW_CONTRACT_SCHEMA_VERSION, BtwEvent, BtwExecutionTier, BtwMetrics, BtwReceipt, BtwRequest,
+    BtwStatus,
+};
 use crate::synergy::{
     ConnectionPhase, HostKeyChallenge, HostKeyDecision, RemoteHostSummary, RemoteSessionError,
-    RemoteSessionPort, SessionRecoverySnapshot,
+    RemoteSessionPort, RemoteWorkspaceSpec, SessionRecoverySnapshot,
 };
 
 use super::known_hosts::{
@@ -465,6 +470,190 @@ pub fn build_remote_headless_launch(
     Ok(RemoteHeadlessLaunch { argv, resume_jsonl })
 }
 
+/// LF-JSONL wire request routing `/btw <question>` over headless SSH transport
+/// (`BtwExecutionTier::RemoteHeadlessJsonl`) with ZERO local `mmap` attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBtwRequest {
+    pub schema_version: u16,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tier: BtwExecutionTier,
+    pub workspace_uri: String,
+    pub request: BtwRequest,
+}
+
+impl RemoteBtwRequest {
+    pub fn new(
+        workspace_uri: impl Into<String>,
+        request: BtwRequest,
+    ) -> Result<Self, RemoteSessionError> {
+        let uri = workspace_uri.into();
+        let trimmed = uri.trim();
+        if !trimmed.starts_with("ssh://") || RemoteWorkspaceSpec::parse(trimmed).is_err() {
+            return Err(RemoteSessionError::InvalidRequest(format!(
+                "remote /btw requires an `ssh://` workspace URI (got `{trimmed}`)"
+            )));
+        }
+        request
+            .validate()
+            .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
+        if let Some(profile) = &request.effective_profile {
+            profile
+                .validate()
+                .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
+        }
+        Ok(Self {
+            schema_version: crate::protocol::PROTOCOL_VERSION,
+            kind: "btw".to_owned(),
+            tier: BtwExecutionTier::RemoteHeadlessJsonl,
+            workspace_uri: trimmed.to_owned(),
+            request,
+        })
+    }
+
+    pub fn to_lf_jsonl(&self) -> Result<String, RemoteSessionError> {
+        if self.tier != BtwExecutionTier::RemoteHeadlessJsonl || self.kind != "btw" {
+            return Err(RemoteSessionError::InvalidRequest(
+                "invalid remote /btw tier".into(),
+            ));
+        }
+        self.request
+            .validate()
+            .map_err(|e| RemoteSessionError::InvalidRequest(e.to_string()))?;
+        encode_lf_jsonl(self)
+    }
+
+    pub fn from_lf_jsonl(line: &str) -> Result<Self, RemoteSessionError> {
+        let parsed: Self = decode_lf_jsonl(line)?;
+        if parsed.tier != BtwExecutionTier::RemoteHeadlessJsonl || parsed.kind != "btw" {
+            return Err(RemoteSessionError::InvalidRequest(
+                "invalid remote /btw frame".into(),
+            ));
+        }
+        parsed
+            .request
+            .validate()
+            .map_err(|e| RemoteSessionError::InvalidRequest(e.to_string()))?;
+        Ok(parsed)
+    }
+}
+
+/// LF-JSONL wire cancel frame propagating instant `Esc` cancellation for an
+/// in-flight remote `ssh://` `/btw` side-question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteBtwCancel {
+    pub schema_version: u16,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tier: BtwExecutionTier,
+    pub request_id: String,
+    pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl RemoteBtwCancel {
+    pub fn new(
+        request_id: impl Into<String>,
+        parent_session_id: impl Into<String>,
+        reason: Option<String>,
+    ) -> Result<Self, RemoteSessionError> {
+        let (request_id, parent_session_id) = (request_id.into(), parent_session_id.into());
+        if [&request_id, &parent_session_id]
+            .iter()
+            .any(|id| id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control))
+            || reason
+                .as_deref()
+                .is_some_and(|r| r.len() > 512 || r.chars().any(char::is_control))
+        {
+            return Err(RemoteSessionError::InvalidRequest(
+                "invalid remote /btw cancel".into(),
+            ));
+        }
+        Ok(Self {
+            schema_version: crate::protocol::PROTOCOL_VERSION,
+            kind: "btw_cancel".to_owned(),
+            tier: BtwExecutionTier::RemoteHeadlessJsonl,
+            request_id,
+            parent_session_id,
+            reason,
+        })
+    }
+
+    pub fn to_lf_jsonl(&self) -> Result<String, RemoteSessionError> {
+        if self.tier != BtwExecutionTier::RemoteHeadlessJsonl || self.kind != "btw_cancel" {
+            return Err(RemoteSessionError::InvalidRequest(
+                "invalid remote /btw cancel".into(),
+            ));
+        }
+        encode_lf_jsonl(self)
+    }
+
+    pub fn from_lf_jsonl(line: &str) -> Result<Self, RemoteSessionError> {
+        let parsed: Self = decode_lf_jsonl(line)?;
+        if parsed.tier != BtwExecutionTier::RemoteHeadlessJsonl || parsed.kind != "btw_cancel" {
+            return Err(RemoteSessionError::InvalidRequest(
+                "invalid remote /btw cancel".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+/// Complete remote SSH `/btw` dispatch plan (`ssh` argv + LF-JSONL stdin frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBtwDispatch {
+    pub tier: BtwExecutionTier,
+    pub argv: Vec<String>,
+    pub request_jsonl: String,
+    pub local_mmap_attempted: bool,
+}
+
+/// Build an argv-only remote SSH headless `/btw` dispatch plan strictly over
+/// LF-JSONL with ZERO local filesystem / `mmap` slab access on `ssh://` paths.
+pub fn build_remote_btw_dispatch(
+    host: &ResolvedHost,
+    opts: &SshInvocationOptions,
+    session: &RemoteSessionTarget,
+    workspace_uri: &str,
+    request: BtwRequest,
+    remote_binary: &str,
+) -> Result<RemoteBtwDispatch, RemoteSessionError> {
+    let wire = RemoteBtwRequest::new(workspace_uri, request)?;
+    let request_jsonl = wire.to_lf_jsonl()?;
+    let argv = build_remote_headless_argv(host, opts, session, remote_binary)?;
+    Ok(RemoteBtwDispatch {
+        tier: BtwExecutionTier::RemoteHeadlessJsonl,
+        argv,
+        request_jsonl,
+        local_mmap_attempted: false,
+    })
+}
+
+fn encode_lf_jsonl<T: Serialize>(value: &T) -> Result<String, RemoteSessionError> {
+    let mut line = serde_json::to_string(value)
+        .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
+    if line.contains(['\n', '\r', '\0']) {
+        return Err(RemoteSessionError::InvalidRequest(
+            "LF-JSONL frame contains embedded control delimiter".to_owned(),
+        ));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+fn decode_lf_jsonl<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, RemoteSessionError> {
+    let body = raw.strip_suffix('\n').unwrap_or(raw);
+    if body.is_empty() || body.contains(['\n', '\r', '\0']) {
+        return Err(RemoteSessionError::InvalidRequest(
+            "expected single-line LF-JSONL frame".to_owned(),
+        ));
+    }
+    serde_json::from_str(body).map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))
+}
+
 /// Build argv-only command opening an interactive remote PTY shell session.
 pub fn build_remote_pty_argv(
     host: &ResolvedHost,
@@ -616,6 +805,121 @@ impl SshTransport {
         let cap = max_bytes.min(MAX_SFTP_READ_BYTES);
         let (argv, _ephemeral) = self.prepare_sftp_argv(host_id)?;
         self.runner.read_sftp_file(&argv, remote_path, cap)
+    }
+
+    fn connected_hop_options(
+        &self,
+        host_id: &str,
+    ) -> Result<(ResolvedHost, SshInvocationOptions, Option<EphemeralFile>), RemoteSessionError>
+    {
+        let state = self.host_state(host_id)?;
+        if state.phase != ConnectionPhase::Connected {
+            return Err(RemoteSessionError::NotConnected(host_id.to_owned()));
+        }
+        let chain = self.resolve_chain(&state.resolved)?;
+        let resolved = chain
+            .last()
+            .cloned()
+            .ok_or_else(|| RemoteSessionError::InvalidRequest("empty hop chain".into()))?;
+        let (opts, ephemeral) = self.options_for_chain(&resolved, &chain)?;
+        Ok((resolved, opts, ephemeral))
+    }
+
+    /// Route `/btw <question>` on a remote `ssh://` workspace strictly over the
+    /// headless LF-JSONL SSH transport (`BtwExecutionTier::RemoteHeadlessJsonl`),
+    /// performing ZERO local `mmap` / filesystem slab attempts and propagating
+    /// instant `Esc` cancellation via [`RemoteBtwCancel`].
+    pub fn dispatch_remote_btw(
+        &mut self,
+        host_id: &str,
+        session: &RemoteSessionTarget,
+        workspace_uri: &str,
+        request: BtwRequest,
+        remote_binary: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<BtwReceipt, RemoteSessionError> {
+        let (request_id, parent_session_id) = (
+            request.request_id.clone(),
+            request.parent_session_id.clone(),
+        );
+        let started = Instant::now();
+        let (resolved, opts, _ephemeral) = self.connected_hop_options(host_id)?;
+        let dispatch = build_remote_btw_dispatch(
+            &resolved,
+            &opts,
+            session,
+            workspace_uri,
+            request,
+            remote_binary,
+        )?;
+        let abort = |transport: &mut Self, why: &str| -> Result<BtwReceipt, RemoteSessionError> {
+            let cancel = RemoteBtwCancel::new(
+                request_id.clone(),
+                parent_session_id.clone(),
+                Some(why.to_owned()),
+            )?;
+            let _ = transport.send_remote_btw_cancel_inner(
+                &resolved,
+                &opts,
+                session,
+                &cancel,
+                remote_binary,
+            );
+            Ok(cancelled_remote_btw_receipt(
+                request_id.clone(),
+                started.elapsed().as_micros() as u64,
+            ))
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return abort(self, "cancelled before remote dispatch");
+        }
+        let resp = self.runner.run(&request_from_argv(
+            dispatch.argv,
+            dispatch.request_jsonl.into_bytes(),
+        ))?;
+        if cancelled.load(Ordering::Acquire) {
+            return abort(self, "cancelled by user");
+        }
+        if resp.exit_code != 0 {
+            return Err(classify_ssh_error(&resp.stderr));
+        }
+        Ok(parse_remote_btw_response(
+            &request_id,
+            &resp.stdout,
+            started.elapsed().as_micros() as u64,
+        ))
+    }
+
+    /// Transmit an immediate LF-JSONL [`RemoteBtwCancel`] frame to abort an
+    /// in-flight remote `ssh://` `/btw` side-question.
+    pub fn cancel_remote_btw(
+        &mut self,
+        host_id: &str,
+        session: &RemoteSessionTarget,
+        cancel: &RemoteBtwCancel,
+        remote_binary: &str,
+    ) -> Result<String, RemoteSessionError> {
+        let (resolved, opts, _ephemeral) = self.connected_hop_options(host_id)?;
+        self.send_remote_btw_cancel_inner(&resolved, &opts, session, cancel, remote_binary)
+    }
+
+    fn send_remote_btw_cancel_inner(
+        &mut self,
+        resolved: &ResolvedHost,
+        opts: &SshInvocationOptions,
+        session: &RemoteSessionTarget,
+        cancel: &RemoteBtwCancel,
+        remote_binary: &str,
+    ) -> Result<String, RemoteSessionError> {
+        let wire = cancel.to_lf_jsonl()?;
+        let argv = build_remote_headless_argv(resolved, opts, session, remote_binary)?;
+        let resp = self
+            .runner
+            .run(&request_from_argv(argv, wire.as_bytes().to_vec()))?;
+        if resp.exit_code != 0 {
+            return Err(classify_ssh_error(&resp.stderr));
+        }
+        Ok(wire)
     }
 
     fn fail_host(&mut self, host_id: &str, err: RemoteSessionError) -> RemoteSessionError {
@@ -970,13 +1274,95 @@ impl RemoteSessionPort for SshTransport {
         snapshot
             .validate()
             .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
-        if let Some(host_id) = &snapshot.host_id
+        super::recovery::validate_recovery_snapshot_secret_free(snapshot)
+            .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
+        let mut reconciled = snapshot.clone();
+        if let Some(prev) = &self.recovery_snapshot
+            && prev.workspace_id == snapshot.workspace_id
+            && prev.page_id == snapshot.page_id
+            && let Some(prev_profile) = &prev.effective_profile
+        {
+            let kept = super::recovery::reconcile_recovered_profile(
+                prev_profile,
+                snapshot.effective_profile.as_ref(),
+                false,
+            )
+            .map_err(|err| RemoteSessionError::InvalidRequest(err.to_string()))?;
+            reconciled.effective_profile = Some(kept);
+        }
+        if let Some(host_id) = &reconciled.host_id
             && self.hosts.contains_key(host_id)
         {
             self.active_host_id = Some(host_id.clone());
         }
-        self.recovery_snapshot = Some(snapshot.clone());
+        self.recovery_snapshot = Some(reconciled);
         Ok(())
+    }
+}
+
+fn cancelled_remote_btw_receipt(request_id: String, spawn_to_wire_us: u64) -> BtwReceipt {
+    BtwReceipt {
+        schema_version: BTW_CONTRACT_SCHEMA_VERSION,
+        request_id,
+        status: BtwStatus::Cancelled,
+        answer: String::new(),
+        metrics: BtwMetrics {
+            tier: BtwExecutionTier::RemoteHeadlessJsonl,
+            spawn_to_wire_us,
+            cancelled: true,
+            ..BtwMetrics::default()
+        },
+        error: None,
+    }
+}
+
+fn parse_remote_btw_response(request_id: &str, stdout: &[u8], spawn_to_wire_us: u64) -> BtwReceipt {
+    let mut streamed = String::new();
+    let mut final_answer: Option<String> = None;
+    let mut status = BtwStatus::Completed;
+    let mut error: Option<String> = None;
+    for raw in String::from_utf8_lossy(stdout).lines().map(str::trim) {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(mut receipt) = serde_json::from_str::<BtwReceipt>(raw) {
+            receipt.metrics.tier = BtwExecutionTier::RemoteHeadlessJsonl;
+            receipt.metrics.spawn_to_wire_us = spawn_to_wire_us;
+            return receipt;
+        }
+        if let Ok(event) = serde_json::from_str::<BtwEvent>(raw) {
+            match event {
+                BtwEvent::TextDelta { delta, .. } => streamed.push_str(&delta),
+                BtwEvent::Completed { answer, .. } => {
+                    final_answer = Some(answer);
+                    status = BtwStatus::Completed;
+                }
+                BtwEvent::Cancelled { .. } => status = BtwStatus::Cancelled,
+                BtwEvent::Failed { error: err, .. } => {
+                    status = BtwStatus::Failed;
+                    error = Some(err);
+                }
+                BtwEvent::Started { .. } | BtwEvent::ReasoningDelta { .. } => {}
+            }
+        }
+    }
+    let cancelled = matches!(status, BtwStatus::Cancelled);
+    BtwReceipt {
+        schema_version: BTW_CONTRACT_SCHEMA_VERSION,
+        request_id: request_id.to_owned(),
+        status,
+        answer: if cancelled {
+            String::new()
+        } else {
+            final_answer.unwrap_or(streamed)
+        },
+        metrics: BtwMetrics {
+            tier: BtwExecutionTier::RemoteHeadlessJsonl,
+            spawn_to_wire_us,
+            cancelled,
+            ..BtwMetrics::default()
+        },
+        error,
     }
 }
 

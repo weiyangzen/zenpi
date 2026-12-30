@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-30T04:21:55.698935+00:00",
+  "platform": {
+    "os": "Darwin",
+    "release": "27.3.0",
+    "arch": "arm64",
+    "page_size_bytes": 16384
+  },
+  "measurement_backend": "darwin_libproc_rusage_info_v4",
+  "binary": "target/release/zenpi",
+  "binary_bytes": 5654432,
+  "fleet_process_count": 8,
+  "g_load_idle_limit_mib": 5.5,
+  "g_load_idle_median_phys_mib": 2.453,
+  "g_load_idle_max_phys_mib": 2.516,
+  "g_load_idle_median_rss_mib": 5.781,
+  "g_load_2000_non_regression_pass": true,
+  "multi_proc_private_dirty_kib": 2512.33,
+  "multi_proc_shared_clean_kib": 3407.67,
+  "escalation_threshold_kib": 512.0,
+  "stage2_raisin_escalation_triggered": true,
+  "tier1_in_proc_btw_contract": {
+    "permit_limit": 16,
+    "worker_stack_kib": 128,
+    "expected_marginal_pss_kib_max": 48,
+    "shared_prefix_mode": "Arc<LineageSnapshot> PROT_READ MAP_SHARED",
+    "hibernated_50_pages_dirty_kib_budget": 128
+  },
+  "samples": [
+    {
+      "pid": 58771,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2539856,
+      "phys_footprint_kib": 2480.33,
+      "resident_size_bytes": 6029312,
+      "rss_kib": 5888.0,
+      "private_dirty_kib": 2480.33,
+      "pss_kib": 2480.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2539856
+    },
+    {
+      "pid": 58772,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2589008,
+      "phys_footprint_kib": 2528.33,
+      "resident_size_bytes": 6078464,
+      "rss_kib": 5936.0,
+      "private_dirty_kib": 2528.33,
+      "pss_kib": 2528.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2589008
+    },
+    {
+      "pid": 58773,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2638184,
+      "phys_footprint_kib": 2576.35,
+      "resident_size_bytes": 6111232,
+      "rss_kib": 5968.0,
+      "private_dirty_kib": 2576.35,
+      "pss_kib": 2576.35,
+      "shared_clean_kib": 3391.65,
+      "lifetime_max_phys_footprint_bytes": 2638184
+    },
+    {
+      "pid": 58774,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2556240,
+      "phys_footprint_kib": 2496.33,
+      "resident_size_bytes": 6045696,
+      "rss_kib": 5904.0,
+      "private_dirty_kib": 2496.33,
+      "pss_kib": 2496.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2556240
+    },
+    {
+      "pid": 58775,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2572624,
+      "phys_footprint_kib": 2512.33,
+      "resident_size_bytes": 6062080,
+      "rss_kib": 5920.0,
+      "private_dirty_kib": 2512.33,
+      "pss_kib": 2512.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2572624
+    },
+    {
+      "pid": 58776,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2572624,
+      "phys_footprint_kib": 2512.33,
+      "resident_size_bytes": 6062080,
+      "rss_kib": 5920.0,
+      "private_dirty_kib": 2512.33,
+      "pss_kib": 2512.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2572624
+    },
+    {
+      "pid": 58777,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2556264,
+      "phys_footprint_kib": 2496.35,
+      "resident_size_bytes": 6029312,
+      "rss_kib": 5888.0,
+      "private_dirty_kib": 2496.35,
+      "pss_kib": 2496.35,
+      "shared_clean_kib": 3391.65,
+      "lifetime_max_phys_footprint_bytes": 2556264
+    },
+    {
+      "pid": 58778,
+      "backend": "darwin_libproc_rusage_info_v4",
+      "phys_footprint_bytes": 2605392,
+      "phys_footprint_kib": 2544.33,
+      "resident_size_bytes": 6094848,
+      "rss_kib": 5952.0,
+      "private_dirty_kib": 2544.33,
+      "pss_kib": 2544.33,
+      "shared_clean_kib": 3407.67,
+      "lifetime_max_phys_footprint_bytes": 2605392
+    }
+  ]
+}

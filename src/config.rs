@@ -144,6 +144,20 @@ impl ProviderProfile {
     fn validate(&self) -> Result<(), ConfigError> {
         self.clone().into_flat().validate_flat()
     }
+
+    /// Project this global `config.toml` provider profile into an L0
+    /// [`crate::synergy::profile::GlobalProfileDefaults`] (zero credentials).
+    pub fn to_global_defaults(
+        &self,
+        profile_name: Option<&str>,
+    ) -> crate::synergy::profile::GlobalProfileDefaults {
+        crate::synergy::profile::GlobalProfileDefaults {
+            provider_profile: profile_name.map(str::to_owned),
+            model: self.model.clone(),
+            reasoning_effort: self.model_reasoning_effort.clone(),
+            ..crate::synergy::profile::GlobalProfileDefaults::default()
+        }
+    }
 }
 
 /// Paths for the zenpi configuration and auth files.  Tests can construct
@@ -342,6 +356,21 @@ impl ConfigFile {
             )));
         }
         Ok(())
+    }
+
+    /// Derive L0 [`crate::synergy::profile::GlobalProfileDefaults`] from this
+    /// configuration file for the requested or default named profile.
+    pub fn global_profile_defaults(
+        &self,
+        requested_profile: Option<&str>,
+    ) -> crate::synergy::profile::GlobalProfileDefaults {
+        let selected_name = requested_profile.or(self.default_profile.as_deref());
+        if let Some(name) = selected_name
+            && let Some(profile) = self.profiles.get(name)
+        {
+            return profile.to_global_defaults(Some(name));
+        }
+        ProviderProfile::from_flat(self).to_global_defaults(selected_name)
     }
 
     fn validate_flat(&self) -> Result<(), ConfigError> {

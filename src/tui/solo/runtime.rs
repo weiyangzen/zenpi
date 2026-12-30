@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     approval::*,
     backend::*,
+    core::btw::{BtwEngine, BtwHandle, BtwRunnerFn},
     core::*,
     dag::{self, DagStore, SubagentShutdownGuard},
     error::ZenpiError,
@@ -20,10 +21,23 @@ use crate::{
         self, AgentControlAction as AgAct, ApproveDecision, MailControlAction as MlAct,
         RewindControlAction, SlashCommand as Sc, format as sf,
     },
+    synergy::btw_contract::{BtwEvent, BtwRequest},
     tools::{SessionMailReadTool, SessionMailSendTool, Tool, ToolContext},
     tui::{
-        approvals::*, composer::ComposerSubmission as Sub, inline_term::*, solo::view::*,
-        stream_commit::*, terminal::*, theme::Attention, transcript::*,
+        approvals::*,
+        composer::ComposerSubmission as Sub,
+        inline_term::*,
+        keys::terminal_clipboard_sequence,
+        solo::{
+            btw::{
+                SoloBtwCard, SoloBtwCommand, empty_solo_lineage_snapshot, parse_solo_btw_command,
+            },
+            view::*,
+        },
+        stream_commit::*,
+        terminal::*,
+        theme::Attention,
+        transcript::*,
     },
 };
 
@@ -88,6 +102,10 @@ struct Ctx<'a, B: InlineBackend> {
     last_tool: String,
     streamed: bool,
     mail_stamp: Option<(u64, Option<SystemTime>)>,
+    btw_engine: BtwEngine,
+    btw_handle: Option<BtwHandle>,
+    btw_rx: Option<mpsc::Receiver<BtwEvent>>,
+    btw_seq: u64,
 }
 
 fn run_loop<B: InlineBackend>(
@@ -165,6 +183,10 @@ fn run_loop<B: InlineBackend>(
         last_tool: "tool".into(),
         streamed: false,
         mail_stamp: None,
+        btw_engine: BtwEngine::default(),
+        btw_handle: None,
+        btw_rx: None,
+        btw_seq: 0,
     };
     let mut lm = Instant::now() - MAIL_STAT;
     let mut lw = Instant::now() - WORKER_POLL;
@@ -217,6 +239,7 @@ fn run_loop<B: InlineBackend>(
             _ => dirty = false,
         }
     }
+    c.cancel_btw();
     c.cancel_main();
     let _ = c.run.shutdown_and_join_with_grace(GRACE);
     Ok(c.st)
@@ -230,6 +253,16 @@ impl<B: InlineBackend> Ctx<'_, B> {
         if let Some(id) = self.job {
             let _ = self.run.try_cancel(id);
         }
+    }
+    fn cancel_btw(&mut self) {
+        if let Some(handle) = self.btw_handle.take() {
+            handle.cancel();
+            let receipt = handle.join();
+            if let Some(card) = self.st.btw_card.as_mut() {
+                card.apply_receipt(&receipt);
+            }
+        }
+        self.btw_rx = None;
     }
     fn emit(&mut self, ls: &[Line<'static>]) {
         if !ls.is_empty() {
@@ -296,6 +329,31 @@ impl<B: InlineBackend> Ctx<'_, B> {
                     self.st.footer.cache_read_tokens += u.cache_read_tokens;
                 }
                 Ev::Warn(m) => self.emit(&[Line::styled(m, self.st.theme.warn_style())]),
+            }
+        }
+        while let Some(ev) = self.btw_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            dirty = true;
+            let terminal = matches!(
+                ev,
+                BtwEvent::Completed { .. } | BtwEvent::Cancelled { .. } | BtwEvent::Failed { .. }
+            );
+            if let Some(card) = self.st.btw_card.as_mut() {
+                card.apply_event(&ev);
+                if matches!(ev, BtwEvent::Completed { .. }) && !card.answer.is_empty() {
+                    self.st.last_btw_answer = Some(card.answer.clone());
+                }
+            }
+            if terminal {
+                if let Some(handle) = self.btw_handle.take() {
+                    let receipt = handle.join();
+                    if !receipt.answer.is_empty() {
+                        self.st.last_btw_answer = Some(receipt.answer.clone());
+                    }
+                    if let Some(card) = self.st.btw_card.as_mut() {
+                        card.apply_receipt(&receipt);
+                    }
+                }
+                self.btw_rx = None;
             }
         }
         if let Some(c) = self.coord.as_ref() {
@@ -419,6 +477,19 @@ impl<B: InlineBackend> Ctx<'_, B> {
                 }
                 ThreadFocus::Main => self.cancel_main(),
             },
+            A::CancelBtw => {
+                self.cancel_btw();
+                self.st.notice = Some("btw cancelled".into());
+            }
+            A::DismissBtw => {
+                if self
+                    .btw_handle
+                    .as_ref()
+                    .is_some_and(BtwHandle::is_cancelled)
+                {
+                    self.cancel_btw();
+                }
+            }
             A::ApprovalAction(w, a) => self.resolve_approval(w.as_deref(), a)?,
             A::FocusChanged(ThreadFocus::Worker(n)) => dag::mark_worker_seen(&n),
             A::OpenRewindPicker => self.open_rewind()?,
@@ -479,6 +550,17 @@ impl<B: InlineBackend> Ctx<'_, B> {
         Ok(())
     }
     fn handle_slash(&mut self, input: &str) -> Result<(), String> {
+        if let Some(r) = parse_solo_btw_command(input) {
+            return match r? {
+                SoloBtwCommand::Ask(q) => self.start_solo_btw(q),
+                SoloBtwCommand::Cancel => {
+                    self.cancel_btw();
+                    self.st.notice = Some("btw cancelled".into());
+                    Ok(())
+                }
+                SoloBtwCommand::Copy => self.copy_solo_btw(),
+            };
+        }
         if let Some(r) = slash::cost_control(input) {
             r?;
             if let Ok(a) = self.ag.try_lock() {
@@ -531,6 +613,77 @@ impl<B: InlineBackend> Ctx<'_, B> {
             }
             _ => return Err(format!("Unsupported in --solo: `{input}`")),
         }
+        Ok(())
+    }
+    fn start_solo_btw(&mut self, question: String) -> Result<(), String> {
+        self.cancel_btw();
+        self.btw_seq = self.btw_seq.saturating_add(1);
+        let req_id = format!("solo-btw-{}", self.btw_seq);
+        let (sid, prefix, spine, fallback_ctx) = match self.ag.try_lock() {
+            Ok(ag) => {
+                let sid = ag.session().session_id().to_owned();
+                let (snap, sp) = ag
+                    .session()
+                    .lineage_snapshot()
+                    .unwrap_or_else(empty_solo_lineage_snapshot);
+                let turns = ag.history().len();
+                (sid, snap, sp, format!("{turns} turns in parent session"))
+            }
+            Err(_) => {
+                let (snap, sp) = empty_solo_lineage_snapshot();
+                ("solo-active".into(), snap, sp, "main turn active".into())
+            }
+        };
+        let shared_extents = prefix.extent_count();
+        let req = BtwRequest::new(req_id.clone(), sid, question.clone());
+        let (tx, rx) = mpsc::channel();
+        let on_event: Arc<dyn Fn(BtwEvent) + Send + Sync> = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        let runner: BtwRunnerFn = Arc::new(move |r, snap, sp, _agent, cancelled, emit| {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            let latest = sp
+                .last()
+                .and_then(|e| snap.frame_view(e).ok())
+                .map(|v| v.content_utf8().chars().take(120).collect::<String>())
+                .unwrap_or_else(|| fallback_ctx.clone());
+            let answer = format!(
+                "{} — context: {} (extents={})",
+                r.question,
+                latest,
+                snap.extent_count()
+            );
+            emit(BtwEvent::TextDelta {
+                request_id: r.request_id.clone(),
+                delta: answer.clone(),
+            });
+            Ok(answer)
+        });
+        let handle = self
+            .btw_engine
+            .spawn_read_only(req, prefix, spine, runner, Some(on_event))
+            .map_err(|e| e.to_string())?;
+        self.btw_handle = Some(handle);
+        self.btw_rx = Some(rx);
+        self.st.btw_card = Some(SoloBtwCard::new(req_id, question, shared_extents));
+        Ok(())
+    }
+    fn copy_solo_btw(&mut self) -> Result<(), String> {
+        let answer = self
+            .st
+            .btw_card
+            .as_ref()
+            .filter(|c| !c.answer.trim().is_empty())
+            .map(|c| c.answer.clone())
+            .or_else(|| self.st.last_btw_answer.clone())
+            .ok_or_else(|| "No /btw answer available to copy".to_owned())?;
+        let seq = terminal_clipboard_sequence(&answer)?;
+        let _ = self.term.backend_mut().write_raw(seq.as_bytes());
+        let _ = self.term.backend_mut().flush();
+        self.st.last_copied_btw = Some(answer);
+        self.st.notice = Some("copied /btw answer".into());
         Ok(())
     }
     fn handle_agent_cmd(&mut self, act: AgAct) -> Result<(), String> {

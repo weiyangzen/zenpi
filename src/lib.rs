@@ -33,6 +33,7 @@ pub mod security;
 pub mod session;
 pub mod session_tree;
 pub mod skills;
+pub mod slab;
 pub mod slash;
 pub use crate::slash::actions as slash_actions;
 pub mod ssh;

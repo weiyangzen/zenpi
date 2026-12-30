@@ -7,9 +7,17 @@
 pub mod agent_graph;
 pub mod bento;
 pub mod bridge;
+pub mod btw_contract;
 pub mod durable;
+pub mod profile;
+pub mod roslab_abi;
 pub mod subagent;
 pub mod tokens;
+
+/// Pure `#![forbid(unsafe_code)]` `SlabABI v1` wire contract re-export (`ZPP-017`).
+pub mod slab_abi {
+    pub use crate::slab::abi::*;
+}
 
 use std::collections::BTreeMap;
 
@@ -93,6 +101,10 @@ pub struct SessionRecoverySnapshot {
     pub headless_sequences: BTreeMap<String, u64>,
     #[serde(default)]
     pub scrollback_tail: BTreeMap<String, String>,
+    /// Resolved L0 -> L1 -> L2 profile persisted across disconnects so SSH
+    /// reconnects preserve exact `approval_mode` and `tools_policy` (`ZPP-014`/`ZPO-006`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_profile: Option<profile::EffectiveProfile>,
     pub updated_ms: u64,
 }
 
@@ -103,6 +115,11 @@ impl SessionRecoverySnapshot {
                 found: self.schema_version,
                 expected: SYNERGY_SCHEMA_VERSION,
             });
+        }
+        if let Some(effective) = &self.effective_profile {
+            effective
+                .validate()
+                .map_err(|err| bento::BentoError::Invalid(err.to_string()))?;
         }
         self.layout.validate()
     }

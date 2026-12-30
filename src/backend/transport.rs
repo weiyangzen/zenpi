@@ -112,6 +112,20 @@ pub(crate) fn send_bytes(
     send_with_control(move || builder.send(body), cancelled)
 }
 
+/// Stream a zero-copy `ContentAtomV1` [`crate::protocols::scatter::ScatterWirePlan`]
+/// directly from `PROT_READ` slab memory without full-body copies (`ZPP-016`).
+pub(crate) fn send_scatter_plan(
+    builder: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    plan: &crate::protocols::scatter::ScatterWirePlan<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ureq::http::Response<ureq::Body>, BackendError> {
+    let mut reader = plan.to_reader();
+    send_with_control(
+        move || builder.send(ureq::SendBody::from_reader(&mut reader)),
+        cancelled,
+    )
+}
+
 fn send_with_control(
     send: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     cancelled: &dyn Fn() -> bool,

@@ -14,11 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::security::redact_text;
 use crate::synergy::SessionRecoverySnapshot;
 use crate::synergy::bento::{BentoError, BentoLayoutSpec, PageViewMode};
 use crate::synergy::durable::{
     HeadlessEventSeq, MAX_RING_BYTES, SceneCheckpoint, is_retired_goal_cursor_key,
 };
+use crate::synergy::profile::{EffectiveProfile, EnvRefAllowlist, ProfileError};
 
 use super::MAX_PATH_BYTES;
 
@@ -46,6 +48,197 @@ pub enum RecoveryError {
     LimitExceeded(String),
     #[error("JSON serialization error: {0}")]
     Json(String),
+    #[error("profile policy violation on reconnect: {0}")]
+    ProfileViolation(String),
+    #[error("secret or forbidden env entry refused in recovery snapshot: {0}")]
+    SecretLeakRefused(String),
+}
+
+impl From<ProfileError> for RecoveryError {
+    fn from(err: ProfileError) -> Self {
+        match err {
+            ProfileError::EnvRefContainsValue(_) | ProfileError::ForbiddenEnvRef(_) => {
+                Self::SecretLeakRefused(err.to_string())
+            }
+            other => Self::ProfileViolation(other.to_string()),
+        }
+    }
+}
+
+/// Reconcile a pre-disconnect [`EffectiveProfile`] with an optional candidate
+/// observed across SSH disconnect/reconnect, failing closed on any unauthorized
+/// privilege escalation (`ApprovalLevel::rank` widening without `explicit_confirm`).
+///
+/// Always preserves `OC-002` deny-stickiness (`denied_tools` unioned) and
+/// non-widening `allowed_tools` / `env_refs` unless `explicit_confirm == true`.
+pub fn reconcile_recovered_profile(
+    previous: &EffectiveProfile,
+    candidate: Option<&EffectiveProfile>,
+    explicit_confirm: bool,
+) -> Result<EffectiveProfile, RecoveryError> {
+    previous.validate()?;
+    assert_profile_secret_free(previous)?;
+    let Some(cand) = candidate else {
+        return Ok(previous.clone());
+    };
+    reconcile_profile_inner(previous, cand, explicit_confirm, false)
+}
+
+/// Strict clamping variant of [`reconcile_recovered_profile`]: clamps
+/// `approval_mode` to `min_restrictive(previous, candidate)` when widening is
+/// attempted without `explicit_confirm` (`approval_clamped = true`).
+pub fn clamp_recovered_profile(
+    previous: &EffectiveProfile,
+    candidate: &EffectiveProfile,
+    explicit_confirm: bool,
+) -> Result<EffectiveProfile, RecoveryError> {
+    previous.validate()?;
+    assert_profile_secret_free(previous)?;
+    reconcile_profile_inner(previous, candidate, explicit_confirm, true)
+}
+
+fn reconcile_profile_inner(
+    previous: &EffectiveProfile,
+    cand: &EffectiveProfile,
+    explicit_confirm: bool,
+    clamp: bool,
+) -> Result<EffectiveProfile, RecoveryError> {
+    cand.validate()?;
+    assert_profile_secret_free(cand)?;
+    let widening = cand.approval_mode.rank() > previous.approval_mode.rank();
+    if !explicit_confirm && widening && !clamp {
+        return Err(RecoveryError::ProfileViolation(format!(
+            "refusing silent approval escalation across SSH reconnect: {:?} -> {:?} (requires explicit_confirm)",
+            previous.approval_mode, cand.approval_mode
+        )));
+    }
+    let approval_mode = if explicit_confirm {
+        cand.approval_mode
+    } else {
+        previous.approval_mode.min_restrictive(cand.approval_mode)
+    };
+    let tools_policy = previous
+        .tools_policy
+        .cascade(Some(&cand.tools_policy), explicit_confirm);
+    let env_refs = if explicit_confirm {
+        cand.env_refs.clone()
+    } else {
+        EnvRefAllowlist::from_keys(
+            previous
+                .env_refs
+                .keys()
+                .intersection(cand.env_refs.keys())
+                .cloned(),
+        )?
+    };
+    let resolved = EffectiveProfile {
+        schema_version: cand.schema_version,
+        provider_profile: cand
+            .provider_profile
+            .clone()
+            .or_else(|| previous.provider_profile.clone()),
+        model: cand.model.clone().or_else(|| previous.model.clone()),
+        reasoning_effort: cand
+            .reasoning_effort
+            .clone()
+            .or_else(|| previous.reasoning_effort.clone()),
+        approval_mode,
+        approval_clamped: !explicit_confirm && widening && clamp,
+        explicit_confirm_used: explicit_confirm && widening,
+        tools_policy,
+        accent: cand.accent,
+        env_refs,
+        memory_tier: cand.memory_tier,
+        layout_template: cand.layout_template,
+        pin_prefix: cand.pin_prefix,
+    };
+    resolved.validate()?;
+    Ok(resolved)
+}
+
+/// Fail-closed audit asserting ZERO plaintext secrets, literal `KEY=VAL`, or
+/// forbidden loader/shell/SSH hijack keys (`LD_*`, `DYLD_*`, `PATH`, `HOME`,
+/// `SSH_*`, `GIT_SSH*`) are present in `snapshot`'s profile or metadata.
+pub fn validate_recovery_snapshot_secret_free(
+    snapshot: &SessionRecoverySnapshot,
+) -> Result<(), RecoveryError> {
+    if let Some(profile) = &snapshot.effective_profile {
+        profile.validate()?;
+        assert_profile_secret_free(profile)?;
+    }
+    for (field, value) in [
+        ("workspace_id", snapshot.workspace_id.as_str()),
+        ("page_id", snapshot.page_id.as_str()),
+        ("cwd", snapshot.cwd.as_str()),
+    ] {
+        assert_text_secret_free(field, value)?;
+    }
+    if let Some(host_id) = snapshot.host_id.as_deref() {
+        assert_text_secret_free("host_id", host_id)?;
+    }
+    Ok(())
+}
+
+/// Serialize a [`SessionRecoverySnapshot`] to JSON only after proving it is valid
+/// and contains zero plaintext secrets or forbidden `env_refs`.
+pub fn serialize_recovery_snapshot_safe(
+    snapshot: &SessionRecoverySnapshot,
+) -> Result<String, RecoveryError> {
+    snapshot.validate()?;
+    validate_recovery_snapshot_secret_free(snapshot)?;
+    let json = serde_json::to_string(snapshot).map_err(|e| RecoveryError::Json(e.to_string()))?;
+    assert_text_secret_free("recovery_snapshot_json", &json)?;
+    Ok(json)
+}
+
+fn assert_profile_secret_free(profile: &EffectiveProfile) -> Result<(), RecoveryError> {
+    profile.env_refs.validate()?;
+    for key in profile.env_refs.keys() {
+        assert_text_secret_free("env_refs", key)?;
+    }
+    for (field, opt) in [
+        ("provider_profile", profile.provider_profile.as_deref()),
+        ("model", profile.model.as_deref()),
+        ("reasoning_effort", profile.reasoning_effort.as_deref()),
+    ] {
+        if let Some(val) = opt {
+            assert_text_secret_free(field, val)?;
+        }
+    }
+    Ok(())
+}
+
+fn assert_text_secret_free(field: &str, text: &str) -> Result<(), RecoveryError> {
+    if redact_text(text, &[]) != text {
+        return Err(RecoveryError::SecretLeakRefused(format!(
+            "`{field}` contains redactable secret material"
+        )));
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "-----begin ",
+        "bearer ",
+        "sk-proj-",
+        "sk-ant-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "aiza",
+        "akia",
+        "api_key=",
+        "secret_key=",
+        "access_token=",
+        "password=",
+    ] {
+        if lower.contains(marker) {
+            return Err(RecoveryError::SecretLeakRefused(format!(
+                "`{field}` contains forbidden plaintext secret marker `{marker}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Strict contiguous advancement decision returned by [`SeenSequenceTracker::accept_event`].
@@ -170,6 +363,8 @@ pub struct WorkspaceRestore {
     pub cwd: String,
     pub mode: PageViewMode,
     pub layout: BentoLayoutSpec,
+    /// Preserved resolved L1/L2 effective profile across disconnect/reconnect.
+    pub effective_profile: Option<EffectiveProfile>,
 }
 
 /// Planned PTY reattach (or respawn if dead) with bounded `512 KiB` ring tail.
@@ -228,15 +423,38 @@ impl RecoveryOutcome {
     }
 }
 
-/// Deterministic scene recovery planner/executor with replay deduplication.
+/// Deterministic scene recovery planner/executor with replay deduplication
+/// and fail-closed L1/L2 `EffectiveProfile` non-escalation across reconnects.
 #[derive(Debug, Clone, Default)]
 pub struct SceneRestorer {
     tracker: SeenSequenceTracker,
+    pinned_profiles: BTreeMap<(String, String), EffectiveProfile>,
 }
 
 impl SceneRestorer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pin the authoritative pre-disconnect [`EffectiveProfile`] for
+    /// `(workspace_id, page_id)` so subsequent reconnect plans fail closed on
+    /// any unauthorized approval widening or dropped `denied_tools`.
+    pub fn pin_effective_profile(
+        &mut self,
+        workspace_id: impl Into<String>,
+        page_id: impl Into<String>,
+        profile: EffectiveProfile,
+    ) -> Result<(), RecoveryError> {
+        profile.validate()?;
+        assert_profile_secret_free(&profile)?;
+        self.pinned_profiles
+            .insert((workspace_id.into(), page_id.into()), profile);
+        Ok(())
+    }
+
+    pub fn pinned_profile(&self, workspace_id: &str, page_id: &str) -> Option<&EffectiveProfile> {
+        self.pinned_profiles
+            .get(&(workspace_id.to_owned(), page_id.to_owned()))
     }
 
     pub fn filter_replayed_event(&mut self, agent_id: &str, seq: u64) -> SequenceDecision {
@@ -252,18 +470,42 @@ impl SceneRestorer {
     }
 
     /// Validate `snapshot` fail-closed and generate an idempotent [`RecoveryPlan`].
+    /// Refuses silent `ApprovalLevel` escalation relative to any pinned pre-disconnect
+    /// profile (`explicit_confirm = false`).
     pub fn plan(
         &self,
         snapshot: &SessionRecoverySnapshot,
         alive_ptys: &BTreeSet<String>,
     ) -> Result<RecoveryPlan, RecoveryError> {
+        self.plan_with_confirm(snapshot, alive_ptys, false)
+    }
+
+    /// Validate `snapshot` fail-closed and generate an idempotent [`RecoveryPlan`],
+    /// reconciling any pinned pre-disconnect profile with `explicit_confirm`.
+    pub fn plan_with_confirm(
+        &self,
+        snapshot: &SessionRecoverySnapshot,
+        alive_ptys: &BTreeSet<String>,
+        explicit_confirm: bool,
+    ) -> Result<RecoveryPlan, RecoveryError> {
         snapshot.validate()?;
+        validate_recovery_snapshot_secret_free(snapshot)?;
         validate_identifier(&snapshot.workspace_id, "workspace_id")?;
         validate_identifier(&snapshot.page_id, "page_id")?;
         if let Some(host_id) = &snapshot.host_id {
             validate_identifier(host_id, "host_id")?;
         }
         validate_cwd(&snapshot.cwd)?;
+
+        let effective_profile = match self.pinned_profile(&snapshot.workspace_id, &snapshot.page_id)
+        {
+            Some(pinned) => Some(reconcile_recovered_profile(
+                pinned,
+                snapshot.effective_profile.as_ref(),
+                explicit_confirm,
+            )?),
+            None => snapshot.effective_profile.clone(),
+        };
 
         let check_limit = |len: usize, max: usize, what: &str| {
             (len <= max).then_some(()).ok_or_else(|| {
@@ -335,6 +577,7 @@ impl SceneRestorer {
                 cwd: snapshot.cwd.clone(),
                 mode: snapshot.layout.mode,
                 layout: snapshot.layout.clone(),
+                effective_profile,
             },
             pty_actions,
             agent_resumes,
@@ -376,7 +619,18 @@ impl SceneRestorer {
     ) -> RecoveryOutcome {
         let mut errors = Vec::new();
         let workspace_restored = match executor.restore_workspace(&plan.workspace) {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(profile) = &plan.workspace.effective_profile {
+                    self.pinned_profiles.insert(
+                        (
+                            plan.workspace.workspace_id.clone(),
+                            plan.workspace.page_id.clone(),
+                        ),
+                        profile.clone(),
+                    );
+                }
+                true
+            }
             Err(err) => {
                 errors.push(format!("workspace restore failed: {err}"));
                 false

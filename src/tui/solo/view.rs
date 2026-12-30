@@ -10,7 +10,8 @@ use crate::approval::ApprovalRequest;
 use crate::render::RenderStyleSheet;
 use crate::synergy::{agent_graph::*, subagent::*, tokens::*};
 use crate::tui::{
-    approvals::*, cells::*, composer::*, palette::*, probe::*, stream_commit::*, theme::*,
+    approvals::*, cells::*, composer::*, palette::*, probe::*, solo::btw::SoloBtwCard,
+    stream_commit::*, theme::*,
 };
 
 pub const SOLO_APPROVAL_MIN_ROWS: u16 = 10;
@@ -110,6 +111,8 @@ pub enum SoloKeyAction {
     QueueFollowUp(String),
     SendWorker(String, String),
     CancelActive,
+    CancelBtw,
+    DismissBtw,
     ApprovalAction(Option<String>, ApprovalUiAction),
     FocusChanged(ThreadFocus),
     OpenRewindPicker,
@@ -132,6 +135,9 @@ pub struct SoloShellState {
     pub footer: SoloFooterData,
     pub queued_followups: VecDeque<String>,
     pub rewind_entries: Option<(Vec<RewindEntry>, usize)>,
+    pub btw_card: Option<SoloBtwCard>,
+    pub last_btw_answer: Option<String>,
+    pub last_copied_btw: Option<String>,
     pub notice: Option<String>,
     pub expand_tools: bool,
     pub busy: Option<(Instant, String)>,
@@ -163,6 +169,9 @@ impl SoloShellState {
             },
             queued_followups: VecDeque::new(),
             rewind_entries: None,
+            btw_card: None,
+            last_btw_answer: None,
+            last_copied_btw: None,
             notice: None,
             expand_tools: false,
             busy: None,
@@ -292,7 +301,8 @@ impl SoloShellState {
             .rewind_entries
             .as_ref()
             .map_or(0, |(e, _)| (e.len() as u16).min(7) + 2);
-        (h + rw).clamp(base, max_rows.max(4))
+        let btw_h = self.btw_card.as_ref().map_or(0, |c| c.desired_height(w));
+        (h + rw + btw_h).clamp(base, max_rows.max(4))
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> SoloKeyAction {
         use SoloKeyAction as A;
@@ -370,6 +380,18 @@ impl SoloShellState {
             K::Left | K::Char('b') | K::Right | K::Char('f') if alt && self.threads.len() > 1 => {
                 let step = [1, -1][usize::from(matches!(key.code, K::Left | K::Char('b')))];
                 return A::FocusChanged(self.cycle_focus(step));
+            }
+            K::Esc if self.btw_card.is_some() => {
+                self.last_esc = None;
+                if self
+                    .btw_card
+                    .as_ref()
+                    .is_some_and(SoloBtwCard::is_in_flight)
+                {
+                    return A::CancelBtw;
+                }
+                self.btw_card = None;
+                return A::DismissBtw;
             }
             K::Esc if busy => {
                 self.last_esc = None;
@@ -458,6 +480,15 @@ impl SoloShellState {
             let n = self.queued_followups.len();
             let q = format!("queued ({n}): {}  (Alt+Up recall)", h.trim());
             paint(buf, x, bot, w, &q, dim);
+        }
+        if let Some(card) = self.btw_card.as_ref()
+            && bot > area.y
+        {
+            let ch = card.desired_height(w).min(bot.saturating_sub(area.y));
+            if ch >= 2 {
+                bot -= ch;
+                card.render(Rect::new(x, bot, w, ch), &self.theme, self.unicode, buf);
+            }
         }
         let ab = Rect::new(x, area.y, w, bot.saturating_sub(area.y));
         if let Some((es, sel)) = self.rewind_entries.as_ref()

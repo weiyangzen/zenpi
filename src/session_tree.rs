@@ -570,3 +570,94 @@ pub(crate) fn validate_fork_turns(turns: &[Turn]) -> Result<(), SessionError> {
     }
     Ok(())
 }
+
+/// Zero-copy [`crate::session::TurnView`] fork validator (`ZPP-015` / `ZPP-016`):
+/// validates parent linkage and completed tool calls without cloning turn text.
+pub fn validate_fork_turn_views<'a>(
+    turns: impl IntoIterator<Item = crate::session::TurnView<'a>>,
+) -> Result<(), SessionError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut calls = BTreeMap::<(String, String), bool>::new();
+    for turn in turns {
+        if turn.parent_id().is_some_and(|id| !seen.contains(id))
+            || !seen.insert(turn.id().to_owned())
+        {
+            return Err(invalid(
+                "fork ancestry has a missing or duplicate turn parent",
+            ));
+        }
+        let meta = turn.metadata_cow();
+        let Some(metadata) = meta.as_deref() else {
+            if turn.role() == TurnRole::Tool {
+                return Err(invalid("fork tool result omitted correlation"));
+            }
+            continue;
+        };
+        if let Some(raw) = metadata.get("tool_calls") {
+            if turn.role() != TurnRole::Assistant {
+                return Err(invalid("fork tool calls require an assistant turn"));
+            }
+            let parent = turn
+                .parent_id()
+                .ok_or_else(|| invalid("fork tool calls omitted active turn"))?;
+            for call in raw
+                .as_array()
+                .ok_or_else(|| invalid("invalid fork tool call list"))?
+            {
+                let id = call["id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or_else(|| invalid("invalid fork tool call identity"))?;
+                if calls
+                    .insert((parent.to_owned(), id.into()), false)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate fork tool call"));
+                }
+            }
+        }
+        if turn.role() == TurnRole::Tool {
+            let parent = turn
+                .parent_id()
+                .ok_or_else(|| invalid("fork result omitted active turn"))?;
+            let id = metadata["tool_call_id"]
+                .as_str()
+                .ok_or_else(|| invalid("fork result omitted call identity"))?;
+            let done = calls
+                .get_mut(&(parent.to_owned(), id.into()))
+                .ok_or_else(|| invalid("fork result has no call"))?;
+            if *done
+                || !matches!(
+                    metadata["outcome"].as_str(),
+                    Some(
+                        "succeeded"
+                            | "failed"
+                            | "cancelled"
+                            | "denied"
+                            | "policy_denied"
+                            | "rejected"
+                    )
+                )
+            {
+                return Err(invalid("fork cannot inherit an unknown tool outcome"));
+            }
+            *done = true;
+        }
+    }
+    if calls.values().any(|done| !*done) {
+        return Err(invalid("fork cannot inherit an unfinished tool call"));
+    }
+    Ok(())
+}
+
+/// Extract ordered root-to-leaf `SpineEntryV1` ancestry directly from a slab [`crate::slab::SpineIndex`].
+pub fn slab_ancestry_entries(
+    spine: &crate::slab::SpineIndex,
+    leaf_node_id: u32,
+) -> Vec<crate::slab::SpineEntryV1> {
+    spine
+        .ancestry_indices(leaf_node_id)
+        .into_iter()
+        .filter_map(|idx| spine.entries().get(idx).copied())
+        .collect()
+}
