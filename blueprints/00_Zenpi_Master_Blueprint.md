@@ -251,6 +251,31 @@ flowchart TD
   - capability: [gpt-responses-tool-resilience]
   - canon: [C-ZPI-V62-GPT-RESPONSES-SPEC]
 
+- [x] [ZPM-017] Freeze v6.3 Multi-Hunk `edit_file` Governance Budget & Early Auto-Compaction Resilience Canon (`blueprints/ZENPI_V6_3_MULTIHUNK_COMPACTION_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v63_canon.sh`): freeze exact contracts for GitHub Issue `#26` (sum multi-hunk `edits[].new` byte lengths in `workspace_write_budget_bytes()`, return recoverable `ToolErrorCode::InvalidArguments` for malformed built-in `write_file`/`edit_file` args while keeping third-party `WorkspaceWrite` tools fail-closed, honor explicit `model_overrides.max_output_tokens` in compaction, and gracefully retain the previous checkpoint on optional `!required` active-turn early compaction summary failures while preserving fail-closed manual `/compact` and required over-budget compaction), set `harbor_storage=local`, extend `blueprint_stack.json` with `L14`/`L15` and `multihunk-edit-compaction-resilience`, and validate via `verify/gates/gate_zpm_v63_canon.sh`
+  - layer: L14
+  - learn_shard: false
+  - depends_on: [ZPM-016]
+  - owned_paths: blueprints/ZENPI_V6_3_MULTIHUNK_COMPACTION_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v63_canon.sh
+  - oracle: verify/gates/gate_zpm_v63_canon.sh
+  - tier: T0
+  - budget: loc<400
+  - est_loc: 150
+  - estimate_basis: ZENPI_V6_3_MULTIHUNK_COMPACTION_SPEC.md (~75) + blueprint_stack.json (~10) + gate_zpm_v63_canon.sh (~65)
+  - canon: [C-ZPI-V63-MULTIHUNK-COMPACTION-SPEC]
+
+- [x] [ZPM-018] Finalize v6.3 Multi-Hunk `edit_file` & Auto-Compaction Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v63_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v63_multihunk_compaction.sh` (`tests/multihunk_edit_compaction_resilience.rs`, `tests/stage1_semantic_compaction.rs`, `tests/gpt_responses_tool_resilience.rs`, `tests/solo_subagent_mail.rs`, `tests/deepseek_chat_resilience.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `tools_exec.rs`/`compaction.rs <= 1800` LOC, `0` `.harbor/` tracked in git), and pass `gate_zpm_v63_canon.sh`, `gate_zpm_v62_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L15
+  - teardown: true
+  - depends_on: [ZPM-016, ZPM-017, zpp#ZPP-020]
+  - owned_paths: verify/gates/gate_zpm_v63_closure.sh
+  - oracle: verify/gates/gate_zpm_v63_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 95
+  - estimate_basis: verify/gates/gate_zpm_v63_closure.sh (~95)
+  - capability: [multihunk-edit-compaction-resilience]
+  - canon: [C-ZPI-V63-MULTIHUNK-COMPACTION-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -268,3 +293,4 @@ flowchart TD
 - DECIDE reasoning_cap_512k_with_64k_display_preview=true because raising `MAX_REASONING_BYTES` to `512 KiB` covers >128K reasoning tokens (2x DeepSeek's 65,536 `max_output_tokens`) while keeping `native_history.chat_reasoning` 100% verbatim and capping only the duplicated display-only `"reasoning"` annotation at `64 KiB` guarantees every persisted assistant record stays safely under `MAX_SESSION_RECORD_BYTES` (`1 MiB`) and O(1) incremental fold eliminates the O(N^2) serialization cliff under 80-way concurrency.
 - DECIDE harbor_storage_local_for_v62_gpt_responses=true because operator policy for `v6.2` (`ZPM-015`, `ZPP-019`, `ZPM-016`) mandates full `b3ehive v3.5` raw-session + Harbor archival packaged locally inside `.harbor/zenpi_v62_gpt_responses` (gitignored via `/.harbor/` so zero Harbor artifacts are ever pushed to Git).
 - DECIDE responses_function_tools_emit_strict_false=true because OpenAI Responses API defaults `tools[].strict` to `true` (unlike Chat Completions), causing GPT-6.2 constrained decoding to populate every mutually exclusive optional parameter of `edit_file` (`old`/`new` + `edits`) and deadlock 100% of edit turns; emitting `"strict": false` matches `pi-mono` and restores optional-parameter tool schemas across all builtins.
+- DECIDE multihunk_edit_disk_budget_and_nonfatal_optional_autocompact=true because `edit_file`'s documented multi-hunk `edits: [{old, new}]` shape lacked a top-level `new` string and aborted governed headless turns on both GPT-6.2 and DeepSeek (`#26`), while optional `!required` early threshold auto-compaction aborted active reasoning turns when summary generation truncated even though the uncompacted context still fit; summing `edits[].new` bytes in `workspace_write_budget_bytes()` (with recoverable `InvalidArguments` for malformed built-in write args) and gracefully falling back to `unchanged` only for optional active-turn auto-compaction preserves 100% of disk governance and manual/required compaction fail-closed invariants.

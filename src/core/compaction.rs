@@ -247,20 +247,40 @@ impl Agent {
             |model| model.provider.clone(),
         );
         let request_budget = self.context_budget();
+        // When the user explicitly raised `max_output_tokens` via `model_overrides`
+        // (e.g. reasoning models with 16k-64k output budgets) without lowering
+        // `context_budget.reserved_output_tokens` below the 8192 default, scale
+        // the summary output cap from that override instead of starving reasoning
+        // summaries at 8192 (Issue #26).
+        let summary_output_cap = if self.context_budget.reserved_output_tokens
+            == crate::context::DEFAULT_RESERVED_OUTPUT_TOKENS
+            && let Some(model) = descriptor.as_ref()
+            && matches!(
+                model.sources.get("max_output_tokens"),
+                Some(crate::providers::registry::FieldSource::UserOverride { .. })
+            )
+            && model.max_output_tokens > request_budget.reserved_output_tokens
+        {
+            model
+                .max_output_tokens
+                .min((request_budget.max_tokens / 4).max(request_budget.reserved_output_tokens))
+        } else {
+            request_budget.reserved_output_tokens
+        };
         // pi: the history summary may use 80% of the reserve, a split-turn
-        // prefix 50%; neither exceeds the model's output reservation.
+        // prefix 50%; neither exceeds the effective summary output cap.
+        let history_limit = (settings.reserve_tokens / 5 * 4 + settings.reserve_tokens % 5 * 4 / 5)
+            .max(summary_output_cap.min(settings.reserve_tokens))
+            .min(summary_output_cap);
+        let prefix_limit = (settings.reserve_tokens / 2)
+            .max(summary_output_cap / 2)
+            .min(summary_output_cap);
         let parts = [
-            (
-                "history",
-                data.history,
-                settings.reserve_tokens / 5 * 4 + settings.reserve_tokens % 5 * 4 / 5,
-            ),
-            ("turn_prefix", data.turn_prefix, settings.reserve_tokens / 2),
+            ("history", data.history, history_limit),
+            ("turn_prefix", data.turn_prefix, prefix_limit),
         ]
         .into_iter()
-        .filter_map(|(part, text, limit)| {
-            text.map(|text| (part, text, limit.min(request_budget.reserved_output_tokens)))
-        })
+        .filter_map(|(part, text, limit)| text.map(|text| (part, text, limit)))
         .collect::<Vec<_>>();
         if parts.iter().any(|(_, _, limit)| *limit == 0) {
             return Err(AgentError::InvalidTurn(
@@ -574,6 +594,30 @@ impl Agent {
             Err(_) => crate::session::OperationOutcome::Failed,
         };
         self.session.finish_operation(&operation_id, status)?;
+        // Issue #26: During an active turn (`active_turn_id.is_some()`), an early
+        // threshold compaction (`!required`) leaves an `unchanged` context that
+        // still fits within the window. If the provider returned a truncated or
+        // invalid semantic summary, retain the previous checkpoint, record a
+        // durable skip event, and let the active turn proceed with `unchanged`
+        // instead of aborting. Manual `/compact` (`active_turn_id.is_none()`) and
+        // over-budget/forced compaction (`required == true`) remain fail-closed.
+        if !required
+            && self.active_turn_id.is_some()
+            && let Err(AgentError::InvalidTurn(ref reason)) = outcome
+        {
+            self.session.append_event(serde_json::json!({
+                "type": "context_compaction_skipped",
+                "trigger": "auto_threshold",
+                "semantic": true,
+                "operation_id": operation_id,
+                "turn_id": self.active_turn_id,
+                "reason": reason,
+                "previous_checkpoint_retained": true,
+                "estimated_tokens": unchanged.estimate.input_tokens,
+                "budget": budget,
+            }))?;
+            return Ok(unchanged);
+        }
         outcome
     }
 

@@ -20,7 +20,9 @@
     "L10",
     "L11",
     "L12",
-    "L13"
+    "L13",
+    "L14",
+    "L15"
   ],
   "blueprints": [
     {
@@ -80,7 +82,8 @@
     "ssh-profile-remote-btw",
     "raisin-slab-ffi-bridge",
     "deepseek-stream-resilience",
-    "gpt-responses-tool-resilience"
+    "gpt-responses-tool-resilience",
+    "multihunk-edit-compaction-resilience"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

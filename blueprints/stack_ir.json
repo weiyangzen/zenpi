@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "a1a42ba7fee9ee9a0b40a4ad11e8b9f5460af12578296533bf35b1866f3f9941"
+      "sha256": "4d034fa767995546fc046e82fb4bb472bf6d26054cd1f0e7b27444e1c1dd278e"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "32080b7d5a65d42d08e7d6d8587e4b545a49dff7a1958a9a5d46e0f29fcda8d2"
+      "sha256": "d4416820246720b33425e17cb58ecca733f512f8d109bb86cc3b35b95c69e69e"
     },
     {
       "blueprint_id": "zpt",
@@ -247,6 +247,26 @@
       "from": "zpm#ZPM-015",
       "kind": "cross",
       "to": "zpp#ZPP-019"
+    },
+    {
+      "from": "zpm#ZPM-016",
+      "kind": "local",
+      "to": "zpm#ZPM-017"
+    },
+    {
+      "from": "zpm#ZPM-016",
+      "kind": "local",
+      "to": "zpm#ZPM-018"
+    },
+    {
+      "from": "zpm#ZPM-017",
+      "kind": "local",
+      "to": "zpm#ZPM-018"
+    },
+    {
+      "from": "zpm#ZPM-017",
+      "kind": "cross",
+      "to": "zpp#ZPP-020"
     },
     {
       "from": "zpo#ZPO-001",
@@ -614,6 +634,16 @@
       "to": "zpm#ZPM-016"
     },
     {
+      "from": "zpp#ZPP-019",
+      "kind": "local",
+      "to": "zpp#ZPP-020"
+    },
+    {
+      "from": "zpp#ZPP-020",
+      "kind": "cross",
+      "to": "zpm#ZPM-018"
+    },
+    {
       "from": "zpt#ZPT-001",
       "kind": "local",
       "to": "zpt#ZPT-002"
@@ -738,7 +768,9 @@
     "L10",
     "L11",
     "L12",
-    "L13"
+    "L13",
+    "L14",
+    "L15"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1324,6 +1356,58 @@
           "verify",
           "gates",
           "gate_zpm_v62_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 150,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-017",
+      "layer": "L14",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_3_MULTIHUNK_COMPACTION_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v63_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "multihunk-edit-compaction-resilience"
+      ],
+      "est_loc": 95,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-018",
+      "layer": "L15",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v63_closure.sh"
         ]
       ],
       "role": "master",
@@ -2664,6 +2748,44 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 800,
+      "capabilities": [
+        "multihunk-edit-compaction-resilience",
+        "pi-core-parity"
+      ],
+      "est_loc": 380,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-020",
+      "layer": "L14",
+      "owned_paths": [
+        [
+          "src",
+          "core",
+          "tools_exec.rs"
+        ],
+        [
+          "src",
+          "core",
+          "compaction.rs"
+        ],
+        [
+          "tests",
+          "multihunk_edit_compaction_resilience.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v63_multihunk_compaction.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3409,6 +3531,7 @@
     "headless-agent-bridge-v1",
     "herdr-adaptive-tui",
     "lazy-slab-turnview-wire",
+    "multihunk-edit-compaction-resilience",
     "occam-pruned-platform",
     "pi-core-parity",
     "pi-gpt-responses-parity",
@@ -3484,6 +3607,9 @@
     "zpm#ZPM-014",
     "zpm#ZPM-015",
     "zpp#ZPP-019",
-    "zpm#ZPM-016"
+    "zpm#ZPM-016",
+    "zpm#ZPM-017",
+    "zpp#ZPP-020",
+    "zpm#ZPM-018"
   ]
 }

@@ -572,9 +572,19 @@ impl Agent {
         if definition.side_effect == ToolSideEffect::WorkspaceWrite
             && let Some(governance) = self.governance.as_mut()
         {
-            let bytes = Self::workspace_write_budget_bytes(call).ok_or_else(|| {
-                AgentError::InvalidTurn("workspace write arguments are not an object".into())
-            })?;
+            let Some(bytes) = Self::workspace_write_budget_bytes(call) else {
+                if matches!(call.name.as_str(), "write_file" | "edit_file") {
+                    return Ok(PreparedTool::Rejected(tool_failure(
+                        call,
+                        crate::tools::ToolErrorCode::InvalidArguments,
+                        "workspace write tool arguments are missing required string content/new/edits",
+                        ToolInvocationOutcome::Failed,
+                    )));
+                }
+                return Err(AgentError::InvalidTurn(
+                    "workspace write arguments are not an object".into(),
+                ));
+            };
             governance
                 .charge(crate::governance::ResourceKind::Disk, bytes)
                 .and_then(|_| governance.persist(&mut self.session))
@@ -888,13 +898,37 @@ impl Agent {
     fn workspace_write_budget_bytes(call: &crate::tools::ToolCall) -> Option<u64> {
         let arguments = call.arguments.as_object()?;
         let bytes = match call.name.as_str() {
-            "write_file" => arguments.get("content")?.as_str()?.len(),
-            "edit_file" => arguments.get("new")?.as_str()?.len(),
+            "write_file" => arguments.get("content")?.as_str()?.len() as u64,
+            "edit_file" => {
+                let single = match arguments.get("new") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.len() as u64),
+                    Some(_) => return None,
+                };
+                let multi = match arguments.get("edits") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(edits)) => {
+                        let mut total = 0u64;
+                        for hunk in edits {
+                            let new_str = hunk.as_object()?.get("new")?.as_str()?;
+                            total = total.saturating_add(new_str.len() as u64);
+                        }
+                        Some(total)
+                    }
+                    Some(_) => return None,
+                };
+                match (single, multi) {
+                    (Some(s), Some(m)) => s.saturating_add(m),
+                    (Some(s), None) => s,
+                    (None, Some(m)) => m,
+                    (None, None) => return None,
+                }
+            }
             // A third-party tool cannot silently opt into the workspace-write
             // budget without declaring how many bytes it may introduce.
             _ => return None,
         };
-        Some(bytes as u64)
+        Some(bytes)
     }
 
     pub(super) fn persist_tool_invocation(

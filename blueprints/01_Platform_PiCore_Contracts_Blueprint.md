@@ -253,6 +253,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [gpt-responses-tool-resilience, pi-gpt-responses-parity]
   - canon: [C-ZPI-V62-GPT-RESPONSES-SPEC]
 
+- [x] [ZPP-020] Fix Multi-Hunk `edit_file` Disk Budget Accounting & Optional Active-Turn Auto-Compaction Resilience for Issue `#26` (`src/core/tools_exec.rs`, `src/core/compaction.rs`, `tests/multihunk_edit_compaction_resilience.rs`, `verify/gates/gate_zpp_v63_multihunk_compaction.sh`): extend `workspace_write_budget_bytes()` to sum byte lengths across `edits[i]["new"]` (and optional top-level `"new"`) while treating `null` placeholders cleanly; convert malformed built-in `write_file`/`edit_file` arguments in `prepare_tool()` into recoverable `ToolErrorCode::InvalidArguments` tool failures (charging 0 disk bytes, never executing) while keeping unknown third-party `WorkspaceWrite` tools fail-closed; honor explicit `model_overrides.max_output_tokens` in semantic compaction when `reserved_output_tokens` is at default `8192`; on optional (`!required`) early threshold auto-compaction during an active turn (`active_turn_id.is_some()`), retain the previous checkpoint, record `context_compaction_skipped`, and continue with `unchanged` if summary validation fails (keeping manual `/compact` and required over-budget/forced compaction strictly fail-closed); lock all invariants in `tests/multihunk_edit_compaction_resilience.rs`
+  - layer: L14
+  - depends_on: [zpm#ZPM-017, ZPP-019]
+  - owned_paths: src/core/tools_exec.rs, src/core/compaction.rs, tests/multihunk_edit_compaction_resilience.rs, verify/gates/gate_zpp_v63_multihunk_compaction.sh
+  - oracle: verify/gates/gate_zpp_v63_multihunk_compaction.sh
+  - tier: T2
+  - budget: loc<800
+  - est_loc: 380
+  - estimate_basis: src/core/tools_exec.rs (~55) + src/core/compaction.rs (~45) + tests/multihunk_edit_compaction_resilience.rs (~260) + gate_zpp_v63_multihunk_compaction.sh (~20)
+  - capability: [multihunk-edit-compaction-resilience, pi-core-parity]
+  - canon: [C-ZPI-V63-MULTIHUNK-COMPACTION-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.
