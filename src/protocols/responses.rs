@@ -1,7 +1,7 @@
 //! Responses request encoding and bounded SSE/JSON response decoding.
 use crate::backend::{
-    AttachmentKind, BackendError, Completion, CompletionRequest, MAX_RESPONSE_BYTES, ProviderEvent,
-    RequestAttachment, StopReason, Usage,
+    AttachmentKind, BackendError, Completion, CompletionRequest, MALFORMED_TOOL_CALL_ANNOTATION,
+    MAX_RESPONSE_BYTES, ProviderEvent, RequestAttachment, StopReason, Usage,
 };
 use crate::core::{Turn, TurnRole};
 use crate::tools::ToolCall;
@@ -298,6 +298,7 @@ fn encode_request_inner(
                         "name": tool.name,
                         "description": super::sanitize_str(&tool.description),
                         "parameters": super::sanitize_tool_schema(&tool.input_schema),
+                        "strict": false,
                     })
                 })
                 .collect(),
@@ -601,9 +602,11 @@ fn validate_strict_output(
                         "incomplete Responses function call".into(),
                     ));
                 }
-                let call = parse_response_function_call(item).ok_or_else(|| {
-                    BackendError::InvalidResponse("incomplete Responses function call".into())
-                })?;
+                let mut ignored = Vec::new();
+                let (call, _) = parse_response_function_call_checked(item, &mut ignored)
+                    .ok_or_else(|| {
+                        BackendError::InvalidResponse("incomplete Responses function call".into())
+                    })?;
                 validate_checked_call(&call)?;
                 if !ids.insert(call.id) {
                     return Err(BackendError::InvalidResponse(
@@ -835,6 +838,7 @@ fn read_responses_stream(
     let mut saw_completed = false;
     let mut truncated = false;
     let mut tool_calls = Vec::new();
+    let mut malformed_calls = Vec::new();
     let mut response_id: Option<String> = None;
     let mut refusal: Option<String> = None;
     let mut annotations = Vec::new();
@@ -889,6 +893,7 @@ fn read_responses_stream(
                 &mut model,
                 (&mut saw_completed, &mut truncated),
                 &mut tool_calls,
+                &mut malformed_calls,
                 &mut response_id,
                 &mut refusal,
                 &mut annotations,
@@ -913,6 +918,7 @@ fn read_responses_stream(
             &mut model,
             (&mut saw_completed, &mut truncated),
             &mut tool_calls,
+            &mut malformed_calls,
             &mut response_id,
             &mut refusal,
             &mut annotations,
@@ -999,6 +1005,7 @@ fn process_responses_line(
     model: &mut Option<String>,
     (saw_completed, truncated): (&mut bool, &mut bool),
     tool_calls: &mut Vec<ToolCall>,
+    malformed_calls: &mut Vec<MalformedResponsesCall>,
     response_id: &mut Option<String>,
     refusal: &mut Option<String>,
     annotations: &mut Vec<Value>,
@@ -1102,15 +1109,16 @@ fn process_responses_line(
             }
             if let Some(item) = event.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
-                && let Some(call) = parse_response_function_call(item)
+                && let Some((call, is_malformed)) =
+                    parse_response_function_call_checked(item, malformed_calls)
             {
                 if strict_stream {
-                    if push_checked_tool_call(tool_calls, call.clone())? {
+                    if push_checked_tool_call(tool_calls, call.clone())? && !is_malformed {
                         sink(ProviderEvent::ToolCallDone { call })?;
                     }
                 } else {
                     push_unique_tool_call(tool_calls, call);
-                    if let Some(call) = tool_calls.last().cloned() {
+                    if !is_malformed && let Some(call) = tool_calls.last().cloned() {
                         sink(ProviderEvent::ToolCallDone { call })?;
                     }
                 }
@@ -1131,15 +1139,10 @@ fn process_responses_line(
             })?;
         }
         Some("response.function_call_arguments.done") => {
-            if strict_stream {
-                let arguments = event["arguments"].as_str().ok_or_else(|| {
-                    BackendError::InvalidResponse("incomplete Responses function arguments".into())
-                })?;
-                if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
-                    return Err(BackendError::InvalidResponse(
-                        "malformed Responses function arguments".into(),
-                    ));
-                }
+            if strict_stream && event.get("arguments").and_then(Value::as_str).is_none() {
+                return Err(BackendError::InvalidResponse(
+                    "incomplete Responses function arguments".into(),
+                ));
             }
             if let Some(call_id) = event.get("call_id").and_then(Value::as_str)
                 && let Some(name) = event.get("name").and_then(Value::as_str)
@@ -1148,14 +1151,21 @@ fn process_responses_line(
                     .get("arguments")
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let call = parse_tool_call(call_id, name, arguments)?;
+                let (call, is_malformed) = parse_responses_tool_call_or_malformed(
+                    call_id,
+                    name,
+                    arguments,
+                    malformed_calls,
+                )?;
                 if strict_stream {
-                    if push_checked_tool_call(tool_calls, call.clone())? {
+                    if push_checked_tool_call(tool_calls, call.clone())? && !is_malformed {
                         sink(ProviderEvent::ToolCallDone { call })?;
                     }
                 } else {
                     push_unique_tool_call(tool_calls, call.clone());
-                    sink(ProviderEvent::ToolCallDone { call })?;
+                    if !is_malformed {
+                        sink(ProviderEvent::ToolCallDone { call })?;
+                    }
                 }
             }
         }
@@ -1170,7 +1180,7 @@ fn process_responses_line(
             }
             if strict_stream {
                 validate_strict_output(&mut checked, allow_encrypted_reasoning, reasoning_items)?;
-                let calls = extract_responses_tool_calls(&checked)?;
+                let calls = extract_responses_tool_calls_checked(&checked, malformed_calls)?;
                 for call in tool_calls.iter() {
                     if !calls.contains(call) {
                         return Err(BackendError::InvalidResponse(
@@ -1179,7 +1189,8 @@ fn process_responses_line(
                     }
                 }
                 for call in calls {
-                    if push_checked_tool_call(tool_calls, call.clone())? {
+                    let is_malformed = malformed_calls.iter().any(|m| m.id == call.id);
+                    if push_checked_tool_call(tool_calls, call.clone())? && !is_malformed {
                         sink(ProviderEvent::ToolCallDone { call })?;
                     }
                 }
@@ -1219,6 +1230,7 @@ fn process_responses_line(
                 .or_else(|| response_id.clone());
             *refusal = extract_responses_refusal(response);
             *annotations = extract_annotations(response);
+            push_malformed_annotations(annotations, malformed_calls)?;
             if let Some(usage_value) = response.get("usage")
                 && let Some(parsed) = parse_usage(usage_value)
             {
@@ -1293,11 +1305,105 @@ fn validate_checked_call(call: &ToolCall) -> Result<(), BackendError> {
     Ok(())
 }
 
+struct MalformedResponsesCall {
+    id: String,
+    name: String,
+    error: String,
+}
+
+fn record_malformed_call(
+    malformed: &mut Vec<MalformedResponsesCall>,
+    id: &str,
+    name: &str,
+    error: String,
+) {
+    if !malformed.iter().any(|item| item.id == id) {
+        malformed.push(MalformedResponsesCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            error,
+        });
+    }
+}
+
+fn push_malformed_annotations(
+    annotations: &mut Vec<Value>,
+    malformed: &[MalformedResponsesCall],
+) -> Result<(), BackendError> {
+    if annotations.iter().any(|annotation| {
+        annotation.get("type").and_then(Value::as_str) == Some(MALFORMED_TOOL_CALL_ANNOTATION)
+    }) {
+        return Err(BackendError::InvalidResponse(
+            "provider supplied reserved malformed_tool_call annotation".into(),
+        ));
+    }
+    for item in malformed {
+        annotations.push(json!({
+            "type": MALFORMED_TOOL_CALL_ANNOTATION,
+            "call_id": item.id,
+            "name": item.name,
+            "error": item.error,
+        }));
+    }
+    Ok(())
+}
+
+fn parse_responses_tool_call_or_malformed(
+    id: &str,
+    name: &str,
+    arguments: &str,
+    malformed: &mut Vec<MalformedResponsesCall>,
+) -> Result<(ToolCall, bool), BackendError> {
+    let valid_id = !id.is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control);
+    let valid_name = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if !valid_id || !valid_name {
+        return Err(BackendError::InvalidResponse(
+            "invalid Responses function call".into(),
+        ));
+    }
+    match parse_tool_call(id, name, arguments) {
+        Ok(call) if call.arguments.is_object() => Ok((call, false)),
+        Ok(_) => {
+            record_malformed_call(
+                malformed,
+                id,
+                name,
+                "tool call arguments must be a JSON object".into(),
+            );
+            Ok((
+                ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments: Value::Object(serde_json::Map::new()),
+                },
+                true,
+            ))
+        }
+        Err(BackendError::InvalidResponse(error)) => {
+            record_malformed_call(malformed, id, name, error);
+            Ok((
+                ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments: Value::Object(serde_json::Map::new()),
+                },
+                true,
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn completion_from_responses_json(
     payload: &Value,
     truncated: bool,
 ) -> Result<Completion, BackendError> {
-    let tool_calls = extract_responses_tool_calls(payload)?;
+    let mut malformed = Vec::new();
+    let tool_calls = extract_responses_tool_calls_checked(payload, &mut malformed)?;
     let content = extract_responses_content(payload).or_else(|error| {
         if tool_calls.is_empty() && !truncated {
             Err(error)
@@ -1305,6 +1411,8 @@ fn completion_from_responses_json(
             Ok(String::new())
         }
     })?;
+    let mut annotations = extract_annotations(payload);
+    push_malformed_annotations(&mut annotations, &malformed)?;
     let mut completion = Completion {
         content,
         usage: payload.get("usage").and_then(parse_usage),
@@ -1315,7 +1423,7 @@ fn completion_from_responses_json(
         tool_calls,
         response_id: payload.get("id").and_then(Value::as_str).map(str::to_owned),
         refusal: extract_responses_refusal(payload),
-        annotations: extract_annotations(payload),
+        annotations,
         stop_reason: StopReason::Stop,
     };
     completion.stop_reason = super::stop_reason(truncated, &completion);
@@ -1328,19 +1436,30 @@ fn push_unique_tool_call(calls: &mut Vec<ToolCall>, call: ToolCall) {
     }
 }
 
-fn extract_responses_tool_calls(payload: &Value) -> Result<Vec<ToolCall>, BackendError> {
+fn extract_responses_tool_calls_checked(
+    payload: &Value,
+    malformed: &mut Vec<MalformedResponsesCall>,
+) -> Result<Vec<ToolCall>, BackendError> {
     let Some(output) = payload.get("output").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
-    output
+    let mut calls = Vec::new();
+    for item in output
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
-        .map(parse_response_function_call)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| BackendError::InvalidResponse("response function call is incomplete".into()))
+    {
+        let (call, _) = parse_response_function_call_checked(item, malformed).ok_or_else(|| {
+            BackendError::InvalidResponse("response function call is incomplete".into())
+        })?;
+        calls.push(call);
+    }
+    Ok(calls)
 }
 
-fn parse_response_function_call(item: &Value) -> Option<ToolCall> {
+fn parse_response_function_call_checked(
+    item: &Value,
+    malformed: &mut Vec<MalformedResponsesCall>,
+) -> Option<(ToolCall, bool)> {
     if item
         .get("status")
         .is_some_and(|status| status != "completed")
@@ -1356,7 +1475,7 @@ fn parse_response_function_call(item: &Value) -> Option<ToolCall> {
         .get("arguments")
         .and_then(Value::as_str)
         .unwrap_or("{}");
-    parse_tool_call(id, name, arguments).ok()
+    parse_responses_tool_call_or_malformed(id, name, arguments, malformed).ok()
 }
 
 fn extract_responses_error(event: &Value) -> String {

@@ -1616,21 +1616,45 @@ mod route_tests {
         assert_eq!(ready, 1);
         assert_eq!(completion.tool_calls.len(), 1);
         assert_eq!(completion.tool_calls[0].arguments, json!({}));
-        for malformed in [Value::Null, json!("{"), json!("[]")] {
+        // Missing / non-string `arguments` must still fail closed.
+        let mut null_args = item.clone();
+        null_args["arguments"] = Value::Null;
+        let stream = format!("data: {}\n\n", terminal(null_args));
+        assert!(
+            read_response_for_route(
+                &mut ureq::Body::builder().data(stream),
+                true,
+                &options,
+                &route,
+                &|| false,
+                &mut |_| Ok(())
+            )
+            .is_err()
+        );
+        // Valid-ID/name malformed or non-object JSON string arguments become
+        // non-dispatched host-annotated malformed calls (zero ToolCallDone,
+        // recoverable InvalidArguments in turn_loop; Issue #25).
+        for malformed in [json!("{"), json!("[]")] {
             let mut bad_item = item.clone();
             bad_item["arguments"] = malformed;
             let stream = format!("data: {}\n\n", terminal(bad_item));
-            assert!(
-                read_response_for_route(
-                    &mut ureq::Body::builder().data(stream),
-                    true,
-                    &options,
-                    &route,
-                    &|| false,
-                    &mut |_| Ok(())
-                )
-                .is_err()
-            );
+            let mut bad_ready = 0;
+            let comp = read_response_for_route(
+                &mut ureq::Body::builder().data(stream),
+                true,
+                &options,
+                &route,
+                &|| false,
+                &mut |event| {
+                    if matches!(event, ProviderEvent::ToolCallDone { .. }) {
+                        bad_ready += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(bad_ready, 0);
+            assert!(comp.malformed_tool_call_errors().contains_key("call_1"));
         }
         let mut conflicting = item.clone();
         conflicting["arguments"] = json!("{\"changed\":true}");

@@ -59,6 +59,7 @@ flowchart TD
 | C-V6-WELL-RUBRIC | `verify/rubrics/v6_rubric.json` | bac169ce01037d4b | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
 | C-RAISIN-ZENPI-SUB-SPEC | `../raisin/docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md` | zenpi-branch-r3-arm64 | V | ZPM-011, ZPM-012, ZPP-015, ZPP-017 |
 | C-ZPI-V61-DEEPSEEK-SPEC | `blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md` | 2026-12-31 | V | ZPM-013, ZPP-018, ZPM-014 |
+| C-ZPI-V62-GPT-RESPONSES-SPEC | `blueprints/ZENPI_V6_2_GPT_RESPONSES_PARITY_SPEC.md` | 2026-12-31 | V | ZPM-015, ZPP-019, ZPM-016 |
 
 ## Checklist
 
@@ -225,6 +226,31 @@ flowchart TD
   - capability: [deepseek-stream-resilience]
   - canon: [C-ZPI-V61-DEEPSEEK-SPEC]
 
+- [x] [ZPM-015] Freeze v6.2 GPT/OpenAI Responses Tool-Schema & Malformed-Call Resilience Canon (`blueprints/ZENPI_V6_2_GPT_RESPONSES_PARITY_SPEC.md`, `blueprints/blueprint_stack.json`, `.gitignore`, `verify/gates/gate_zpm_v62_canon.sh`): freeze exact contracts for GitHub Issue `#25` (emit `"strict": false` on Responses function tools to eliminate GPT-6.2 `edit_file` CFG deadlock, harden `parse_edit_hunks()` against `null`/empty-placeholder union fields while preserving real conflict rejection, mirror `#24`'s host-owned `MALFORMED_TOOL_CALL_ANNOTATION` recovery into `src/protocols/responses.rs`, register `gpt-6.2`/`gpt-6.2-sol`/`gpt-6.2-astra` in `ModelRegistry`), set `harbor_storage=local` (gitignored `/.harbor/`), extend `blueprint_stack.json` with `L12`/`L13` and `gpt-responses-tool-resilience`, and validate strict budgets, boundaries, Gantts, Lean 4 `b3elean`, and cross-repo synergy via `verify/gates/gate_zpm_v62_canon.sh`
+  - layer: L12
+  - learn_shard: false
+  - depends_on: [ZPM-014]
+  - owned_paths: blueprints/ZENPI_V6_2_GPT_RESPONSES_PARITY_SPEC.md, blueprints/blueprint_stack.json, .gitignore, verify/gates/gate_zpm_v62_canon.sh
+  - oracle: verify/gates/gate_zpm_v62_canon.sh
+  - tier: T0
+  - budget: loc<450
+  - est_loc: 180
+  - estimate_basis: ZENPI_V6_2_GPT_RESPONSES_PARITY_SPEC.md (~90) + blueprint_stack.json/.gitignore (~20) + gate_zpm_v62_canon.sh (~70)
+  - canon: [C-ZPI-V62-GPT-RESPONSES-SPEC]
+
+- [x] [ZPM-016] Finalize v6.2 GPT Responses Tool Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v62_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v62_gpt_responses.sh` (`tests/gpt_responses_tool_resilience.rs`, `tests/gpt_responses_parity.rs`, `tests/solo_subagent_mail.rs`, `tests/deepseek_chat_resilience.rs`, `tests/stage1_model_registry.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `src/protocols/responses.rs <= 1800` LOC, zero `.harbor/` tracked in git), and pass `gate_zpm_v62_canon.sh`, `gate_zpm_v61_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L13
+  - teardown: true
+  - depends_on: [ZPM-014, ZPM-015, zpp#ZPP-019]
+  - owned_paths: verify/gates/gate_zpm_v62_closure.sh
+  - oracle: verify/gates/gate_zpm_v62_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 95
+  - estimate_basis: verify/gates/gate_zpm_v62_closure.sh (~95)
+  - capability: [gpt-responses-tool-resilience]
+  - canon: [C-ZPI-V62-GPT-RESPONSES-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -240,3 +266,5 @@ flowchart TD
 - DECIDE harbor_storage_off_for_v61_deepseek_bugfix_wave=true because `v6.1` (`ZPM-013`, `ZPP-018`, `ZPM-014`) is a tightly scoped in-repo production bug-fix wave addressing GitHub Issues `#21`–`#24`; under `b3ehive v3.5` Rule 0, explicitly setting `harbor_storage=off` keeps the repository free of stray Harbor directories while preserving strict DAG, empirical LOC budgets, and `b3elean` stack certification.
 - DECIDE recoverable_malformed_tool_args_via_host_annotation=true because preserving `pub struct Completion` fields avoids churning 20+ struct literals across tests/adapters while a reserved host-owned `"malformed_tool_call"` annotation (provider-spoofing rejected, `ToolCallDone` suppressed, `ToolErrorCode::InvalidArguments` returned without dispatch) lets DeepSeek and other Chat models self-correct truncated JSON instead of hard-aborting multi-minute formal-math runs.
 - DECIDE reasoning_cap_512k_with_64k_display_preview=true because raising `MAX_REASONING_BYTES` to `512 KiB` covers >128K reasoning tokens (2x DeepSeek's 65,536 `max_output_tokens`) while keeping `native_history.chat_reasoning` 100% verbatim and capping only the duplicated display-only `"reasoning"` annotation at `64 KiB` guarantees every persisted assistant record stays safely under `MAX_SESSION_RECORD_BYTES` (`1 MiB`) and O(1) incremental fold eliminates the O(N^2) serialization cliff under 80-way concurrency.
+- DECIDE harbor_storage_local_for_v62_gpt_responses=true because operator policy for `v6.2` (`ZPM-015`, `ZPP-019`, `ZPM-016`) mandates full `b3ehive v3.5` raw-session + Harbor archival packaged locally inside `.harbor/zenpi_v62_gpt_responses` (gitignored via `/.harbor/` so zero Harbor artifacts are ever pushed to Git).
+- DECIDE responses_function_tools_emit_strict_false=true because OpenAI Responses API defaults `tools[].strict` to `true` (unlike Chat Completions), causing GPT-6.2 constrained decoding to populate every mutually exclusive optional parameter of `edit_file` (`old`/`new` + `edits`) and deadlock 100% of edit turns; emitting `"strict": false` matches `pi-mono` and restores optional-parameter tool schemas across all builtins.

@@ -2781,36 +2781,46 @@ const MAX_MULTI_EDIT_HUNKS: usize = 64;
 
 fn parse_edit_hunks(arguments: &Map<String, Value>) -> Result<Vec<(&str, &str)>, ToolError> {
     reject_unknown(arguments, &["path", "old", "new", "edits"])?;
-    if let Some(edits_val) = arguments.get("edits") {
-        if arguments.contains_key("old") || arguments.contains_key("new") {
-            return Err(ToolError::InvalidArguments(
-                "cannot combine `edits` with `old`/`new`".into(),
-            ));
-        }
+    let edits_val = arguments.get("edits").filter(|v| !v.is_null());
+    let old_val = arguments.get("old").filter(|v| !v.is_null());
+    let new_val = arguments.get("new").filter(|v| !v.is_null());
+    let has_nonempty_old_or_new = old_val.is_some_and(|v| v.as_str() != Some(""))
+        || new_val.is_some_and(|v| v.as_str() != Some(""));
+
+    if let Some(edits_val) = edits_val {
         let items = edits_val
             .as_array()
             .ok_or_else(|| ToolError::InvalidArguments("`edits` must be an array".into()))?;
-        if items.is_empty() || items.len() > MAX_MULTI_EDIT_HUNKS {
-            return Err(ToolError::InvalidArguments(format!(
-                "`edits` must contain between 1 and {MAX_MULTI_EDIT_HUNKS} hunks"
-            )));
-        }
-        let mut hunks = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
-            let obj = item.as_object().ok_or_else(|| {
-                ToolError::InvalidArguments(format!("edits[{idx}] must be an object"))
-            })?;
-            reject_unknown(obj, &["old", "new"])?;
-            let old = required_string(obj, "old", MAX_WRITE_BYTES)?;
-            let new = string_argument(obj, "new", MAX_WRITE_BYTES, true)?;
-            if old.is_empty() {
+        if items.is_empty() && has_nonempty_old_or_new {
+            // Tolerate strict-schema decoders emitting `edits: []` alongside `old`/`new`.
+        } else {
+            if has_nonempty_old_or_new {
+                return Err(ToolError::InvalidArguments(
+                    "cannot combine `edits` with `old`/`new`".into(),
+                ));
+            }
+            if items.is_empty() || items.len() > MAX_MULTI_EDIT_HUNKS {
                 return Err(ToolError::InvalidArguments(format!(
-                    "edits[{idx}].old must be non-empty"
+                    "`edits` must contain between 1 and {MAX_MULTI_EDIT_HUNKS} hunks"
                 )));
             }
-            hunks.push((old, new));
+            let mut hunks = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("edits[{idx}] must be an object"))
+                })?;
+                reject_unknown(obj, &["old", "new"])?;
+                let old = required_string(obj, "old", MAX_WRITE_BYTES)?;
+                let new = string_argument(obj, "new", MAX_WRITE_BYTES, true)?;
+                if old.is_empty() {
+                    return Err(ToolError::InvalidArguments(format!(
+                        "edits[{idx}].old must be non-empty"
+                    )));
+                }
+                hunks.push((old, new));
+            }
+            return Ok(hunks);
         }
-        return Ok(hunks);
     }
     let old = required_string(arguments, "old", MAX_WRITE_BYTES)?;
     let new = string_argument(arguments, "new", MAX_WRITE_BYTES, true)?;

@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.zenpi/
+/.harbor/
 .DS_Store
 *.pyc
 __pycache__/

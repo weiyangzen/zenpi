@@ -241,6 +241,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [deepseek-stream-resilience, pi-core-parity]
   - canon: [C-ZPI-V61-DEEPSEEK-SPEC]
 
+- [x] [ZPP-019] Harden OpenAI/GPT Responses Function Tool Encoding (`strict: false`), `edit_file` Placeholder Parsing, Recoverable Malformed Responses Tool Calls & GPT-6.2 Builtin Catalog for Issue `#25` (`src/protocols/responses.rs`, `src/tools.rs`, `src/providers/registry.rs`, `tests/gpt_responses_tool_resilience.rs`): emit `"strict": false` on Responses API function tool definitions so OpenAI's default `strict: true` grammar never deadlocks optional-parameter tools (`edit_file`, `read_file`, `search_files`, `run_command`); harden `parse_edit_hunks()` in `src/tools.rs` to ignore `null` union fields and tolerate empty placeholder `old: ""`/`new: ""` alongside non-empty `edits` (or empty `edits: []` alongside non-empty `old`) while still rejecting genuinely conflicting non-empty `old`/`new` + `edits`; mirror `#24`'s host-owned `MALFORMED_TOOL_CALL_ANNOTATION` recovery into `src/protocols/responses.rs` (suppressing `ToolCallDone`, rejecting provider spoofing, preserving structural fail-closed checks); register `gpt-6.2`, `gpt-6.2-sol`, and `gpt-6.2-astra` in `ModelRegistry` (`openai` + `openai-codex`, `272_000` ctx / `128_000` max output / `xhigh` + `max`); lock offline coverage in `tests/gpt_responses_tool_resilience.rs`
+  - layer: L12
+  - depends_on: [zpm#ZPM-015, ZPP-018]
+  - owned_paths: src/protocols/responses.rs, src/protocols/mod.rs, src/tools.rs, src/providers/registry.rs, tests/gpt_responses_tool_resilience.rs, verify/gates/gate_zpp_v62_gpt_responses.sh
+  - oracle: verify/gates/gate_zpp_v62_gpt_responses.sh
+  - tier: T2
+  - budget: loc<1000
+  - est_loc: 520
+  - estimate_basis: src/protocols/responses.rs (~110) + src/tools.rs (~30) + src/providers/registry.rs (~15) + tests/gpt_responses_tool_resilience.rs (~340) + gate_zpp_v62_gpt_responses.sh (~25)
+  - capability: [gpt-responses-tool-resilience, pi-gpt-responses-parity]
+  - canon: [C-ZPI-V62-GPT-RESPONSES-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

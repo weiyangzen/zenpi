@@ -572,6 +572,8 @@ const GPT51_LEVELS: &[ReasoningLevel] = &[NoReasoning, Low, Medium, High];
 const GPT52_LEVELS: &[ReasoningLevel] = &[NoReasoning, Low, Medium, High, Xhigh];
 const CODEX_LEVELS: &[ReasoningLevel] = &[Low, Medium, High];
 const CODEX_X_LEVELS: &[ReasoningLevel] = &[Low, Medium, High, Xhigh];
+const CODEX_MAX_LEVELS: &[ReasoningLevel] = &[Low, Medium, High, Xhigh, Max];
+const GPT62_LEVELS: &[ReasoningLevel] = &[NoReasoning, Low, Medium, High, Xhigh, Max];
 const O_LEVELS: &[ReasoningLevel] = &[Low, Medium, High];
 /// Adaptive thinking with `output_config.effort`; `none` is `thinking.disabled`.
 const CLAUDE_46_LEVELS: &[ReasoningLevel] = &[NoReasoning, Low, Medium, High, Max];
@@ -613,6 +615,9 @@ const BUILTINS: &[Builtin] = &[
     builtin!("openai-codex", "gpt-5.3-codex-spark", 128_000, 128_000, CODEX_CAPS, CODEX_X_LEVELS, CODEX_REF, Some((0, 0, Some(0)))),
     builtin!("openai-codex", "gpt-5.4", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
     builtin!("openai-codex", "gpt-5.4-mini", 272_000, 128_000, CODEX_CAPS, GPT52_LEVELS, CODEX_REF, Some((750_000, 4_500_000, Some(75_000)))),
+    builtin!("openai-codex", "gpt-6.2", 272_000, 128_000, CODEX_CAPS, CODEX_MAX_LEVELS, CODEX_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai-codex", "gpt-6.2-sol", 272_000, 128_000, CODEX_CAPS, CODEX_MAX_LEVELS, CODEX_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai-codex", "gpt-6.2-astra", 272_000, 128_000, CODEX_CAPS, CODEX_MAX_LEVELS, CODEX_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
     builtin!("openai", "gpt-5", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((1_250_000, 10_000_000, Some(125_000)))),
     builtin!("openai", "gpt-5-mini", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((250_000, 2_000_000, Some(25_000)))),
     builtin!("openai", "gpt-5-nano", 400_000, 128_000, OPENAI_CAPS, GPT5_LEVELS, OPENAI_REF, Some((50_000, 400_000, Some(5_000)))),
@@ -625,6 +630,9 @@ const BUILTINS: &[Builtin] = &[
     builtin!("openai", "gpt-5.4", 1_050_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
     builtin!("openai", "gpt-5.4-mini", 400_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((750_000, 4_500_000, Some(75_000)))),
     builtin!("openai", "gpt-5.4-nano", 400_000, 128_000, OPENAI_CAPS, GPT52_LEVELS, OPENAI_REF, Some((200_000, 1_250_000, Some(20_000)))),
+    builtin!("openai", "gpt-6.2", 272_000, 128_000, OPENAI_CAPS, GPT62_LEVELS, OPENAI_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai", "gpt-6.2-sol", 272_000, 128_000, OPENAI_CAPS, GPT62_LEVELS, OPENAI_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
+    builtin!("openai", "gpt-6.2-astra", 272_000, 128_000, OPENAI_CAPS, GPT62_LEVELS, OPENAI_REF, Some((2_500_000, 15_000_000, Some(250_000)))),
     builtin!("openai", "gpt-4.1-mini", 1_047_576, 32_768, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((400_000, 1_600_000, Some(100_000)))),
     builtin!("openai", "gpt-4.1-nano", 1_047_576, 32_768, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((100_000, 400_000, Some(25_000)))),
     builtin!("openai", "gpt-4o", 128_000, 16_384, OPENAI_PLAIN_CAPS, &[], OPENAI_REF, Some((2_500_000, 10_000_000, Some(1_250_000)))),
