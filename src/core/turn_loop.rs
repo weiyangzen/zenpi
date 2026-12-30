@@ -602,6 +602,12 @@ impl Agent {
         if !completion.annotations.is_empty() {
             metadata.insert("annotations".into(), Value::Array(completion.annotations));
         }
+        if completion.stop_reason == crate::backend::StopReason::Length {
+            metadata.insert(
+                "stop_reason".into(),
+                serde_json::json!(completion.stop_reason),
+            );
+        }
         assistant.metadata = (!metadata.is_empty()).then_some(Value::Object(metadata));
         if let Err(error) = assistant.validate() {
             self.last_error = Some(error.to_string());
@@ -908,7 +914,7 @@ impl Agent {
             )
             .with_instructions((!instructions.is_empty()).then_some(instructions.as_str()))
             .with_attachments(&self.active_attachments);
-            let request = match self.explicit_output_limit(turn_budget.reserved_output_tokens) {
+            let request = match self.explicit_turn_output_limit(&turn_budget) {
                 Some(limit) => request.with_max_output_tokens(limit),
                 None => request,
             };
@@ -1056,10 +1062,28 @@ impl Agent {
                     crate::input_queue::InputQueue::recover(&self.session, Default::default())
                         .map_err(|e| AgentError::Recovery(e.to_string()))?;
                 if !queue.has_pending() {
-                    // ZE-210: after tools ran, an empty or reasoning-only
-                    // final answer ends the turn normally (pi parity). A
-                    // turn that never called a tool still needs visible text.
-                    if tool_iterations == 0 && completion.content.trim().is_empty() {
+                    // ZE-210 & Issue #24: after tools ran, an empty or
+                    // reasoning-only final answer ends the turn normally (pi
+                    // parity). On turn 0, a length-truncated reasoning turn
+                    // (`StopReason::Length` with reasoning tokens or a
+                    // non-empty reasoning annotation) is a valid truncated
+                    // completion rather than a server `EmptyResponse`; an
+                    // ordinary `Stop` without visible text still fails.
+                    let length_truncated_reasoning = completion.stop_reason
+                        == crate::backend::StopReason::Length
+                        && (completion
+                            .usage
+                            .is_some_and(|usage| usage.reasoning_tokens > 0)
+                            || completion.annotations.iter().any(|annotation| {
+                                annotation["type"] == "reasoning"
+                                    && annotation["text"]
+                                        .as_str()
+                                        .is_some_and(|text| !text.trim().is_empty())
+                            }));
+                    if tool_iterations == 0
+                        && completion.content.trim().is_empty()
+                        && !length_truncated_reasoning
+                    {
                         return Err(BackendError::EmptyResponse.into());
                     }
                     self.pending_request_metadata =
@@ -1110,26 +1134,51 @@ impl Agent {
                     "provider requested tools but no tool registry is configured".into(),
                 ));
             }
+            let malformed = completion.malformed_tool_call_errors();
             let mut calls = completion.tool_calls;
             validate_provider_calls(&calls, self.session.iter_turn_views(), turn_id)?;
             // Oversized calls fail on their own with an error result; their
             // arguments are not persisted so the journal record stays bounded.
             let over_budget = over_budget_calls(&calls);
             for call in &mut calls {
-                if over_budget.contains_key(&call.id) {
+                if over_budget.contains_key(&call.id) || malformed.contains_key(&call.id) {
                     call.arguments = Value::Object(serde_json::Map::new());
                 }
             }
-            // A turn cut by the output token limit may carry partial calls.
-            // None is dispatched; each gets an error result so the model can
-            // retry with a shorter response (pi parity).
-            let mut refused = over_budget.clone();
+            // Refused calls are never dispatched; each receives a structured
+            // tool error result so the model can self-correct on the next turn.
+            let mut refused: std::collections::BTreeMap<
+                String,
+                (crate::tools::ToolErrorCode, String),
+            > = over_budget
+                .iter()
+                .map(|(id, message)| {
+                    (
+                        id.clone(),
+                        (crate::tools::ToolErrorCode::LimitExceeded, message.clone()),
+                    )
+                })
+                .collect();
+            for (id, error) in &malformed {
+                refused.entry(id.clone()).or_insert_with(|| {
+                    (
+                        crate::tools::ToolErrorCode::InvalidArguments,
+                        format!(
+                            "malformed tool call arguments JSON ({error}); this tool call was \
+                             not executed. Retry with valid JSON object arguments"
+                        ),
+                    )
+                });
+            }
             if completion.stop_reason == crate::backend::StopReason::Length {
                 for call in &calls {
                     refused.entry(call.id.clone()).or_insert_with(|| {
-                        "output token limit reached; this tool call was cut off and was not \
-                         executed. Retry with a shorter response"
-                            .to_owned()
+                        (
+                            crate::tools::ToolErrorCode::LimitExceeded,
+                            "output token limit reached; this tool call was cut off and was not \
+                             executed. Retry with a shorter response"
+                                .to_owned(),
+                        )
                     });
                 }
             }
@@ -1145,8 +1194,11 @@ impl Agent {
                         "policy_digest": evidence.policy_digest,
                         "worker_binding": evidence.worker_binding,
                     });
-                    if over_budget.contains_key(&call.id) {
+                    if over_budget.contains_key(&call.id) || malformed.contains_key(&call.id) {
                         metadata["arguments_omitted"] = Value::Bool(true);
+                    }
+                    if malformed.contains_key(&call.id) {
+                        metadata["malformed_arguments"] = Value::Bool(true);
                     }
                     metadata
                 })
@@ -1207,13 +1259,8 @@ impl Agent {
                         "call was not executed because the turn stopped",
                         ToolInvocationOutcome::Cancelled,
                     )
-                } else if let Some(message) = refused.get(&call.id) {
-                    tool_failure(
-                        &call,
-                        crate::tools::ToolErrorCode::LimitExceeded,
-                        message,
-                        ToolInvocationOutcome::Failed,
-                    )
+                } else if let Some((code, message)) = refused.get(&call.id) {
+                    tool_failure(&call, *code, message, ToolInvocationOutcome::Failed)
                 } else {
                     match self.invoke_tool(
                         turn_id,

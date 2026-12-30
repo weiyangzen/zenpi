@@ -458,7 +458,12 @@ impl ModelRegistry {
         // the rest).  Left uncatalogued, every DeepSeek field resolves through
         // `unknown()` as `Conservative`, which silently removes `tools` and
         // with it the whole tool and approval subsystem from the session.
-        for id in ["deepseek-flash", "deepseek-reasoner"] {
+        for id in [
+            "deepseek-chat",
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-reasoner",
+        ] {
             let source = FieldSource::Builtin {
                 reference: "https://api-docs.deepseek.com/".into(),
                 version: CATALOG_VERSION.into(),

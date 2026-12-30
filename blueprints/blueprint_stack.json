@@ -16,7 +16,9 @@
     "L6",
     "L7",
     "L8",
-    "L9"
+    "L9",
+    "L10",
+    "L11"
   ],
   "blueprints": [
     {
@@ -74,7 +76,8 @@
     "lazy-slab-turnview-wire",
     "two-tier-btw-roslab",
     "ssh-profile-remote-btw",
-    "raisin-slab-ffi-bridge"
+    "raisin-slab-ffi-bridge",
+    "deepseek-stream-resilience"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

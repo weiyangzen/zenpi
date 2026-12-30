@@ -613,6 +613,12 @@ pub enum StopReason {
     Refusal,
 }
 
+/// Reserved host-owned annotation type recording a Chat tool call whose
+/// wire ID/name were valid but whose JSON arguments failed object parsing.
+/// The core refuses such calls with `ToolErrorCode::InvalidArguments` without
+/// dispatching them so the model can self-correct on the next iteration.
+pub(crate) const MALFORMED_TOOL_CALL_ANNOTATION: &str = "malformed_tool_call";
+
 /// Provider-independent completion result.
 #[derive(Debug, Default, PartialEq)]
 pub struct Completion {
@@ -638,6 +644,25 @@ impl Completion {
             annotations: Vec::new(),
             stop_reason: StopReason::Stop,
         }
+    }
+
+    /// Map of `call_id -> parse error` for tool calls whose wire arguments
+    /// were malformed or non-object JSON and must be refused without execution.
+    pub(crate) fn malformed_tool_call_errors(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for annotation in &self.annotations {
+            if annotation.get("type").and_then(Value::as_str)
+                == Some(MALFORMED_TOOL_CALL_ANNOTATION)
+                && let Some(call_id) = annotation.get("call_id").and_then(Value::as_str)
+            {
+                let error = annotation
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("invalid JSON arguments");
+                out.insert(call_id.to_owned(), error.to_owned());
+            }
+        }
+        out
     }
 }
 

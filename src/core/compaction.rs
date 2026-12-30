@@ -38,8 +38,7 @@ impl Agent {
     /// The wire-level output limit is sent only when the user explicitly set
     /// the model's `max_output_tokens` through `model_overrides`; builtin and
     /// conservative registry defaults clamp local budgets but must not force
-    /// the field onto OpenAI-wire upstreams that reject it. The returned value
-    /// is the local budget reservation clamped to the overridden model limit.
+    /// the field onto OpenAI-wire upstreams that reject it.
     pub(super) fn explicit_output_limit(&self, reserved_output_tokens: u64) -> Option<u64> {
         let descriptor = self
             .backend
@@ -53,6 +52,40 @@ impl Agent {
             return None;
         }
         Some(reserved_output_tokens.min(descriptor.max_output_tokens))
+    }
+
+    /// Turn-level wire output limit: when the user explicitly overrode
+    /// `max_output_tokens` (e.g. `32768` or `65536` for a reasoning model)
+    /// without lowering `context_budget.reserved_output_tokens` below the
+    /// `DEFAULT_RESERVED_OUTPUT_TOKENS` (`8192`) default, forward the
+    /// overridden limit rather than clamping it back down to `8192` (Issue #24).
+    pub(super) fn explicit_turn_output_limit(
+        &self,
+        turn_budget: &crate::context::ContextBudget,
+    ) -> Option<u64> {
+        let descriptor = self
+            .backend
+            .model_descriptor(self.model.as_deref())
+            .ok()
+            .flatten()?;
+        if !matches!(
+            descriptor.sources.get("max_output_tokens"),
+            Some(crate::providers::registry::FieldSource::UserOverride { .. })
+        ) {
+            return None;
+        }
+        let limit = if self.context_budget.reserved_output_tokens
+            == crate::context::DEFAULT_RESERVED_OUTPUT_TOKENS
+        {
+            descriptor
+                .max_output_tokens
+                .min(turn_budget.max_tokens.saturating_sub(1).max(1))
+        } else {
+            turn_budget
+                .reserved_output_tokens
+                .min(descriptor.max_output_tokens)
+        };
+        Some(limit)
     }
 
     /// Monetary caps use the same durable budget owner as request/token limits.

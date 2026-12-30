@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "5adaff67aa5c03c404e5d6e3b4e0a41f32b853e4102f6b64e18fd1fc07abb94c"
+      "sha256": "45207c32ee24765ba4d106f05a025d2d33c1a37bb7a00a6fca67d1298c81aa5d"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "a4750cc841dbf0df59d0a4eb12fbcd59bfc173038da411280ed143ada0ad0a51"
+      "sha256": "8ba32bfd7f8b931cb6337af749a16c07537e2be38d1e7a3e6aa8a2f2887d351f"
     },
     {
       "blueprint_id": "zpt",
@@ -207,6 +207,26 @@
       "from": "zpm#ZPM-011",
       "kind": "cross",
       "to": "zpt#ZPT-014"
+    },
+    {
+      "from": "zpm#ZPM-012",
+      "kind": "local",
+      "to": "zpm#ZPM-013"
+    },
+    {
+      "from": "zpm#ZPM-012",
+      "kind": "local",
+      "to": "zpm#ZPM-014"
+    },
+    {
+      "from": "zpm#ZPM-013",
+      "kind": "local",
+      "to": "zpm#ZPM-014"
+    },
+    {
+      "from": "zpm#ZPM-013",
+      "kind": "cross",
+      "to": "zpp#ZPP-018"
     },
     {
       "from": "zpo#ZPO-001",
@@ -539,6 +559,11 @@
       "to": "zpp#ZPP-017"
     },
     {
+      "from": "zpp#ZPP-016",
+      "kind": "local",
+      "to": "zpp#ZPP-018"
+    },
+    {
       "from": "zpp#ZPP-017",
       "kind": "cross",
       "to": "zpm#ZPM-012"
@@ -552,6 +577,11 @@
       "from": "zpp#ZPP-017",
       "kind": "cross",
       "to": "zpt#ZPT-014"
+    },
+    {
+      "from": "zpp#ZPP-018",
+      "kind": "cross",
+      "to": "zpm#ZPM-014"
     },
     {
       "from": "zpt#ZPT-001",
@@ -674,7 +704,9 @@
     "L6",
     "L7",
     "L8",
-    "L9"
+    "L9",
+    "L10",
+    "L11"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1153,6 +1185,58 @@
           "verify",
           "gates",
           "gate_zpm_v6_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 500,
+      "capabilities": [],
+      "est_loc": 230,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-013",
+      "layer": "L10",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v61_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "deepseek-stream-resilience"
+      ],
+      "est_loc": 95,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-014",
+      "layer": "L11",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v61_deepseek_closure.sh"
         ]
       ],
       "role": "master",
@@ -2386,6 +2470,66 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 1200,
+      "capabilities": [
+        "deepseek-stream-resilience",
+        "pi-core-parity"
+      ],
+      "est_loc": 690,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-018",
+      "layer": "L10",
+      "owned_paths": [
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "protocols",
+          "chat.rs"
+        ],
+        [
+          "src",
+          "providers",
+          "registry.rs"
+        ],
+        [
+          "src",
+          "core",
+          "turn_loop.rs"
+        ],
+        [
+          "src",
+          "core",
+          "compaction.rs"
+        ],
+        [
+          "tests",
+          "deepseek_chat_resilience.rs"
+        ],
+        [
+          "tests",
+          "stage1_chat_stream.rs"
+        ],
+        [
+          "tests",
+          "pi_kernel_parity.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v61_deepseek.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3125,6 +3269,7 @@
   "promoted_capabilities": [
     "agent-relation-dag",
     "antislop-theme-render",
+    "deepseek-stream-resilience",
     "durable-session-recovery",
     "headless-agent-bridge-v1",
     "herdr-adaptive-tui",
@@ -3198,6 +3343,9 @@
     "zpp#ZPP-017",
     "zpo#ZPO-006",
     "zpt#ZPT-014",
-    "zpm#ZPM-012"
+    "zpm#ZPM-012",
+    "zpm#ZPM-013",
+    "zpp#ZPP-018",
+    "zpm#ZPM-014"
   ]
 }

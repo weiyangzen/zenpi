@@ -8,8 +8,8 @@ stable_id_pattern: "^ZPM-[0-9]{3}$"
 # Lower-Stack Master Blueprint — Zenpi v0.2.0 (`zenkit-labs-zenpi-synergy-v3`)
 
 > **Role**: `master` (Child master blueprint for `zenpi`, coordinated under the parent federated master entry `../zenterm/blueprints/00_Master_Blueprint.md#MST-020` and `../zenterm/blueprints/federated_synergy_stack.json`).
-> **Protocol**: `b3ehive v3.3` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles).
-> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) + v4.1 Linge 4-PR (`4/4 [x]`) + v5 Full Occam Teardown (`11/11 [x]`) + v6 Cross-Repo Tab/Page Profile + Asymmetric Non-Shrinking WORM `PROT_READ` Engine + Frozen `well-v1` Rubric (`100.0/100` Round 2) + Multi-Arch `raisin-slab` FFI & `raisin` ARM64/MikroTik Wave (`8/8 [x]` in `zenpi` + `22/22 [x]` in `../raisin` `97/97 [x]`, `19/19` Carbon Audit Locked) — ALL `49/49 [x]` ACCEPTED**.
+> **Protocol**: `b3ehive v3.5` (Empirical LOC Budgets, `dag_ordered`, Zero `leaf -> leaf`, Zero `platform -> leaf`, Blocking Per-Item Oracles, Lean 4 `b3elean` Stack Certification, `harbor_storage=off` for in-repo bug-fix waves).
+> **Status**: **v3 (`14/14 [x]`) + v4 Refactor (`12/12 [x]`) + v4.1 Linge 4-PR (`4/4 [x]`) + v5 Full Occam Teardown (`11/11 [x]`) + v6 Cross-Repo Tab/Page Profile + Asymmetric Non-Shrinking WORM `PROT_READ` Engine + Frozen `well-v1` Rubric (`100.0/100` Round 2) + Multi-Arch `raisin-slab` FFI & `raisin` ARM64/MikroTik Wave (`8/8 [x]` in `zenpi` + `22/22 [x]` in `../raisin` `97/97 [x]`, `19/19` Carbon Audit Locked) + v6.1 DeepSeek High-Concurrency Stream & Turn-Loop Resilience (`#21`–`#24`, `3/3 [x]` in `L10`–`L11`) — ALL `52/52 [x]` ACCEPTED**.
 > **Historical Authority Preserved**: `Docs/Zenpi_Execution_Blueprint_v2.md` A-block & B-block `[x]` items and receipts remain untouched; `ZPM-001` formally unfreezes §7.1 (BentoBox, Multi-Project/Worktree Tabs, PTY Shell) under v3 synergy governance.
 
 ## Goal
@@ -58,6 +58,7 @@ flowchart TD
 | C-V6-CARBON-GRILL | `Docs/learn/v6-carbon-grill/V6_CARBON_GRILL_RECEIPT.md` | 2026-12-29 | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
 | C-V6-WELL-RUBRIC | `verify/rubrics/v6_rubric.json` | bac169ce01037d4b | V | ZPM-011, ZPM-012, ZPP-014..017, ZPO-006, ZPT-014 |
 | C-RAISIN-ZENPI-SUB-SPEC | `../raisin/docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md` | zenpi-branch-r3-arm64 | V | ZPM-011, ZPM-012, ZPP-015, ZPP-017 |
+| C-ZPI-V61-DEEPSEEK-SPEC | `blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md` | 2026-12-31 | V | ZPM-013, ZPP-018, ZPM-014 |
 
 ## Checklist
 
@@ -199,6 +200,31 @@ flowchart TD
   - capability: [tab-page-layered-profiles, prot-read-lineage-extent, lazy-slab-turnview-wire, two-tier-btw-roslab, ssh-profile-remote-btw, raisin-slab-ffi-bridge]
   - canon: [C-ZPI-V6-MEM-PROFILE-SPEC, C-V6-CARBON-GRILL, C-V6-WELL-RUBRIC, C-RAISIN-ZENPI-SUB-SPEC]
 
+- [x] [ZPM-013] Freeze v6.1 DeepSeek High-Concurrency Resilience Canon & Upgrade Stack Governance to `b3ehive v3.5` (`blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v61_canon.sh`): freeze exact contracts for production GitHub Issues `#21` (trailing no-op post-`finish_reason` choice chunk), `#22` (`512 KiB` `MAX_REASONING_BYTES`, O(N) incremental fold, and `64 KiB` display-preview cap preserving `MAX_SESSION_RECORD_BYTES = 1 MiB` safety), `#23` (`deepseek-chat` and `deepseek-v4.1-flash` builtin catalog entries), and `#24` (recoverable `InvalidArguments` malformed tool-call errors, Turn-0 `StopReason::Length` reasoning preservation, and `model_overrides.max_output_tokens > 8192` wire forwarding); extend `blueprint_stack.json` with `L10`/`L11` and `deepseek-stream-resilience`; validate strict budgets, Rust import boundaries, fresh Gantts, Lean 4 `b3elean` stack certification, and cross-repo synergy federation via `verify/gates/gate_zpm_v61_canon.sh`
+  - layer: L10
+  - learn_shard: false
+  - depends_on: [ZPM-012]
+  - owned_paths: blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v61_canon.sh
+  - oracle: verify/gates/gate_zpm_v61_canon.sh
+  - tier: T0
+  - budget: loc<500
+  - est_loc: 230
+  - estimate_basis: blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md (~150) + blueprint_stack.json delta (~10) + verify/gates/gate_zpm_v61_canon.sh (~70)
+  - canon: [C-ZPI-V61-DEEPSEEK-SPEC]
+
+- [x] [ZPM-014] Finalize v6.1 DeepSeek High-Concurrency Resilience Closure & Full Verification Gate (`verify/gates/gate_zpm_v61_deepseek_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v61_deepseek.sh` (`tests/deepseek_chat_resilience.rs`, `tests/stage1_chat_stream.rs`, `tests/pi_kernel_parity.rs`, `tests/empty_final_answer.rs`, `tests/length_truncation.rs`, `tests/stage1_model_registry.rs`, `tests/stage1_semantic_compaction.rs`), verify zero dependency bloat (`normal_dependencies <= 17`, `0` `tokio`), pass `gate_zpm_v61_canon.sh`, `gate_zpm_v6_canon.sh`, Lean 4 `b3elean` stack certification, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L11
+  - teardown: true
+  - depends_on: [ZPM-012, ZPM-013, zpp#ZPP-018]
+  - owned_paths: verify/gates/gate_zpm_v61_deepseek_closure.sh
+  - oracle: verify/gates/gate_zpm_v61_deepseek_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 95
+  - estimate_basis: verify/gates/gate_zpm_v61_deepseek_closure.sh (~95)
+  - capability: [deepseek-stream-resilience]
+  - canon: [C-ZPI-V61-DEEPSEEK-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -211,3 +237,6 @@ flowchart TD
 - DECIDE non_shrinking_worm_slab_and_zero_tokio_btw=true because Carbon's forensic audit proved `flock(LOCK_SH)`+`close(fd)` releases locks immediately on macOS XNU (`SIGBUS` risk on `ftruncate`), `SYS_mseal` breaks `SYS_munmap` (`-EPERM`), and `zenpi` forbids `tokio`; enforcing the Strict Non-Shrinking WORM Inode Law (`0` `ftruncate` on live slabs, `0` `SYS_mseal` on dynamic VMAs, exact `32B` zero-padding LE `SpineEntryV1`, `Arc<MmapSegment>` remap) plus zero-Tokio `Condvar(16)` + `128 KiB`-stack `/btw` and `cfg(linux+x86_64)` FFI fallback guarantees cross-OS soundness and 100% `--all-features` green builds on macOS arm64 and Linux x86-64.
 - DECIDE freeze_well_v1_rubric_and_dual_b3elean_cert=true because locking `verify/rubrics/v6_rubric.json` (`21` criteria, `17` hard vetoes, `scoring: "well-v1"`, `sha256: bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`) alongside `verify_lean.py self-check` + `verify_lean.py stack` on both repos and shared read-only Lean 4 `V20_22Contracts.lean` + `V24Arm64Contracts.lean` + `slab_abi_v1.tsv` prevents tautological proof theater and catches concentrated soundness regressions before merge.
 - DECIDE promote_raisin_arm64_for_mikrotik_128mb_flash_and_apple_macho=true because MikroTik ARM64 routers carry only `128 MB` on-board flash where a `4.5 MB` Rust binary + rootfs/dirty RSS is prohibitive; promoting Raisin `#24` into Wave-24 (`arm` leaf + Rule-of-Two `codegen_common.rs`, `0` `x86 <-> arm` imports) delivers `<= 256 KiB` static ARMv8.0-A `raisin-pi` (`<= 512 KiB` RouterOS `FROM scratch` tar, `< 0.4%` of 128 MB flash) AND native Apple Silicon `Mach-O` `raisin_slab_kernel_arm64.o` FFI for `zenpi#ZPM-012`, honestly closing `12/13` Raisin open issues.
+- DECIDE harbor_storage_off_for_v61_deepseek_bugfix_wave=true because `v6.1` (`ZPM-013`, `ZPP-018`, `ZPM-014`) is a tightly scoped in-repo production bug-fix wave addressing GitHub Issues `#21`–`#24`; under `b3ehive v3.5` Rule 0, explicitly setting `harbor_storage=off` keeps the repository free of stray Harbor directories while preserving strict DAG, empirical LOC budgets, and `b3elean` stack certification.
+- DECIDE recoverable_malformed_tool_args_via_host_annotation=true because preserving `pub struct Completion` fields avoids churning 20+ struct literals across tests/adapters while a reserved host-owned `"malformed_tool_call"` annotation (provider-spoofing rejected, `ToolCallDone` suppressed, `ToolErrorCode::InvalidArguments` returned without dispatch) lets DeepSeek and other Chat models self-correct truncated JSON instead of hard-aborting multi-minute formal-math runs.
+- DECIDE reasoning_cap_512k_with_64k_display_preview=true because raising `MAX_REASONING_BYTES` to `512 KiB` covers >128K reasoning tokens (2x DeepSeek's 65,536 `max_output_tokens`) while keeping `native_history.chat_reasoning` 100% verbatim and capping only the duplicated display-only `"reasoning"` annotation at `64 KiB` guarantees every persisted assistant record stays safely under `MAX_SESSION_RECORD_BYTES` (`1 MiB`) and O(1) incremental fold eliminates the O(N^2) serialization cliff under 80-way concurrency.

@@ -373,7 +373,8 @@ fn anthropic_sse_enforces_message_stop_error_framing_and_malformed_tool_json() {
 // ============================================================================
 
 #[test]
-fn chat_sse_rejects_malformed_tool_args_and_salvages_length_truncated_call_as_length_stop() {
+fn chat_sse_marks_malformed_tool_args_recoverable_and_salvages_length_truncated_call_as_length_stop()
+ {
     let malformed = format!(
         "{}data: [DONE]\n\n",
         chat_sse_event(
@@ -381,9 +382,22 @@ fn chat_sse_rejects_malformed_tool_args_and_salvages_length_truncated_call_as_le
             json!("tool_calls"),
         )
     );
-    let (err, _) = run_chat_sse(malformed);
+    let (res, events) = run_chat_sse(malformed);
+    let completion = res.expect("malformed tool args become recoverable annotation");
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].id, "c1");
+    assert_eq!(completion.tool_calls[0].arguments, json!({}));
     assert!(
-        matches!(err, Err(BackendError::InvalidResponse(ref msg)) if msg.contains("invalid tool call arguments"))
+        completion
+            .annotations
+            .iter()
+            .any(|a| a["type"] == "malformed_tool_call" && a["call_id"] == "c1")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallDone { .. })),
+        "malformed tool call must not publish ToolCallDone"
     );
 
     let mut truncated = String::new();

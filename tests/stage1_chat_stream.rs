@@ -169,12 +169,10 @@ fn interleaved_calls_are_ordered_by_index_and_validated_as_a_whole() {
 #[test]
 fn incomplete_or_malformed_stream_never_publishes_success_or_ready_tools() {
     let valid_tool = json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{}"}}]});
-    let partial_tool = json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{"}}]});
     for body in [
         event(json!({"content":"partial"}), Value::Null),
         "data: [DONE]\n\n".into(),
         "data: {broken}\n\n".into(),
-        event(partial_tool, json!("tool_calls")),
         event(valid_tool.clone(), json!("tool_calls")) + "data: {broken}\n\n",
         event(json!({"content":"x"}), json!("stop")) + "data: partial",
         event(json!({"content":"x"}), json!("stop"))
@@ -194,6 +192,27 @@ fn incomplete_or_malformed_stream_never_publishes_success_or_ready_tools() {
             "{body}"
         );
     }
+    // Issue #24: valid call ID/name with truncated JSON arguments is preserved
+    // as a non-ready malformed tool call (no `ToolCallDone` published) so the
+    // turn loop can refuse it with `InvalidArguments` without aborting.
+    let partial_tool = json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":"{"}}]});
+    let (result, events) = run(event(partial_tool, json!("tool_calls")));
+    let completion = result.expect("malformed tool args become recoverable annotation");
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].id, "a");
+    assert_eq!(completion.tool_calls[0].arguments, json!({}));
+    assert!(
+        completion
+            .annotations
+            .iter()
+            .any(|a| a["type"] == "malformed_tool_call" && a["call_id"] == "a")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallDone { .. })),
+        "malformed tool call must never publish ToolCallDone"
+    );
 }
 
 #[test]
@@ -655,7 +674,6 @@ fn malformed_or_oversized_reasoning_never_publishes_ready_tools() {
         json!({"reasoning_details":[{"type":"reasoning.text","text":"x","signature":false}]}),
         json!({"reasoning_details":[{"type":"unknown","data":"x"}]}),
         json!({"reasoning_details":[{"type":"reasoning.summary","summary":"x","index":null}]}),
-        json!({"reasoning_text":"x".repeat(65537)}),
         json!({"reasoning_details":vec![json!({"type":"reasoning.encrypted","data":"x"});129]}),
     ];
     for delta in &mut cases {
@@ -668,11 +686,32 @@ fn malformed_or_oversized_reasoning_never_publishes_ready_tools() {
             ProviderEvent::ToolCallDone { .. } | ProviderEvent::Completed { .. }
         )));
     }
+    // Issue #22: MAX_REASONING_BYTES is 512 KiB; multi-chunk text and details
+    // exceeding 512 KiB still fail closed without publishing ready tools.
+    let (r, events) = run(
+        event(json!({"reasoning_text":"x".repeat(200_000)}), Value::Null)
+            + &event(json!({"reasoning_text":"y".repeat(200_000)}), Value::Null)
+            + &event(
+                json!({
+                    "reasoning_text":"z".repeat(200_000),
+                    "tool_calls":[{"index":0,"id":"call","function":{"name":"read_file","arguments":"{}"}}]
+                }),
+                json!("tool_calls"),
+            ),
+    );
+    assert!(r.is_err());
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallDone { .. } | ProviderEvent::Completed { .. }
+    )));
     let (r, events) = run(event(
-        json!({"reasoning_details":[{"type":"reasoning.text","text":"a".repeat(40000)}]}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"a".repeat(200_000)}]}),
         Value::Null,
     ) + &event(
-        json!({"reasoning_details":[{"type":"reasoning.text","text":"b".repeat(40000)}],"content":"answer"}),
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"b".repeat(200_000)}]}),
+        Value::Null,
+    ) + &event(
+        json!({"reasoning_details":[{"type":"reasoning.text","text":"c".repeat(200_000)}],"content":"answer"}),
         json!("stop"),
     ));
     assert!(r.is_err());
@@ -995,18 +1034,6 @@ fn invalid_json_completions() -> Vec<(&'static str, Value)> {
             json!("tool_calls"),
         ),
     ));
-    for (label, arguments) in [
-        ("array arguments", "[]"),
-        ("null arguments", "null"),
-        ("scalar arguments", "1"),
-        ("string arguments", "\"text\""),
-        ("partial arguments", "{"),
-    ] {
-        cases.push((
-            label,
-            json_completion(vec![json_call("call", arguments)], json!("tool_calls")),
-        ));
-    }
     for (label, reason) in [
         ("filtered", json!("content_filter")),
         ("incomplete", json!("incomplete")),

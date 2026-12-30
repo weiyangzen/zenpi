@@ -777,8 +777,11 @@ fn emit_completion_events(
     if let Some(refusal) = completion.refusal.clone() {
         sink(ProviderEvent::Refusal { text: refusal })?;
     }
+    let malformed = completion.malformed_tool_call_errors();
     for call in &completion.tool_calls {
-        sink(ProviderEvent::ToolCallDone { call: call.clone() })?;
+        if !malformed.contains_key(&call.id) {
+            sink(ProviderEvent::ToolCallDone { call: call.clone() })?;
+        }
     }
     if let Some(usage) = completion.usage {
         sink(ProviderEvent::Usage { usage })?;

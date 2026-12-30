@@ -13,8 +13,8 @@ use super::{
     parse_usage, read_bounded_json_body,
 };
 use crate::backend::{
-    AttachmentKind, BackendError, Completion, CompletionRequest, MAX_RESPONSE_BYTES, ProviderEvent,
-    RequestAttachment, StopReason,
+    AttachmentKind, BackendError, Completion, CompletionRequest, MALFORMED_TOOL_CALL_ANNOTATION,
+    MAX_RESPONSE_BYTES, ProviderEvent, RequestAttachment, StopReason,
 };
 use crate::core::{Turn, TurnRole};
 use crate::tools::ToolCall;
@@ -24,7 +24,8 @@ use sha2::{Digest, Sha256};
 
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 128;
-const MAX_REASONING_BYTES: usize = 64 * 1024;
+const MAX_REASONING_BYTES: usize = 512 * 1024;
+const MAX_DISPLAY_REASONING_BYTES: usize = 64 * 1024;
 const MAX_REASONING_DETAILS: usize = 128;
 
 /// Visible aliases and opaque replay details have separate lifetimes. Details
@@ -35,6 +36,28 @@ struct Reasoning {
     field: Option<String>,
     text: String,
     details: Vec<Value>,
+    /// Incremental JSON-encoded byte counter for `text` so streaming folds stay
+    /// O(N) across long DeepSeek reasoning turns instead of re-serializing on
+    /// every delta token.
+    #[serde(skip)]
+    encoded_text_bytes: usize,
+}
+
+fn bounded_reasoning_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const SUFFIX: &str =
+        "\n...[reasoning truncated for display; full reasoning preserved in native_history]";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&text[..end]);
+    out.push_str(SUFFIX);
+    out
 }
 
 fn reasoning_field(field: &str) -> bool {
@@ -103,12 +126,20 @@ impl Reasoning {
             }
         }
         if let Some((field, text)) = selected {
-            if self.text.len().saturating_add(text.len()) > MAX_REASONING_BYTES {
+            let delta_encoded = serde_json::to_string(text)
+                .map_err(|_| invalid("Chat reasoning encoding"))?
+                .len()
+                .saturating_sub(2);
+            if self.text.len().saturating_add(text.len()) > MAX_REASONING_BYTES
+                || self.encoded_text_bytes.saturating_add(delta_encoded) > MAX_REASONING_BYTES
+            {
                 return Err(invalid("Chat reasoning text exceeds bound"));
             }
             self.field.get_or_insert_with(|| field.to_owned());
             self.text.push_str(text);
+            self.encoded_text_bytes = self.encoded_text_bytes.saturating_add(delta_encoded);
         }
+        let mut details_mutated = false;
         if let Some(details) = delta.get("reasoning_details").filter(|v| !v.is_null()) {
             let details = details
                 .as_array()
@@ -153,10 +184,12 @@ impl Reasoning {
                     }
                     self.details.push(detail.clone());
                 }
-                self.validate()?;
+                details_mutated = true;
             }
         }
-        self.validate()?;
+        if details_mutated {
+            self.validate()?;
+        }
         Ok(selected.map(|(_, text)| text.to_owned()))
     }
 
@@ -183,7 +216,11 @@ impl Reasoning {
         }
         self.validate()?;
         if !self.text.is_empty() {
-            annotations.push(json!({"type":"reasoning", "text":self.text}));
+            // Keep display-only `"reasoning"` preview bounded so persisting
+            // both display text and verbatim `native_history` stays well under
+            // `MAX_SESSION_RECORD_BYTES` (1 MiB) for long DeepSeek turns.
+            let display_text = bounded_reasoning_preview(&self.text, MAX_DISPLAY_REASONING_BYTES);
+            annotations.push(json!({"type":"reasoning", "text":display_text}));
         }
         let signature = history_digest(provider, model, &self)?;
         annotations.push(
@@ -336,26 +373,138 @@ fn bind(slot: &mut Option<String>, value: Option<&str>, label: &str) -> Result<(
     Ok(())
 }
 
+struct MalformedCall {
+    id: String,
+    name: String,
+    error: String,
+}
+
 // JSON fallback and SSE share completed-call validation before any ready tool.
-fn completed_call(
+// Structurally invalid IDs/names/duplicates still fail closed; malformed or
+// non-object JSON inside `function.arguments` is preserved as a non-dispatched
+// call with a host-owned annotation so the turn loop can return an
+// `InvalidArguments` tool error for the model to self-correct (Issue #24).
+fn completed_call_or_malformed(
     id: &str,
     name: &str,
     arguments: &str,
+    truncated: bool,
     ids: &mut BTreeSet<String>,
+    malformed: &mut Vec<MalformedCall>,
 ) -> Result<ToolCall, BackendError> {
     bind(&mut None, Some(id), "tool call ID")?;
     bind(&mut None, Some(name), "tool function name")?;
     if !ids.insert(id.to_owned()) {
         return Err(invalid("duplicate Chat tool call ID"));
     }
-    let call = parse_tool_call(id, name, arguments)?;
-    if !call.arguments.is_object() {
-        return Err(invalid("Chat tool arguments must be an object"));
+    if truncated && !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
+        return Ok(ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: Value::Object(serde_json::Map::new()),
+        });
     }
-    Ok(call)
+    match parse_tool_call(id, name, arguments) {
+        Ok(call) if call.arguments.is_object() => Ok(call),
+        Ok(_) => {
+            malformed.push(MalformedCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                error: "tool arguments must be a JSON object".into(),
+            });
+            Ok(ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments: Value::Object(serde_json::Map::new()),
+            })
+        }
+        Err(BackendError::InvalidResponse(error)) => {
+            malformed.push(MalformedCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                error,
+            });
+            Ok(ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments: Value::Object(serde_json::Map::new()),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
-fn validate_json(payload: &Value) -> Result<Vec<ToolCall>, BackendError> {
+fn push_malformed_annotations(
+    annotations: &mut Vec<Value>,
+    malformed: &[MalformedCall],
+) -> Result<(), BackendError> {
+    if annotations.iter().any(|annotation| {
+        annotation.get("type").and_then(Value::as_str) == Some(MALFORMED_TOOL_CALL_ANNOTATION)
+    }) {
+        return Err(invalid(
+            "provider supplied reserved malformed_tool_call annotation",
+        ));
+    }
+    for item in malformed {
+        annotations.push(json!({
+            "type": MALFORMED_TOOL_CALL_ANNOTATION,
+            "call_id": item.id,
+            "name": item.name,
+            "error": item.error,
+        }));
+    }
+    Ok(())
+}
+
+/// DeepSeek / LiteLLM / OpenHands gateways often emit a trailing empty choice
+/// delta (`{"role":"assistant","content":""}, finish_reason: null`) between
+/// the terminal `finish_reason` chunk and the final `usage`/`[DONE]` chunk.
+/// Accept only strictly no-op post-terminal choices while still failing closed
+/// on any late content, reasoning, refusal, tool_calls, bad field types, or a
+/// second `finish_reason` (Issue #21).
+fn is_noop_post_finish_choice(choice: &Value) -> Result<bool, BackendError> {
+    if string_field(choice, "finish_reason")?.is_some() {
+        return Ok(false);
+    }
+    let delta = choice
+        .get("delta")
+        .ok_or_else(|| invalid("Chat choice lacks delta"))?;
+    if !delta.is_object() {
+        return Err(invalid("Chat delta must be an object"));
+    }
+    // Type-check recognized optional fields so corrupt payloads still fail closed.
+    let _ = string_field(delta, "role")?;
+    if string_field(delta, "content")?.is_some_and(|s| !s.is_empty()) {
+        return Ok(false);
+    }
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if string_field(delta, field)?.is_some_and(|s| !s.is_empty()) {
+            return Ok(false);
+        }
+    }
+    if let Some(details) = delta.get("reasoning_details").filter(|v| !v.is_null()) {
+        let details = details
+            .as_array()
+            .ok_or_else(|| invalid("Chat reasoning_details must be an array"))?;
+        if !details.is_empty() {
+            return Ok(false);
+        }
+    }
+    if string_field(delta, "refusal")?.is_some_and(|s| !s.is_empty()) {
+        return Ok(false);
+    }
+    if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
+        let calls = calls
+            .as_array()
+            .ok_or_else(|| invalid("Chat tool_calls must be an array"))?;
+        if !calls.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>), BackendError> {
     if let Some(error) = payload.get("error") {
         return Err(super::provider_error("Chat", error));
     }
@@ -394,7 +543,10 @@ fn validate_json(payload: &Value) -> Result<Vec<ToolCall>, BackendError> {
     {
         return Err(invalid("invalid Chat usage"));
     }
+    let finish_reason = string_field(choice, "finish_reason")?;
+    let truncated = finish_reason == Some("length");
     let mut calls = Vec::new();
+    let mut malformed = Vec::new();
     let mut ids = BTreeSet::new();
     if let Some(values) = message.get("tool_calls").filter(|v| !v.is_null()) {
         let values = values
@@ -417,16 +569,23 @@ fn validate_json(payload: &Value) -> Result<Vec<ToolCall>, BackendError> {
                 .ok_or_else(|| invalid("Chat tool call has no name"))?;
             let arguments = string_field(function, "arguments")?
                 .ok_or_else(|| invalid("Chat tool call has no arguments"))?;
-            calls.push(completed_call(id, name, arguments, &mut ids)?);
+            calls.push(completed_call_or_malformed(
+                id,
+                name,
+                arguments,
+                truncated,
+                &mut ids,
+                &mut malformed,
+            )?);
         }
     }
-    match string_field(choice, "finish_reason")? {
+    match finish_reason {
         // Compatible servers often end complete tool calls with "stop".
         Some("tool_calls") if !calls.is_empty() => {}
         Some("stop" | "length") => {}
         _ => return Err(invalid("Chat JSON missing or incomplete finish_reason")),
     }
-    Ok(calls)
+    Ok((calls, malformed))
 }
 
 impl Stream {
@@ -495,10 +654,13 @@ impl Stream {
                 "Chat must return one choice with index zero when supplied",
             ));
         }
+        let choice = &choices[0];
         if self.finish_reason.is_some() {
+            if is_noop_post_finish_choice(choice)? {
+                return Ok(());
+            }
             return Err(invalid("Chat choice after finish_reason"));
         }
-        let choice = &choices[0];
         let delta = choice
             .get("delta")
             .ok_or_else(|| invalid("Chat choice lacks delta"))?;
@@ -598,6 +760,7 @@ impl Stream {
             return Err(invalid("Chat finish_reason does not match tool calls"));
         }
         let mut ids = BTreeSet::new();
+        let mut malformed = Vec::new();
         for (_, pending) in self.calls {
             // A call cut by the output limit is reported (never dispatched);
             // one cut before its ID or name has nothing to answer.
@@ -610,20 +773,19 @@ impl Stream {
             let name = pending
                 .name
                 .ok_or_else(|| invalid("Chat tool call has no name"))?;
-            let arguments = if truncated
-                && !serde_json::from_str::<Value>(&pending.arguments).is_ok_and(|v| v.is_object())
-            {
-                "{}"
-            } else {
-                &pending.arguments
-            };
-            self.completion
-                .tool_calls
-                .push(completed_call(&id, &name, arguments, &mut ids)?);
+            self.completion.tool_calls.push(completed_call_or_malformed(
+                &id,
+                &name,
+                &pending.arguments,
+                truncated,
+                &mut ids,
+                &mut malformed,
+            )?);
         }
         self.completion.stop_reason = super::stop_reason(truncated, &self.completion);
         // ZE-210: a finished stream with no text (or reasoning only) is a
         // valid empty answer; the core decides whether it may end the turn.
+        push_malformed_annotations(&mut self.completion.annotations, &malformed)?;
         self.completion
             .annotations
             .push(json!({"type":"chat_finish_reason", "finish_reason":reason}));
@@ -634,8 +796,11 @@ impl Stream {
                 text: self.completion.content.clone(),
             })?;
         }
+        let malformed_ids: BTreeSet<&str> = malformed.iter().map(|item| item.id.as_str()).collect();
         for call in &self.completion.tool_calls {
-            sink(ProviderEvent::ToolCallDone { call: call.clone() })?;
+            if !malformed_ids.contains(call.id.as_str()) {
+                sink(ProviderEvent::ToolCallDone { call: call.clone() })?;
+            }
         }
         if let Some(usage) = self.completion.usage {
             sink(ProviderEvent::Usage { usage })?;
@@ -813,7 +978,7 @@ pub(super) fn read_response(
         return read(body, provider, model, cancelled, sink);
     }
     let payload = read_bounded_json_body(body, cancelled)?;
-    let tool_calls = validate_json(&payload)?;
+    let (tool_calls, malformed) = validate_json(&payload)?;
     let content = match extract_content(&payload) {
         Ok(content) => content,
         // ZE-210: a null content beside tool calls or reasoning is an empty
@@ -845,6 +1010,7 @@ pub(super) fn read_response(
         payload["choices"][0]["finish_reason"] == "length",
         &completion,
     );
+    push_malformed_annotations(&mut completion.annotations, &malformed)?;
     let mut reasoning = Reasoning::default();
     let mut delta = reasoning.fold(&payload["choices"][0]["message"])?;
     reasoning.annotate(provider, model, &mut completion.annotations)?;
