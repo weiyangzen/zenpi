@@ -5,6 +5,72 @@ use sha2::{Digest, Sha256};
 
 use crate::core::{Turn, TurnRole};
 
+/// Standard context-window tiers used for adaptive scale-up when a provider
+/// accepts more input tokens than a conservative local catalog/default window.
+pub const ADAPTIVE_WINDOW_TIERS: &[u64] = &[
+    65_536, 131_072, 200_000, 272_000, 400_000, 1_000_000, 1_050_000, 2_097_152, 4_194_304,
+    8_388_608, 16_777_216,
+];
+
+/// Return the smallest standard context-window tier that is at least `min_tokens`.
+pub fn next_adaptive_window_tier(min_tokens: u64) -> u64 {
+    ADAPTIVE_WINDOW_TIERS
+        .iter()
+        .copied()
+        .find(|&tier| tier >= min_tokens)
+        .unwrap_or(16_777_216)
+}
+
+/// Extract an upstream provider's reported maximum context window token count
+/// from a `ContextOverflow` error message (OpenAI, Codex, Anthropic, Gemini,
+/// DeepSeek, vLLM). Returns `None` if no plausible token ceiling (`4K..=16M`)
+/// can be parsed unambiguously.
+pub fn parse_context_overflow_limit(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    let parse_leading_number = |s: &str| -> Option<u64> {
+        let trimmed = s.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let mut digits = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if ch == ',' && !digits.is_empty() {
+                continue;
+            } else {
+                break;
+            }
+        }
+        let val: u64 = digits.parse().ok()?;
+        (4_096..=16_777_216).contains(&val).then_some(val)
+    };
+    for marker in [
+        "maximum context length is",
+        "context window of",
+        "context length of",
+        "maximum number of tokens allowed",
+        "max_context_tokens",
+        "max context length",
+        "context limit of",
+        "limit of",
+        "tokens >",
+        "exceeds the limit of",
+        "maximum is",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let after = &lower[pos + marker.len()..];
+            // Bound search window to 32 bytes right after marker so unrelated numbers aren't matched.
+            let end = after.len().min(32);
+            let mut slice_end = end;
+            while slice_end > 0 && !after.is_char_boundary(slice_end) {
+                slice_end -= 1;
+            }
+            if let Some(val) = parse_leading_number(&after[..slice_end]) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 pub const DEFAULT_CONTEXT_TOKEN_BUDGET: u64 = 128_000;
 pub const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 8_192;
 
@@ -35,23 +101,98 @@ pub struct PreparedContext {
     pub estimate: TokenEstimate,
 }
 
-pub(crate) fn estimate_single_turn_bytes(turn: &Turn) -> u64 {
-    let metadata = turn.metadata.as_ref().map_or(0, |value| {
-        let size = |value: &serde_json::Value| {
-            serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64)
-        };
-        // The trajectory request record is local bookkeeping that is never
-        // sent to a provider, so it must not move compaction thresholds.
-        match value.get(crate::trajectory::REQUEST_METADATA_KEY) {
-            Some(_) if value.as_object().is_some_and(|map| map.len() == 1) => 0,
-            Some(request) => {
-                let key = crate::trajectory::REQUEST_METADATA_KEY.len() as u64;
-                // `"request":` plus the separating comma.
-                let bookkeeping = size(request).saturating_add(key + 4);
-                size(value).saturating_sub(bookkeeping)
-            }
-            None => size(value),
+fn estimate_annotation_wire_bytes(annotation: &serde_json::Value, has_native_history: bool) -> u64 {
+    match annotation.get("type").and_then(serde_json::Value::as_str) {
+        // OpenAI Responses `native_history` carries opaque base64
+        // `encrypted_content` blobs whose byte length is 4-10x larger than
+        // actual prompt token cost; count bounded structural overhead per item
+        // while keeping Anthropic `blocks` and other wires counted verbatim
+        // (Issue #27, preserving `native_state_is_pinned_counted_and_branch_bound`).
+        Some("native_history")
+            if annotation.get("wire").and_then(serde_json::Value::as_str) == Some("responses") =>
+        {
+            let item_count = annotation
+                .get("reasoning_items")
+                .and_then(serde_json::Value::as_array)
+                .map_or(1, Vec::len);
+            (item_count as u64).saturating_mul(64)
         }
+        // Display-only reasoning summaries are not resent as Responses input
+        // tokens (and duplicate `native_history` when paired with it).
+        Some("reasoning") => {
+            if has_native_history {
+                0
+            } else {
+                annotation
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(0, |text| (text.len() as u64).min(512))
+            }
+        }
+        _ => serde_json::to_vec(annotation).map_or(u64::MAX, |data| data.len() as u64),
+    }
+}
+
+pub(crate) fn estimate_single_turn_bytes(turn: &Turn) -> u64 {
+    // On Tool turns, the journal stores the structured ToolResult JSON in
+    // `turn.content` AND the plain model-facing text in `metadata["model_text"]`
+    // alongside local audit fields (`execution`, `output_capture`). Providers
+    // receive only `model_text` plus call-id framing, never both copies (Issue #27).
+    if turn.role == TurnRole::Tool
+        && let Some(model_text) = turn
+            .metadata
+            .as_ref()
+            .and_then(|value| value.get("model_text"))
+            .and_then(serde_json::Value::as_str)
+    {
+        return (model_text.len() as u64).saturating_add(64);
+    }
+    let metadata = turn.metadata.as_ref().map_or(0, |value| {
+        let Some(map) = value.as_object() else {
+            return serde_json::to_vec(value).map_or(u64::MAX, |data| data.len() as u64);
+        };
+        let mut total = 0_u64;
+        for (key, val) in map {
+            // Local bookkeeping / telemetry / audit fields are never sent to providers.
+            if key == crate::trajectory::REQUEST_METADATA_KEY
+                || matches!(
+                    key.as_str(),
+                    "usage"
+                        | "execution"
+                        | "output_capture"
+                        | "policy_digest"
+                        | "worker_binding"
+                        | "outcome"
+                        | "implementation_complete"
+                        | "operation_id"
+                        | "response_id"
+                        | "model"
+                        | "provider"
+                        | "backend"
+                        | "stop_reason"
+                        | "finish_reason"
+                )
+            {
+                continue;
+            }
+            if key == "annotations"
+                && let Some(anns) = val.as_array()
+            {
+                let has_native = anns.iter().any(|a| {
+                    a.get("type").and_then(serde_json::Value::as_str) == Some("native_history")
+                });
+                for ann in anns {
+                    total = total.saturating_add(estimate_annotation_wire_bytes(ann, has_native));
+                }
+                continue;
+            }
+            let val_bytes = serde_json::to_vec(val).map_or(u64::MAX, |data| data.len() as u64);
+            total = total
+                .saturating_add(key.len() as u64)
+                .saturating_add(4)
+                .saturating_add(val_bytes);
+        }
+        total
     });
     (turn.content.len() as u64)
         .saturating_add(16)

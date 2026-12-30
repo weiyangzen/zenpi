@@ -621,6 +621,11 @@ pub struct Agent {
     live_tool_sink: Option<LiveToolEventSink>,
     tools: Option<ToolRuntime>,
     context_budget: crate::context::ContextBudget,
+    context_budget_explicit: bool,
+    /// Runtime-calibrated context window discovered from real provider usage
+    /// (scale-up) or `ContextOverflow` error ceilings (scale-down), persisted via
+    /// durable `adaptive_context_window` session events (Issue #27).
+    adaptive_context_window: Option<u64>,
     compaction: crate::config::CompactionSettings,
     skills: crate::skills::SkillSet,
     resource_loader: Option<crate::resource_loader::ResourceLoader>,

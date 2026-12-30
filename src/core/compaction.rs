@@ -9,6 +9,7 @@ use crate::backend::{BackendError, CompletionRequest, ProviderEvent};
 impl Agent {
     pub fn set_context_budget(&mut self, budget: crate::context::ContextBudget) {
         self.context_budget = budget;
+        self.context_budget_explicit = true;
     }
 
     pub fn set_compaction_settings(&mut self, settings: crate::config::CompactionSettings) {
@@ -16,7 +17,8 @@ impl Agent {
     }
 
     pub fn context_budget(&self) -> crate::context::ContextBudget {
-        self.backend
+        let base = self
+            .backend
             .model_descriptor(self.model.as_deref())
             .ok()
             .flatten()
@@ -31,8 +33,111 @@ impl Agent {
                         .reserved_output_tokens
                         .min(crate::providers::registry::UNKNOWN_MAX_OUTPUT),
                 },
-                |model| model.context_budget(self.context_budget),
-            )
+                |model| {
+                    if self.context_budget_explicit {
+                        model.context_budget(self.context_budget)
+                    } else {
+                        // Honor the active model's real context window (e.g. 272K/400K/1M/1.05M)
+                        // rather than clamping every model to the 128K default (Issue #27).
+                        crate::context::ContextBudget {
+                            max_tokens: model.context_window,
+                            reserved_output_tokens: self
+                                .context_budget
+                                .reserved_output_tokens
+                                .min(model.max_output_tokens),
+                        }
+                    }
+                },
+            );
+        match self.adaptive_context_window {
+            Some(adaptive) if self.context_budget_explicit => crate::context::ContextBudget {
+                max_tokens: base.max_tokens.min(adaptive),
+                reserved_output_tokens: base
+                    .reserved_output_tokens
+                    .min(adaptive.saturating_sub(1).max(1)),
+            },
+            Some(adaptive) => crate::context::ContextBudget {
+                max_tokens: adaptive,
+                reserved_output_tokens: base
+                    .reserved_output_tokens
+                    .min(adaptive.saturating_sub(1).max(1)),
+            },
+            None => base,
+        }
+    }
+
+    /// Adaptively scale the effective context window upward when the provider
+    /// confirms a real `usage.input_tokens` strictly larger than our local
+    /// window estimate (e.g. a 1M upstream behind a 272K or unknown catalog entry).
+    pub(super) fn adapt_context_window_from_usage(
+        &mut self,
+        observed_input_tokens: u64,
+    ) -> Result<(), AgentError> {
+        if self.context_budget_explicit {
+            return Ok(());
+        }
+        let current = self.context_budget().max_tokens;
+        if observed_input_tokens <= current {
+            return Ok(());
+        }
+        let headroom = self
+            .compaction
+            .reserve_tokens
+            .max((observed_input_tokens / 8).min(65_536));
+        let target = crate::context::next_adaptive_window_tier(
+            observed_input_tokens.saturating_add(headroom),
+        );
+        if target <= current {
+            return Ok(());
+        }
+        self.adaptive_context_window = Some(target);
+        self.session.append_event(serde_json::json!({
+            "type": "adaptive_context_window",
+            "direction": "scale_up",
+            "previous_window": current,
+            "new_window": target,
+            "observed_input_tokens": observed_input_tokens,
+            "model": self.model,
+        }))?;
+        Ok(())
+    }
+
+    /// Adaptively calibrate the effective context window downward when the
+    /// provider returns `BackendError::ContextOverflow`, parsing the exact
+    /// upstream token limit when present or shrinking below the attempted size.
+    pub(super) fn adapt_context_window_from_overflow(
+        &mut self,
+        overflow_message: &str,
+        attempted_tokens: u64,
+    ) -> Result<(), AgentError> {
+        let current = self.context_budget().max_tokens;
+        let parsed = crate::context::parse_context_overflow_limit(overflow_message);
+        let next = match parsed {
+            Some(limit) if limit < current => limit,
+            _ if attempted_tokens > 8_192 => {
+                let shrunk = (attempted_tokens.saturating_mul(85) / 100).max(8_192);
+                if shrunk < current {
+                    shrunk
+                } else {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        };
+        if next >= current {
+            return Ok(());
+        }
+        self.adaptive_context_window = Some(next);
+        self.session.append_event(serde_json::json!({
+            "type": "adaptive_context_window",
+            "direction": "scale_down",
+            "previous_window": current,
+            "new_window": next,
+            "parsed_limit": parsed,
+            "attempted_tokens": attempted_tokens,
+            "model": self.model,
+        }))?;
+        Ok(())
     }
 
     /// The wire-level output limit is sent only when the user explicitly set
@@ -163,10 +268,26 @@ impl Agent {
         let settings = self.compaction;
         // `budget` may already exclude the instructions; the window does not.
         let window = self.context_budget().max_tokens.max(budget.max_tokens);
+        // Adaptively scale default compaction thresholds for large windows (256K-1M+):
+        // leaves ~64K headroom and ~80K verbatim tail on 1M models while keeping
+        // exact 16,384 / 20,000 defaults on <=128K windows and explicit configs.
+        let defaults = crate::config::CompactionSettings::default();
+        let eff_reserve_setting =
+            if window >= 256_000 && settings.reserve_tokens == defaults.reserve_tokens {
+                settings.reserve_tokens.max((window / 16).min(65_536))
+            } else {
+                settings.reserve_tokens
+            };
+        let eff_keep_setting =
+            if window >= 256_000 && settings.keep_recent_tokens == defaults.keep_recent_tokens {
+                settings.keep_recent_tokens.max((window / 10).min(80_000))
+            } else {
+                settings.keep_recent_tokens
+            };
         // The configured reserve applies while it leaves more than half the
         // window for context; a smaller window keeps only its output reservation.
-        let reserve = if settings.reserve_tokens.saturating_mul(2) < window {
-            settings.reserve_tokens.max(budget.reserved_output_tokens)
+        let reserve = if eff_reserve_setting.saturating_mul(2) < window {
+            eff_reserve_setting.max(budget.reserved_output_tokens)
         } else {
             budget.reserved_output_tokens
         };
@@ -206,9 +327,8 @@ impl Agent {
         let source = self.selected_history()?;
         let branch_id = self.session.selected_tree_branch();
         let session_id = self.session.session_id().to_owned();
-        let keep_tokens = settings
-            .keep_recent_tokens
-            .min((budget.max_tokens - budget.reserved_output_tokens) / 2);
+        let keep_tokens =
+            eff_keep_setting.min((budget.max_tokens - budget.reserved_output_tokens) / 2);
         let scope = self
             .active_turn_id
             .clone()

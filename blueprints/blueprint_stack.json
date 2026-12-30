@@ -22,7 +22,9 @@
     "L12",
     "L13",
     "L14",
-    "L15"
+    "L15",
+    "L16",
+    "L17"
   ],
   "blueprints": [
     {
@@ -83,7 +85,8 @@
     "raisin-slab-ffi-bridge",
     "deepseek-stream-resilience",
     "gpt-responses-tool-resilience",
-    "multihunk-edit-compaction-resilience"
+    "multihunk-edit-compaction-resilience",
+    "long-reasoning-context-accuracy"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

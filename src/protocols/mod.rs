@@ -1928,6 +1928,117 @@ mod route_tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn issue27_routed_responses_65_reasoning_items_and_graceful_oversized_omission() {
+        let codex_route = route("openai-codex", Protocol::OpenAiCodexResponses, true);
+        let codex_opts = options(&codex_route);
+
+        // 1) 64 distinct keyed reasoning items + 2 duplicate id-less reasoning items -> 65 items in signed native_history
+        let mut out_64: Vec<Value> = (0..64)
+            .map(|i| {
+                json!({
+                    "type": "reasoning",
+                    "id": format!("rs_{i}"),
+                    "encrypted_content": format!("enc_{i}"),
+                    "summary": [{"type": "summary_text", "text": format!("step {i}")}]
+                })
+            })
+            .collect();
+        out_64
+            .push(json!({"type": "reasoning", "encrypted_content": "idless_blob", "summary": []}));
+        out_64
+            .push(json!({"type": "reasoning", "encrypted_content": "idless_blob", "summary": []}));
+        out_64.push(json!({
+            "type": "message",
+            "id": "msg_64",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "REASONING_65_OK"}]
+        }));
+        let sse_64 = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_64",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "output": out_64
+                }
+            })
+        );
+        let comp_64 = read_response_for_route(
+            &mut ureq::Body::builder().data(sse_64),
+            true,
+            &codex_opts,
+            &codex_route,
+            &|| false,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(comp_64.content, "REASONING_65_OK");
+        let native = comp_64
+            .annotations
+            .iter()
+            .find(|a| a["type"] == "native_history")
+            .expect("65 items must fit within 256-item bound and produce signed native_history");
+        assert_eq!(native["reasoning_items"].as_array().unwrap().len(), 65);
+
+        // 2) 300 distinct reasoning items (> 256 bound) -> gracefully omits oversized native_history,
+        //    retains bounded display summary and completes cleanly without aborting the turn.
+        let mut out_300: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "type": "reasoning",
+                    "id": format!("rs_{i}"),
+                    "encrypted_content": format!("enc_{i}"),
+                    "summary": [{"type": "summary_text", "text": format!("thought {i}")}]
+                })
+            })
+            .collect();
+        out_300.push(json!({
+            "type": "message",
+            "id": "msg_300",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "EXTREME_300_OK"}]
+        }));
+        let sse_300 = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_300",
+                    "model": "gpt-6.2-astra",
+                    "status": "completed",
+                    "output": out_300
+                }
+            })
+        );
+        let comp_300 = read_response_for_route(
+            &mut ureq::Body::builder().data(sse_300),
+            true,
+            &codex_opts,
+            &codex_route,
+            &|| false,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(comp_300.content, "EXTREME_300_OK");
+        assert!(
+            comp_300
+                .annotations
+                .iter()
+                .any(|a| a["type"] == "reasoning")
+        );
+        assert!(
+            !comp_300
+                .annotations
+                .iter()
+                .any(|a| a["type"] == "native_history")
+        );
+    }
 }
 
 #[cfg(test)]

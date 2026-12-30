@@ -265,6 +265,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [multihunk-edit-compaction-resilience, pi-core-parity]
   - canon: [C-ZPI-V63-MULTIHUNK-COMPACTION-SPEC]
 
+- [x] [ZPP-021] Fix Responses Reasoning Item/Byte Bounds, Default Full Model Context Windows & Ciphertext-Free Token Estimation for Issue `#27` (`src/protocols/responses.rs`, `src/context.rs`, `src/core/mod.rs`, `src/core/session_ops.rs`, `src/core/compaction.rs`, `tests/long_reasoning_context_bounds.rs`, `verify/gates/gate_zpp_v64_context_reasoning.sh`): raise `MAX_RESPONSES_REASONING_ITEMS` to `256` and `MAX_RESPONSES_REASONING_BYTES` to `768 KiB`, dedup `id`-less reasoning items by value in `push_unique_reasoning_item()`, cap display-only `"reasoning"` summaries at `64 KiB`, and gracefully omit oversized fresh `native_history` replay blobs while keeping non-reasoning checks and journal replay validation strictly fail-closed; add `context_budget_explicit` on `Agent` so default headless/TUI/solo sessions inherit full `272K`/`200K`/`1M` model windows while explicit `set_context_budget()` and unknown-model `32K/4K` caps are unchanged; strip opaque `encrypted_content`/local audit metadata and avoid `TurnRole::Tool` `model_text` double-counting in `estimate_single_turn_bytes()`; lock all fixes in `tests/long_reasoning_context_bounds.rs`
+  - layer: L16
+  - depends_on: [zpm#ZPM-019, ZPP-020]
+  - owned_paths: src/protocols/responses.rs, src/protocols/mod.rs, src/context.rs, src/providers/registry.rs, src/governance.rs, src/core/mod.rs, src/core/session_ops.rs, src/core/selection.rs, src/core/compaction.rs, src/core/turn_loop.rs, tests/long_reasoning_context_bounds.rs, tests/gpt_responses_tool_resilience.rs, verify/gates/gate_zpp_v64_context_reasoning.sh
+  - oracle: verify/gates/gate_zpp_v64_context_reasoning.sh
+  - tier: T2
+  - budget: loc<1200
+  - est_loc: 620
+  - estimate_basis: responses.rs/mod.rs (~90) + context.rs (~150) + registry/governance (~15) + core/{mod,session_ops,selection,compaction,turn_loop}.rs (~140) + tests/long_reasoning_context_bounds.rs & gate (~225)
+  - capability: [long-reasoning-context-accuracy, pi-gpt-responses-parity]
+  - canon: [C-ZPI-V64-CONTEXT-REASONING-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

@@ -117,6 +117,9 @@ impl Agent {
             )?;
             self.append_coalesced_metadata_event(snapshot.event())?;
         }
+        if self.model != selected {
+            self.adaptive_context_window = None;
+        }
         self.model = selected;
         Ok(())
     }

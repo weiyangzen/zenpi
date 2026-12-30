@@ -27,8 +27,9 @@ pub(super) struct ResponsesRouteContext<'a> {
     pub reasoning_model: bool,
 }
 
-const MAX_RESPONSES_REASONING_ITEMS: usize = 32;
-const MAX_RESPONSES_REASONING_BYTES: usize = 512 * 1024;
+const MAX_RESPONSES_REASONING_ITEMS: usize = 256;
+const MAX_RESPONSES_REASONING_BYTES: usize = 768 * 1024;
+const MAX_DISPLAY_REASONING_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,15 +120,30 @@ fn annotate_reasoning_history(
     if items.is_empty() || ctx.deepseek {
         return Ok(());
     }
-    validate_reasoning_items_bounded(&items)?;
+    for item in &items {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return Err(BackendError::InvalidResponse(
+                "Responses reasoning history contains non-reasoning item".into(),
+            ));
+        }
+    }
     let summary = reasoning_summary_text(&items);
     if !summary.is_empty() {
-        annotations.push(json!({"type": "reasoning", "text": summary}));
+        let mut end = summary.len().min(MAX_DISPLAY_REASONING_BYTES);
+        while end > 0 && !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        annotations.push(json!({"type": "reasoning", "text": &summary[..end]}));
     }
     let has_encrypted = items
         .iter()
         .any(|item| item.get("encrypted_content").is_some_and(|v| !v.is_null()));
-    if has_encrypted {
+    // Attach signed `native_history` only when bounded for session-record safety;
+    // on extreme max-effort turns that exceed 256 items / 768 KiB of encrypted
+    // reasoning ciphertext, gracefully omit the opaque replay blob for this turn
+    // rather than aborting the session (Issue #27). Replay validation in
+    // `validate_and_extract_reasoning_history` remains strictly fail-closed.
+    if has_encrypted && validate_reasoning_items_bounded(&items).is_ok() {
         let signature =
             reasoning_history_digest(ctx.provider, ctx.model, ctx.identity_scope, &items)?;
         annotations.push(json!({
@@ -565,12 +581,19 @@ pub(super) fn read_response_for_route(
 }
 
 fn push_unique_reasoning_item(items: &mut Vec<Value>, item: Value) {
-    if let Some(id) = item.get("id").and_then(Value::as_str)
-        && let Some(existing) = items
+    if let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        if let Some(existing) = items
             .iter_mut()
             .find(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
-    {
-        *existing = item;
+        {
+            *existing = item;
+            return;
+        }
+    } else if items.iter().any(|existing| existing == &item) {
         return;
     }
     items.push(item);

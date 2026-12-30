@@ -276,6 +276,31 @@ flowchart TD
   - capability: [multihunk-edit-compaction-resilience]
   - canon: [C-ZPI-V63-MULTIHUNK-COMPACTION-SPEC]
 
+- [x] [ZPM-019] Freeze v6.4 Long-Reasoning Bounds, Full Model Context Windows & Accurate Token Estimation Canon (`blueprints/ZENPI_V6_4_CONTEXT_REASONING_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v64_canon.sh`): freeze exact contracts for GitHub Issue `#27` (raise Responses reasoning bounds to `256` items / `768 KiB` with `id`-less value dedup, `64 KiB` display cap, and graceful omission of oversized fresh opaque blobs while keeping replay fail-closed; track `context_budget_explicit` on `Agent` so default sessions inherit full `272K`/`200K`/`1M` model context windows; exclude opaque `encrypted_content` ciphertext and duplicate tool audit metadata from `estimate_single_turn_bytes()`), set `harbor_storage=local`, extend `blueprint_stack.json` with `L16`/`L17` and `long-reasoning-context-accuracy`, and validate via `verify/gates/gate_zpm_v64_canon.sh`
+  - layer: L16
+  - learn_shard: false
+  - depends_on: [ZPM-018]
+  - owned_paths: blueprints/ZENPI_V6_4_CONTEXT_REASONING_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v64_canon.sh
+  - oracle: verify/gates/gate_zpm_v64_canon.sh
+  - tier: T0
+  - budget: loc<400
+  - est_loc: 150
+  - estimate_basis: ZENPI_V6_4_CONTEXT_REASONING_SPEC.md (~75) + blueprint_stack.json (~10) + gate_zpm_v64_canon.sh (~65)
+  - canon: [C-ZPI-V64-CONTEXT-REASONING-SPEC]
+
+- [x] [ZPM-020] Finalize v6.4 Long-Reasoning & Context-Budget Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v64_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v64_context_reasoning.sh` (`tests/long_reasoning_context_bounds.rs`, `tests/gpt_responses_parity.rs`, `tests/gpt_responses_tool_resilience.rs`, `tests/stage1_semantic_compaction.rs`, `tests/stage1_model_registry.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `responses.rs`/`context.rs`/`compaction.rs <= 1800` LOC, `0` `.harbor/` tracked in git), and pass `gate_zpm_v64_canon.sh`, `gate_zpm_v63_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L17
+  - teardown: true
+  - depends_on: [ZPM-018, ZPM-019, zpp#ZPP-021]
+  - owned_paths: verify/gates/gate_zpm_v64_closure.sh
+  - oracle: verify/gates/gate_zpm_v64_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 95
+  - estimate_basis: verify/gates/gate_zpm_v64_closure.sh (~95)
+  - capability: [long-reasoning-context-accuracy]
+  - canon: [C-ZPI-V64-CONTEXT-REASONING-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -294,3 +319,4 @@ flowchart TD
 - DECIDE harbor_storage_local_for_v62_gpt_responses=true because operator policy for `v6.2` (`ZPM-015`, `ZPP-019`, `ZPM-016`) mandates full `b3ehive v3.5` raw-session + Harbor archival packaged locally inside `.harbor/zenpi_v62_gpt_responses` (gitignored via `/.harbor/` so zero Harbor artifacts are ever pushed to Git).
 - DECIDE responses_function_tools_emit_strict_false=true because OpenAI Responses API defaults `tools[].strict` to `true` (unlike Chat Completions), causing GPT-6.2 constrained decoding to populate every mutually exclusive optional parameter of `edit_file` (`old`/`new` + `edits`) and deadlock 100% of edit turns; emitting `"strict": false` matches `pi-mono` and restores optional-parameter tool schemas across all builtins.
 - DECIDE multihunk_edit_disk_budget_and_nonfatal_optional_autocompact=true because `edit_file`'s documented multi-hunk `edits: [{old, new}]` shape lacked a top-level `new` string and aborted governed headless turns on both GPT-6.2 and DeepSeek (`#26`), while optional `!required` early threshold auto-compaction aborted active reasoning turns when summary generation truncated even though the uncompacted context still fit; summing `edits[].new` bytes in `workspace_write_budget_bytes()` (with recoverable `InvalidArguments` for malformed built-in write args) and gracefully falling back to `unchanged` only for optional active-turn auto-compaction preserves 100% of disk governance and manual/required compaction fail-closed invariants.
+- DECIDE model_window_default_and_ciphertext_free_token_estimation=true because `Agent::new()` defaulted to `128_000` max tokens (clamping `272K` GPT-6.2 and `200K`/`1M` models), `estimate_single_turn_bytes()` counted base64 `encrypted_content` and duplicate `TurnRole::Tool` `model_text`+audit metadata at `4.7x` real token usage (rejecting compaction at `26K` real tokens), and `MAX_RESPONSES_REASONING_ITEMS = 32` aborted deep `max`-effort GPT-6.2 turns (`#27`); tracking `context_budget_explicit`, excluding opaque ciphertext/local bookkeeping from byte estimates, and raising Responses reasoning bounds to `256` items / `768 KiB` with graceful omission of oversized fresh replay blobs preserves 100% of fail-closed replay validation and explicit-budget contracts.

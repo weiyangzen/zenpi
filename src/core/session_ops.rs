@@ -247,6 +247,15 @@ impl Agent {
     pub fn new(session: SessionStore, backend: Box<dyn Backend>) -> Self {
         let model = backend.model().map(str::to_owned);
         let recovered = session.interrupted_operations();
+        let adaptive_context_window = session
+            .events()
+            .iter()
+            .rev()
+            .find(|ev| {
+                ev["type"] == "adaptive_context_window" && ev["model"].as_str() == model.as_deref()
+            })
+            .and_then(|ev| ev["new_window"].as_u64())
+            .filter(|w| (4_096..=16_777_216).contains(w));
         let mut agent = Self {
             request_owner_id: next_id("request-owner"),
             owner_label: "discussion".into(),
@@ -268,6 +277,8 @@ impl Agent {
             live_tool_sink: None,
             tools: None,
             context_budget: crate::context::ContextBudget::default(),
+            context_budget_explicit: false,
+            adaptive_context_window,
             compaction: crate::config::CompactionSettings::default(),
             skills: crate::skills::SkillSet::default(),
             resource_loader: None,

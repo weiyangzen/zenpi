@@ -24,7 +24,7 @@ pub struct ResourceLimits {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            max_input_tokens: 10_000_000,
+            max_input_tokens: 100_000_000,
             max_output_tokens: 10_000_000,
             max_wall_ms: 24 * 60 * 60 * 1_000,
             max_disk_bytes: 10 * 1024 * 1024 * 1024,

@@ -456,7 +456,7 @@ fn issue25_gpt62_builtin_catalog_covers_sol_and_astra() {
         for id in ["gpt-6.2", "gpt-6.2-sol", "gpt-6.2-astra"] {
             let model = reg.resolve(provider, id).unwrap();
             assert_eq!(model.id, id);
-            assert_eq!(model.context_window, 272_000, "{provider}/{id}");
+            assert_eq!(model.context_window, 1_050_000, "{provider}/{id}");
             assert_eq!(model.max_output_tokens, 128_000, "{provider}/{id}");
             assert!(model.capabilities.reasoning, "{provider}/{id}");
             assert!(model.capabilities.tools, "{provider}/{id}");

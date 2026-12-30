@@ -1015,9 +1015,14 @@ impl Agent {
                 return Err(error);
             }
             let mut completion = match completion {
-                Err(BackendError::ContextOverflow { .. })
+                Err(BackendError::ContextOverflow { ref message })
                     if self.compaction.enabled && !overflow_retried =>
                 {
+                    let attempted = prepared
+                        .estimate
+                        .input_tokens
+                        .saturating_add(instruction_tokens);
+                    self.adapt_context_window_from_overflow(message, attempted)?;
                     overflow_retried = true;
                     force_compaction = true;
                     gate = new_gate()?;
@@ -1026,6 +1031,9 @@ impl Agent {
                 completion => completion.map_err(AgentError::from)?,
             };
             overflow_retried = false;
+            if let Some(usage) = completion.usage {
+                self.adapt_context_window_from_usage(usage.input_tokens)?;
+            }
             if let Some(usage) = completion.usage
                 && let Some(governance) = self.governance.as_mut()
             {

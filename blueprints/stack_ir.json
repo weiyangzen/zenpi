@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "4d034fa767995546fc046e82fb4bb472bf6d26054cd1f0e7b27444e1c1dd278e"
+      "sha256": "120cbc9aa0520c1ece101189acb8ed8ea728eb803dba07953463650d2024cdcd"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "d4416820246720b33425e17cb58ecca733f512f8d109bb86cc3b35b95c69e69e"
+      "sha256": "57c36971263eee029be7142797ab1cece802a00933e4cadca4f0114fb815235f"
     },
     {
       "blueprint_id": "zpt",
@@ -267,6 +267,26 @@
       "from": "zpm#ZPM-017",
       "kind": "cross",
       "to": "zpp#ZPP-020"
+    },
+    {
+      "from": "zpm#ZPM-018",
+      "kind": "local",
+      "to": "zpm#ZPM-019"
+    },
+    {
+      "from": "zpm#ZPM-018",
+      "kind": "local",
+      "to": "zpm#ZPM-020"
+    },
+    {
+      "from": "zpm#ZPM-019",
+      "kind": "local",
+      "to": "zpm#ZPM-020"
+    },
+    {
+      "from": "zpm#ZPM-019",
+      "kind": "cross",
+      "to": "zpp#ZPP-021"
     },
     {
       "from": "zpo#ZPO-001",
@@ -644,6 +664,16 @@
       "to": "zpm#ZPM-018"
     },
     {
+      "from": "zpp#ZPP-020",
+      "kind": "local",
+      "to": "zpp#ZPP-021"
+    },
+    {
+      "from": "zpp#ZPP-021",
+      "kind": "cross",
+      "to": "zpm#ZPM-020"
+    },
+    {
       "from": "zpt#ZPT-001",
       "kind": "local",
       "to": "zpt#ZPT-002"
@@ -770,7 +800,9 @@
     "L12",
     "L13",
     "L14",
-    "L15"
+    "L15",
+    "L16",
+    "L17"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1408,6 +1440,58 @@
           "verify",
           "gates",
           "gate_zpm_v63_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 150,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-019",
+      "layer": "L16",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_4_CONTEXT_REASONING_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v64_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "long-reasoning-context-accuracy"
+      ],
+      "est_loc": 95,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-020",
+      "layer": "L17",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v64_closure.sh"
         ]
       ],
       "role": "master",
@@ -2786,6 +2870,86 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 1200,
+      "capabilities": [
+        "long-reasoning-context-accuracy",
+        "pi-gpt-responses-parity"
+      ],
+      "est_loc": 620,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-021",
+      "layer": "L16",
+      "owned_paths": [
+        [
+          "src",
+          "protocols",
+          "responses.rs"
+        ],
+        [
+          "src",
+          "protocols",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "context.rs"
+        ],
+        [
+          "src",
+          "providers",
+          "registry.rs"
+        ],
+        [
+          "src",
+          "governance.rs"
+        ],
+        [
+          "src",
+          "core",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "core",
+          "session_ops.rs"
+        ],
+        [
+          "src",
+          "core",
+          "selection.rs"
+        ],
+        [
+          "src",
+          "core",
+          "compaction.rs"
+        ],
+        [
+          "src",
+          "core",
+          "turn_loop.rs"
+        ],
+        [
+          "tests",
+          "long_reasoning_context_bounds.rs"
+        ],
+        [
+          "tests",
+          "gpt_responses_tool_resilience.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v64_context_reasoning.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3531,6 +3695,7 @@
     "headless-agent-bridge-v1",
     "herdr-adaptive-tui",
     "lazy-slab-turnview-wire",
+    "long-reasoning-context-accuracy",
     "multihunk-edit-compaction-resilience",
     "occam-pruned-platform",
     "pi-core-parity",
@@ -3610,6 +3775,9 @@
     "zpm#ZPM-016",
     "zpm#ZPM-017",
     "zpp#ZPP-020",
-    "zpm#ZPM-018"
+    "zpm#ZPM-018",
+    "zpm#ZPM-019",
+    "zpp#ZPP-021",
+    "zpm#ZPM-020"
   ]
 }
