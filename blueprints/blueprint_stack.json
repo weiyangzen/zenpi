@@ -24,7 +24,9 @@
     "L14",
     "L15",
     "L16",
-    "L17"
+    "L17",
+    "L18",
+    "L19"
   ],
   "blueprints": [
     {
@@ -86,7 +88,8 @@
     "deepseek-stream-resilience",
     "gpt-responses-tool-resilience",
     "multihunk-edit-compaction-resilience",
-    "long-reasoning-context-accuracy"
+    "long-reasoning-context-accuracy",
+    "stream-transient-retry-resilience"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

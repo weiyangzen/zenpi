@@ -301,6 +301,31 @@ flowchart TD
   - capability: [long-reasoning-context-accuracy]
   - canon: [C-ZPI-V64-CONTEXT-REASONING-SPEC]
 
+- [x] [ZPM-021] Freeze v6.5 Transient Responses Stream Retry Resilience Canon (`blueprints/ZENPI_V6_5_STREAM_RETRY_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v65_canon.sh`): freeze exact contracts for GitHub Issue `#28` (classify transient Responses SSE `response.failed` / `error` payloads such as `"request blocked"`, `"stream disconnected"`, `"concurrency limit exceeded"`, `"bad gateway"`, `"gateway timeout"`, `"too many requests"`, `"model_unavailable"`, `"no available accounts"` as retryable `BackendError::StreamTransient` with a bounded `1_000ms` backoff floor on edge/quota markers while keeping permanent `invalid_request_error`/`invalid_prompt` and post-delta errors strictly fail-closed), set `harbor_storage=local`, extend `blueprint_stack.json` with `L18`/`L19` and `stream-transient-retry-resilience`, and validate via `verify/gates/gate_zpm_v65_canon.sh`
+  - layer: L18
+  - learn_shard: false
+  - depends_on: [ZPM-020]
+  - owned_paths: blueprints/ZENPI_V6_5_STREAM_RETRY_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v65_canon.sh
+  - oracle: verify/gates/gate_zpm_v65_canon.sh
+  - tier: T0
+  - budget: loc<400
+  - est_loc: 140
+  - estimate_basis: ZENPI_V6_5_STREAM_RETRY_SPEC.md (~55) + blueprint_stack.json (~10) + gate_zpm_v65_canon.sh (~35) + blueprint entries (~40)
+  - canon: [C-ZPI-V65-STREAM-RETRY-SPEC]
+
+- [x] [ZPM-022] Finalize v6.5 Transient Stream Retry Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v65_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v65_stream_retry.sh` (`tests/responses_stream_transient_retry.rs`, `tests/long_reasoning_context_bounds.rs`, `tests/pi_kernel_parity.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `0` `.harbor/` tracked in git), and pass `gate_zpm_v65_canon.sh`, `gate_zpm_v64_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L19
+  - teardown: true
+  - depends_on: [ZPM-020, ZPM-021, zpp#ZPP-022]
+  - owned_paths: verify/gates/gate_zpm_v65_closure.sh
+  - oracle: verify/gates/gate_zpm_v65_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 90
+  - estimate_basis: verify/gates/gate_zpm_v65_closure.sh (~55)
+  - capability: [stream-transient-retry-resilience]
+  - canon: [C-ZPI-V65-STREAM-RETRY-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
@@ -320,3 +345,4 @@ flowchart TD
 - DECIDE responses_function_tools_emit_strict_false=true because OpenAI Responses API defaults `tools[].strict` to `true` (unlike Chat Completions), causing GPT-6.2 constrained decoding to populate every mutually exclusive optional parameter of `edit_file` (`old`/`new` + `edits`) and deadlock 100% of edit turns; emitting `"strict": false` matches `pi-mono` and restores optional-parameter tool schemas across all builtins.
 - DECIDE multihunk_edit_disk_budget_and_nonfatal_optional_autocompact=true because `edit_file`'s documented multi-hunk `edits: [{old, new}]` shape lacked a top-level `new` string and aborted governed headless turns on both GPT-6.2 and DeepSeek (`#26`), while optional `!required` early threshold auto-compaction aborted active reasoning turns when summary generation truncated even though the uncompacted context still fit; summing `edits[].new` bytes in `workspace_write_budget_bytes()` (with recoverable `InvalidArguments` for malformed built-in write args) and gracefully falling back to `unchanged` only for optional active-turn auto-compaction preserves 100% of disk governance and manual/required compaction fail-closed invariants.
 - DECIDE model_window_default_and_ciphertext_free_token_estimation=true because `Agent::new()` defaulted to `128_000` max tokens (clamping `272K` GPT-6.2 and `200K`/`1M` models), `estimate_single_turn_bytes()` counted base64 `encrypted_content` and duplicate `TurnRole::Tool` `model_text`+audit metadata at `4.7x` real token usage (rejecting compaction at `26K` real tokens), and `MAX_RESPONSES_REASONING_ITEMS = 32` aborted deep `max`-effort GPT-6.2 turns (`#27`); tracking `context_budget_explicit`, excluding opaque ciphertext/local bookkeeping from byte estimates, and raising Responses reasoning bounds to `256` items / `768 KiB` with graceful omission of oversized fresh replay blobs preserves 100% of fail-closed replay validation and explicit-budget contracts.
+- DECIDE classify_transient_responses_request_blocked_as_stream_transient=true because OpenAI Responses SSE intermittently emits `response.created` followed immediately by `response.failed` (`invalid_request_error: Request blocked.`) with zero visible deltas emitted (`10/39 = 25.6%` fatal aborts in `zenpi v6.4` vs `0` fatal aborts across `44` identical hits in Codex CLI, which retries `1/5..5/5` and recovers on retry 1); classifying verified transient SSE disconnect/edge-block/account-slot markers as `BackendError::StreamTransient` with a bounded `1_000ms` backoff floor recovers transparently while keeping permanent `invalid_request_error`/`invalid_prompt` and post-delta errors strictly fail-closed (`#28`).

@@ -277,6 +277,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [long-reasoning-context-accuracy, pi-gpt-responses-parity]
   - canon: [C-ZPI-V64-CONTEXT-REASONING-SPEC]
 
+- [x] [ZPP-022] Classify Transient Responses SSE `Request blocked.` & Gateway Stream Errors as Retryable `StreamTransient` for Issue `#28` (`src/backend.rs`, `tests/responses_stream_transient_retry.rs`, `verify/gates/gate_zpp_v65_stream_retry.sh`): expand `is_stream_transient_text()` in `src/backend.rs` to recognize `"request blocked"`, `"stream disconnected"`, `"connection reset"`, `"bad gateway"`, `"gateway timeout"`, `"too many requests"`, `"concurrency limit exceeded"`, `"timeout waiting for account"`, `"model_unavailable"`, and `"no available accounts"`; add `stream_transient_retry_after_ms()` (`1_000ms` floor on edge-block / quota / concurrency markers, `None` on general transient markers) wired into `BackendError::provider_error()`; preserve fail-closed non-retry behavior for permanent `invalid_request_error`/`invalid_prompt` and post-delta stream failures (`emitted == true`); lock end-to-end mock-HTTP retry & multi-turn Agent recovery in `tests/responses_stream_transient_retry.rs`
+  - layer: L18
+  - depends_on: [zpm#ZPM-021, ZPP-021]
+  - owned_paths: src/backend.rs, tests/responses_stream_transient_retry.rs, verify/gates/gate_zpp_v65_stream_retry.sh
+  - oracle: verify/gates/gate_zpp_v65_stream_retry.sh
+  - tier: T2
+  - budget: loc<500
+  - est_loc: 280
+  - estimate_basis: src/backend.rs (~40) + tests/responses_stream_transient_retry.rs (~220) + gate_zpp_v65_stream_retry.sh (~20)
+  - capability: [stream-transient-retry-resilience, pi-gpt-responses-parity]
+  - canon: [C-ZPI-V65-STREAM-RETRY-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

@@ -934,9 +934,9 @@ pub(crate) fn is_context_overflow_text(text: &str) -> bool {
 }
 
 /// Transient provider-stream error markers that may be retried when zero
-/// visible deltas or tool calls have been emitted (`OC-007`).
+/// visible deltas or tool calls have been emitted (`OC-007`, Issue `#28`).
 pub(crate) fn is_stream_transient_text(text: &str) -> bool {
-    const MARKERS: [&str; 9] = [
+    const MARKERS: [&str; 19] = [
         "overloaded_error",
         "overloaded",
         "server_error",
@@ -946,9 +946,40 @@ pub(crate) fn is_stream_transient_text(text: &str) -> bool {
         "temporarily unavailable",
         "internal_error",
         "529",
+        "request blocked",
+        "stream disconnected",
+        "connection reset",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "concurrency limit exceeded",
+        "timeout waiting for account",
+        "model_unavailable",
+        "no available accounts",
     ];
     let lower = text.to_ascii_lowercase();
     MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// Minimum retry backoff floor for edge-block, rate-limit, concurrency, and
+/// account-availability SSE errors so retries do not hammer an unsettled
+/// upstream node at `100ms`.
+pub(crate) fn stream_transient_retry_after_ms(text: &str) -> Option<u64> {
+    const DELAYED_MARKERS: [&str; 8] = [
+        "request blocked",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "too many requests",
+        "concurrency limit exceeded",
+        "timeout waiting for account",
+        "model_unavailable",
+        "no available accounts",
+    ];
+    let lower = text.to_ascii_lowercase();
+    DELAYED_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        .then_some(1_000)
 }
 
 /// Parse ChatGPT / Codex `usage_limit_reached` or `usage_not_included` JSON
@@ -1036,8 +1067,8 @@ impl BackendError {
             Self::ContextOverflow { message: text }
         } else if is_stream_transient_text(&text) {
             Self::StreamTransient {
+                retry_after_ms: stream_transient_retry_after_ms(&text),
                 message: format!("{wire} provider error: {text}"),
-                retry_after_ms: None,
             }
         } else {
             Self::InvalidResponse(format!("{wire} provider error: {text}"))

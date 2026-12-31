@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "120cbc9aa0520c1ece101189acb8ed8ea728eb803dba07953463650d2024cdcd"
+      "sha256": "5fa73c1b2431b46996d4cfc4fd9f5462413b6529c4cecc1954b6dbb059c623bc"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "57c36971263eee029be7142797ab1cece802a00933e4cadca4f0114fb815235f"
+      "sha256": "5b2221ca516edba3cbc5a06307c2c1a42fd733e9cde2af32774817c0cb1889ea"
     },
     {
       "blueprint_id": "zpt",
@@ -287,6 +287,26 @@
       "from": "zpm#ZPM-019",
       "kind": "cross",
       "to": "zpp#ZPP-021"
+    },
+    {
+      "from": "zpm#ZPM-020",
+      "kind": "local",
+      "to": "zpm#ZPM-021"
+    },
+    {
+      "from": "zpm#ZPM-020",
+      "kind": "local",
+      "to": "zpm#ZPM-022"
+    },
+    {
+      "from": "zpm#ZPM-021",
+      "kind": "local",
+      "to": "zpm#ZPM-022"
+    },
+    {
+      "from": "zpm#ZPM-021",
+      "kind": "cross",
+      "to": "zpp#ZPP-022"
     },
     {
       "from": "zpo#ZPO-001",
@@ -674,6 +694,16 @@
       "to": "zpm#ZPM-020"
     },
     {
+      "from": "zpp#ZPP-021",
+      "kind": "local",
+      "to": "zpp#ZPP-022"
+    },
+    {
+      "from": "zpp#ZPP-022",
+      "kind": "cross",
+      "to": "zpm#ZPM-022"
+    },
+    {
       "from": "zpt#ZPT-001",
       "kind": "local",
       "to": "zpt#ZPT-002"
@@ -802,7 +832,9 @@
     "L14",
     "L15",
     "L16",
-    "L17"
+    "L17",
+    "L18",
+    "L19"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1492,6 +1524,58 @@
           "verify",
           "gates",
           "gate_zpm_v64_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 140,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-021",
+      "layer": "L18",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_5_STREAM_RETRY_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v65_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "stream-transient-retry-resilience"
+      ],
+      "est_loc": 90,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-022",
+      "layer": "L19",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v65_closure.sh"
         ]
       ],
       "role": "master",
@@ -2950,6 +3034,38 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 500,
+      "capabilities": [
+        "stream-transient-retry-resilience",
+        "pi-gpt-responses-parity"
+      ],
+      "est_loc": 280,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-022",
+      "layer": "L18",
+      "owned_paths": [
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "tests",
+          "responses_stream_transient_retry.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v65_stream_retry.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3704,6 +3820,7 @@
     "raisin-slab-ffi-bridge",
     "solo-minimal-tui",
     "ssh-profile-remote-btw",
+    "stream-transient-retry-resilience",
     "subagent-session-bus",
     "synergy-bento-tokens",
     "tab-page-layered-profiles",
@@ -3778,6 +3895,9 @@
     "zpm#ZPM-018",
     "zpm#ZPM-019",
     "zpp#ZPP-021",
-    "zpm#ZPM-020"
+    "zpm#ZPM-020",
+    "zpm#ZPM-021",
+    "zpp#ZPP-022",
+    "zpm#ZPM-022"
   ]
 }
