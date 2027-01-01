@@ -534,23 +534,27 @@ fn failed_growth_rolls_back_staged_claims_and_preserves_original_live_capacity()
     );
     assert_eq!(pool.worker_handles(project).len(), 1);
     drop(guard);
+    #[cfg(unix)]
     let alias = root.join(format!(".zenpi/workers/{key}.lease"));
-    let outside = root.join("outside-lease");
-    std::fs::write(&outside, b"preserve").unwrap();
-    std::os::unix::fs::symlink(&outside, &alias).unwrap();
-    assert!(
-        runner
-            .grow_reserved(&mut pool, &device, "quota-intent", &digest)
-            .is_err()
-    );
-    assert_eq!(runner.quota(), 1);
-    assert_eq!(runner.applied_concurrency(), 1);
-    assert_eq!(
-        pool.worker_handles(project).len(),
-        1,
-        "partial growth must not publish owners"
-    );
-    assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+    #[cfg(unix)]
+    {
+        let outside = root.join("outside-lease");
+        std::fs::write(&outside, b"preserve").unwrap();
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        assert!(
+            runner
+                .grow_reserved(&mut pool, &device, "quota-intent", &digest)
+                .is_err()
+        );
+        assert_eq!(runner.quota(), 1);
+        assert_eq!(runner.applied_concurrency(), 1);
+        assert_eq!(
+            pool.worker_handles(project).len(),
+            1,
+            "partial growth must not publish owners"
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+    }
     runner.try_submit(7).unwrap();
     loop {
         if let RuntimeEvent::Completed { outcome, .. } =
@@ -560,6 +564,7 @@ fn failed_growth_rolls_back_staged_claims_and_preserves_original_live_capacity()
             break;
         }
     }
+    #[cfg(unix)]
     std::fs::remove_file(alias).unwrap();
     runner
         .grow_reserved(&mut pool, &device, "quota-intent", &digest)

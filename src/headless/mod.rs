@@ -18,9 +18,13 @@ use crate::{
 
 mod async_loop;
 mod dispatch;
+mod dispatch_host;
 mod dispatch_slash;
 mod event_buffer;
+pub mod host_bridge;
 mod replay;
+pub mod session_router;
+pub mod slim;
 mod views;
 
 use async_loop::run_async_stdio;
@@ -94,12 +98,18 @@ pub struct HeadlessOptions {
     /// After stdin EOF, admitted requests may finish for this long before the
     /// runtime is shut down (which cancels them with a terminal response).
     pub eof_drain: Duration,
+    /// Wire event format (`Full` default or `Slim` zero-DOM deltas).
+    pub event_format: slim::EventFormat,
+    /// Pinned-active LRU capacity for single-process multi-session routing.
+    pub max_resident_sessions: usize,
 }
 
 impl Default for HeadlessOptions {
     fn default() -> Self {
         Self {
             eof_drain: DEFAULT_EOF_DRAIN,
+            event_format: slim::EventFormat::Full,
+            max_resident_sessions: session_router::DEFAULT_MAX_RESIDENT_SESSIONS,
         }
     }
 }

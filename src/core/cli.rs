@@ -75,6 +75,16 @@ pub struct CliOptions {
     pub json: bool,
     pub yes: bool,
     pub help: bool,
+    /// `--version` / `-V`: print version + target platform and exit 0 immediately.
+    pub version: bool,
+    /// `--auto-resume`: reopen latest workspace session if present, else create fresh.
+    pub auto_resume: bool,
+    /// `--slim-events`: zero-DOM minimal streaming delta envelopes in headless mode.
+    pub slim_events: bool,
+    /// `--no-usage-ledger`: disable built-in Pi-v3 usage-only ledger.
+    pub no_usage_ledger: bool,
+    /// `--max-resident-sessions N`: pinned-active LRU cap for multi-session headless mode.
+    pub max_resident_sessions: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +148,11 @@ impl Default for CliOptions {
             json: false,
             yes: false,
             help: false,
+            version: false,
+            auto_resume: false,
+            slim_events: false,
+            no_usage_ledger: false,
+            max_resident_sessions: None,
         }
     }
 }
@@ -517,6 +532,50 @@ where
             });
         match flag {
             "--help" | "-h" => options.help = true,
+            "--version" | "-V" => {
+                if inline.is_some() {
+                    return Err(ZenpiError::arguments("--version does not take a value"));
+                }
+                options.version = true;
+            }
+            "--auto-resume" => {
+                if inline.is_some() {
+                    return Err(ZenpiError::arguments("--auto-resume does not take a value"));
+                }
+                options.auto_resume = true;
+                options.continue_last = true;
+            }
+            "--slim-events" => {
+                if inline.is_some() {
+                    return Err(ZenpiError::arguments("--slim-events does not take a value"));
+                }
+                options.slim_events = true;
+            }
+            "--no-usage-ledger" => {
+                if inline.is_some() {
+                    return Err(ZenpiError::arguments(
+                        "--no-usage-ledger does not take a value",
+                    ));
+                }
+                options.no_usage_ledger = true;
+            }
+            "--max-resident-sessions" => {
+                let value = inline
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .ok_or_else(|| {
+                        ZenpiError::arguments("--max-resident-sessions requires an integer 1..=128")
+                    })?;
+                let n = value.trim().parse::<usize>().map_err(|_| {
+                    ZenpiError::arguments("--max-resident-sessions must be an integer")
+                })?;
+                if !(1..=128).contains(&n) {
+                    return Err(ZenpiError::arguments(
+                        "--max-resident-sessions must be between 1 and 128",
+                    ));
+                }
+                options.max_resident_sessions = Some(n);
+            }
             "--headless" => {
                 if inline.is_some() {
                     return Err(ZenpiError::arguments("--headless does not take a value"));
@@ -701,6 +760,15 @@ pub fn run() -> Result<(), ZenpiError> {
         print_help();
         return Ok(());
     }
+    if options.version {
+        println!(
+            "zenpi {} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        return Ok(());
+    }
     if let Some(command) = options.command {
         return match command {
             CliCommand::ConfigImportCodex | CliCommand::PairImportCodex => {
@@ -791,9 +859,51 @@ pub fn run() -> Result<(), ZenpiError> {
                 let report =
                     crate::config::status_for_profile(&paths, options.command_value.as_deref())?;
                 if options.json {
+                    let mut val = serde_json::to_value(&report)
+                        .map_err(|error| ZenpiError::Message(error.to_string()))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "version".into(),
+                            serde_json::json!(env!("CARGO_PKG_VERSION")),
+                        );
+                        obj.insert("platform".into(), crate::win32::platform_descriptor());
+                        obj.insert(
+                            "protocol_version".into(),
+                            serde_json::json!(crate::protocol::PROTOCOL_VERSION),
+                        );
+                        obj.insert(
+                            "supported_protocol_versions".into(),
+                            serde_json::json!([
+                                crate::protocol::LEGACY_PROTOCOL_VERSION,
+                                crate::protocol::PROTOCOL_VERSION
+                            ]),
+                        );
+                        obj.insert(
+                            "capabilities".into(),
+                            serde_json::json!({
+                                "dynamic_configure": true,
+                                "hydrate_history": true,
+                                "worm_fork_rewind": true,
+                                "rich_telemetry": true,
+                                "host_tool_bridge": true,
+                                "runtime_permission_mode": true,
+                                "host_tool_hooks": true,
+                                "host_staged_attachments": true,
+                                "unified_reasoning_events": true,
+                                "subagent_lifecycle": true,
+                                "background_tasks": true,
+                                "explicit_compact": true,
+                                "slim_events": true,
+                                "multi_session_router": true,
+                                "usage_ledger_pi_v3": true,
+                                "raisin_usage_native": crate::slab::usage_ffi::is_native_ffi_active(),
+                                "windows_native": true,
+                            }),
+                        );
+                    }
                     println!(
                         "{}",
-                        serde_json::to_string(&report)
+                        serde_json::to_string(&val)
                             .map_err(|error| ZenpiError::Message(error.to_string()))?
                     );
                 } else {
@@ -1177,13 +1287,19 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
     let mut agent = Agent::new(session, backend);
     // `[compaction]` from the user/project config; pi defaults otherwise.
     let cwd = env::current_dir()?;
-    if let Some(settings) = crate::config::ConfigPaths::discover()
+    let workspace_cfg = crate::config::ConfigPaths::discover()
         .and_then(|paths| crate::config::load_workspace_config(&paths, Some(&cwd)))
-        .ok()
-        .and_then(|config| config.compaction)
-    {
+        .ok();
+    if let Some(settings) = workspace_cfg.as_ref().and_then(|config| config.compaction) {
         agent.set_compaction_settings(settings);
     }
+    let usage_cfg = workspace_cfg
+        .as_ref()
+        .and_then(|config| config.usage_ledger.as_deref());
+    agent.set_usage_ledger(crate::usage_ledger::UsageLedger::from_env_and_config(
+        usage_cfg,
+        options.no_usage_ledger,
+    ));
     agent.project_overrides = crate::config::ConfigOverrides {
         profile: options.profile.clone(),
         backend: options.backend_explicit.then(|| options.backend.clone()),
@@ -1252,6 +1368,12 @@ fn run_host(options: CliOptions) -> Result<(), ZenpiError> {
                 crate::headless::HeadlessOptions::from_env().map_err(ZenpiError::arguments)?;
             if let Some(seconds) = options.eof_drain_secs {
                 headless.eof_drain = Duration::from_secs(seconds);
+            }
+            if options.slim_events {
+                headless.event_format = crate::headless::slim::EventFormat::Slim;
+            }
+            if let Some(cap) = options.max_resident_sessions {
+                headless.max_resident_sessions = cap;
             }
             // ZE-242: SIGTERM is observed by the host loop as `shutdown`.
             crate::headless::install_termination_handler()?;

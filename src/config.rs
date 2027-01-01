@@ -138,6 +138,7 @@ impl ProviderProfile {
             default_profile: None,
             profiles: BTreeMap::new(),
             compaction: None,
+            usage_ledger: None,
         }
     }
 
@@ -308,6 +309,9 @@ pub struct ConfigFile {
     /// `[compaction]` table (pi `CompactionSettings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionSettings>,
+    /// Pi-v3 usage-only ledger mode (`"pi_v3"` default, or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ledger: Option<String>,
 }
 
 /// Automatic context compaction (pi). It runs when the latest real usage plus
@@ -341,6 +345,13 @@ impl ConfigFile {
         {
             return Err(ConfigError::Invalid(
                 "default_mode must be `tui` or `solo`".into(),
+            ));
+        }
+        if let Some(ledger) = self.usage_ledger.as_deref()
+            && crate::usage_ledger::UsageLedgerMode::parse(ledger).is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "usage_ledger must be `pi_v3` or `off`".into(),
             ));
         }
         validate_optional("default_profile", self.default_profile.as_deref(), 128)?;
@@ -1430,6 +1441,7 @@ fn import_codex_from_root(codex_root: impl AsRef<Path>) -> Result<CodexImport, C
         supports_websockets,
         model_overrides: Vec::new(),
         compaction: None,
+        usage_ledger: None,
     };
     config.validate()?;
     let api_key = match fs::read_to_string(&source_auth) {

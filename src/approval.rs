@@ -256,7 +256,7 @@ pub struct ApprovalResponse {
     pub remember: bool,
     /// Optional operator feedback for a deny (ZS1-182). The model receives it
     /// as the denial reason so it can correct course instead of retrying.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "reason", skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
@@ -740,9 +740,17 @@ impl ApprovalCoordinator {
     }
 
     pub fn cancel_all(&self) {
+        let _ = self.cancel_all_with_ids();
+    }
+
+    /// Cancel all pending approval requests and return their request IDs so
+    /// headless hosts can emit explicit `approval_cancelled` notices (`P1-6`).
+    pub fn cancel_all_with_ids(&self) -> Vec<String> {
         let (lock, wake) = &*self.inner;
+        let mut cancelled_ids = Vec::new();
         if let Ok(mut state) = lock.lock() {
             for request_id in state.pending.keys().cloned().collect::<Vec<_>>() {
+                cancelled_ids.push(request_id.clone());
                 if let Some(request) = state.pending.remove(&request_id) {
                     state.accepted.push(AcceptedApproval {
                         request,
@@ -769,6 +777,7 @@ impl ApprovalCoordinator {
             wake.notify_all();
             self.notify_session();
         }
+        cancelled_ids
     }
 
     /// Out-of-band host stop, including an already allowed running command.

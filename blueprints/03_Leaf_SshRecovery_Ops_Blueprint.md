@@ -34,7 +34,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
 
 - [x] [ZPO-002] Build SSH Disconnect Auto-Reconnect & Deterministic Scene Recovery (`src/ssh/{reconnect.rs,recovery.rs}`, `tests/ssh_disconnect_recovery.rs`): detect silent network drops & half-open TCP sockets via bounded keepalive probes; execute non-blocking exponential backoff (`1s -> 2s -> 4s -> 8s -> 15s`, capped, jittered) + instant 1-key Retry / Cancel without freezing local panes or the TUI event loop; on reconnect (or local `zenpi` crash/restart), reattach remote durable PTY sessions (replaying bounded `512 KiB` ring tail) and resume remote headless `zenpi` JSONL streams from `last_sequence` while restoring L1/L2 workspaces, active CWD, and `BentoLayoutSpec` mode with zero duplicate tool calls; prove via automated fault-injection suite (`tests/ssh_disconnect_recovery.rs`: simulated link drop, mid-stream agent turn drop, MITM key swap rejection on reconnect, and SIGKILL local restart)
   - layer: L3
-  - depends_on: [ZPO-001, zpp#ZPP-004]
+  - depends_on: [ZPO-001]
   - owned_paths: src/ssh/reconnect.rs, src/ssh/recovery.rs, tests/ssh_disconnect_recovery.rs, verify/gates/gate_zpo_recovery.sh
   - oracle: verify/gates/gate_zpo_recovery.sh
   - tier: T2
@@ -46,7 +46,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
 
 - [x] [ZPO-003] Upgrade Remote Fleet & Folder Source (`src/ssh/fleet.rs`, `src/cluster.rs`, `src/folder_source.rs`): replace `src/folder_source.rs`'s (`238` LOC) one-shot `ssh ls` and `src/cluster.rs`'s (`1,028` LOC) brittle `kill -0` polling with `src/ssh` persistent sessions & recovery hooks; publish remote host connection status, RTT, reconnect attempts, and remote headless worker edges directly into `zpp#ZPP-002` `AgentGraphSnapshot` v1; add read-only `~/.ssh/config` + `zenterm`-compatible host profile discovery so remote projects open identically across `zenterm` and `zenpi`
   - layer: L3
-  - depends_on: [ZPO-002, zpp#ZPP-002]
+  - depends_on: [ZPO-002]
   - owned_paths: src/ssh/fleet.rs, src/cluster.rs, src/folder_source.rs, verify/gates/gate_zpo_fleet.sh
   - oracle: verify/gates/gate_zpo_fleet.sh
   - tier: T1
@@ -59,7 +59,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
 - [x] [ZPO-004] Retire LAN ARP/Cluster Bloat & Close P0 SSH Live Recovery Defects (`teardown`, `src/cluster.rs`, `src/net_probe.rs`, `src/folder_source.rs`, `src/ssh/`, `tests/ssh_disconnect_recovery.rs`): hard-delete `src/net_probe.rs` (`1,047` LOC), `src/cluster.rs` (`1,516` LOC), `tests/net_probe.rs`, and `tests/cluster.rs` so `src/ssh/fleet.rs` is the sole explicit remote fleet owner; fix `src/ssh/transport.rs` to drop non-existent `--from-sequence` CLI arg and send JSONL `{"type":"resume","from_sequence":N}` over the established headless stream plus unify `ProxyJump` host-key verification; fix `src/ssh/recovery.rs` `SeenSequenceTracker` to enforce strict contiguous advancement (`seq == last + 1` apply; `seq > last + 1` explicit gap recovery without skipping events or re-running tools); isolate per-host reconnect work in `src/ssh/reconnect.rs` so one stalled target never blocks other hosts; keep infrastructural host membership edges separate from visual agent DAG clusters in `src/ssh/fleet.rs` and route `src/folder_source.rs` cleanly through `src/ssh/transport.rs`
   - layer: L3
   - teardown: true
-  - depends_on: [zpm#ZPM-004, ZPO-003, zpp#ZPP-005, zpp#ZPP-007]
+  - depends_on: [zpp#ZPP-007]
   - owned_paths: src/cluster.rs, src/net_probe.rs, src/folder_source.rs, src/ssh/, tests/ssh_disconnect_recovery.rs, tests/cluster.rs, tests/net_probe.rs, verify/gates/gate_zpo_v4_ssh_recovery.sh
   - oracle: verify/gates/gate_zpo_v4_ssh_recovery.sh
   - tier: T2
@@ -72,7 +72,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
 - [x] [ZPO-005] Slim `src/ssh/` Dead Wrappers & Relocate Inline Tests While Preserving 100% SSH Recovery & Interop (`teardown`): prune uncalled builders and duplicated helper wrappers across `src/ssh/{fleet,reconnect,transport,mod}.rs` (`7,440 -> <= 5,200` LOC, every file `<= 1,500` prod LOC) and relocate large inline test blocks to `tests/ssh_unit_relocated.rs`; preserve 100% of `known_hosts` TOFU/MITM verification (`ring::hmac`), `~/.ssh/config` + `ProxyJump`, `ReconnectPolicy`, `SceneRestorer`, `SeenSequenceTracker`, `RemoteFleet`, `tests/ssh_disconnect_recovery.rs`, and `tests/synergy_interop.rs` with zero sibling-leaf string tokens
   - layer: L3
   - teardown: true
-  - depends_on: [zpm#ZPM-009, zpp#ZPP-009, ZPO-004]
+  - depends_on: [zpp#ZPP-009]
   - owned_paths: src/ssh/, tests/ssh_unit_relocated.rs, verify/gates/gate_zpo_v5_ssh_slim.sh
   - oracle: verify/gates/gate_zpo_v5_ssh_slim.sh
   - tier: T2
@@ -84,7 +84,7 @@ Close `zenpi`'s biggest operational blind spot compared to `zenterm` — today `
 
 - [x] [ZPO-006] SSH Workspace L1/L2 Profile Reconnect Non-Escalation Guard & Remote Headless LF-JSONL `/btw` Routing (`src/ssh/{recovery,transport}.rs`, `tests/ssh_v6_profile_btw.rs`): preserve resolved L1/L2 `ApprovalMode` and `tools_policy` inside `SessionRecoverySnapshot` across SSH disconnect/reconnect cycles in `src/ssh/recovery.rs` (fail-closed: never silently relax a `ReadOnly` page back to `WorkspaceWrite` on reconnect, zero plaintext secrets or literal env values sent across recovery checkpoints); route `/btw <question>` on remote `ssh://` workspaces over the existing LF-JSONL headless transport in `src/ssh/transport.rs` with zero local `mmap` attempts on remote paths and instant cancel propagation; lock end-to-end fault-injection coverage in `tests/ssh_v6_profile_btw.rs`
   - layer: L8
-  - depends_on: [zpm#ZPM-001, zpp#ZPP-001, ZPO-005, zpp#ZPP-014, zpp#ZPP-017]
+  - depends_on: [zpm#ZPM-001, zpp#ZPP-001, zpp#ZPP-017]
   - owned_paths: src/ssh/recovery.rs, src/ssh/transport.rs, tests/ssh_v6_profile_btw.rs, verify/gates/gate_zpo_v6_ssh_btw.sh
   - oracle: verify/gates/gate_zpo_v6_ssh_btw.sh
   - tier: T2

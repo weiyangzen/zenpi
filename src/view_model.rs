@@ -826,6 +826,97 @@ impl ViewEvent {
                     message: message.clone(),
                 },
             ),
+            AgentEvent::ReasoningStart {
+                turn_id,
+                block_index,
+            } => Self::with_context(
+                sequence,
+                request_id,
+                Some(turn_id.clone()),
+                None,
+                ViewEventKind::Warning {
+                    message: format!("reasoning_start:{block_index}"),
+                },
+            ),
+            AgentEvent::ReasoningDone {
+                turn_id,
+                block_index,
+                ..
+            } => Self::with_context(
+                sequence,
+                request_id,
+                Some(turn_id.clone()),
+                None,
+                ViewEventKind::Warning {
+                    message: format!("reasoning_done:{block_index}"),
+                },
+            ),
+            AgentEvent::ModelUsage { telemetry } => Self::with_context(
+                sequence,
+                request_id,
+                Some(telemetry.turn_id.clone()),
+                None,
+                ViewEventKind::Warning {
+                    message: format!("model_usage:{}", telemetry.model_id),
+                },
+            ),
+            AgentEvent::ToolUsage { telemetry } => Self::with_context(
+                sequence,
+                request_id,
+                Some(telemetry.turn_id.clone()),
+                None,
+                ViewEventKind::Warning {
+                    message: format!("tool_usage:{}", telemetry.tool),
+                },
+            ),
+            AgentEvent::CompactionStarted {
+                trigger,
+                before_tokens,
+            } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("compaction_started:{trigger}:{before_tokens}"),
+                },
+            ),
+            AgentEvent::CompactionCompleted {
+                trigger,
+                before_tokens,
+                after_tokens,
+                ..
+            } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!(
+                        "compaction_completed:{trigger}:{before_tokens}->{after_tokens}"
+                    ),
+                },
+            ),
+            AgentEvent::Subagent {
+                phase, agent_id, ..
+            } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("subagent:{phase}:{agent_id}"),
+                },
+            ),
+            AgentEvent::ApprovalCancelled { reason, .. } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("approval_cancelled:{reason}"),
+                },
+            ),
         }
     }
 

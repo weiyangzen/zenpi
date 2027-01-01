@@ -215,3 +215,40 @@ jobs:
             android/app/build/reports
             android/app/build/test-results
           if-no-files-found: warn
+
+  windows-smoke:
+    name: Windows native build, doctor, locking & usage smoke
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build zenpi on Windows
+        run: cargo build --locked --features dev-fixtures
+
+      - name: Verify --version and enriched config doctor --json
+        shell: pwsh
+        run: |
+          $ver = .\target\debug\zenpi.exe --version
+          Write-Host "Version: $ver"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $doctor = .\target\debug\zenpi.exe config doctor --json
+          $parsed = $doctor | ConvertFrom-Json
+          if (-not $parsed.capabilities.windows_native) {
+            Write-Error "capabilities.windows_native missing"
+            exit 1
+          }
+          if ($parsed.protocol_version -ne 2) {
+            Write-Error "unexpected protocol_version"
+            exit 1
+          }
+
+      - name: Run Windows native & usage ledger test suites
+        run: cargo test --locked --test win32_and_doctor --test usage_ledger_interop

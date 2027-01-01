@@ -212,9 +212,11 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
     let mut pool = ProjectOwnerPool::new(Arc::clone(&root_owner)).map_err(io::Error::other)?;
     pool.restore_checkpoint().map_err(io::Error::other)?;
     let mut shared = pool.active();
+    let mut host = super::dispatch_host::HostControlPlane::new(options.max_resident_sessions);
     let mut replay = {
         let mut agent = shared.lock().map_err(|_| event_mailbox_headless_error())?;
-        let replay = match ReplayState::open(agent.session()) {
+        host.attach_to_agent(&mut agent, &shared);
+        let mut replay = match ReplayState::open(agent.session()) {
             Ok(replay) => replay,
             Err(HeadlessError::Session(crate::session::SessionError::Locked)) => {
                 // Tell the client why the transport ends before any request
@@ -229,6 +231,7 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
             }
             Err(error) => return Err(error),
         };
+        replay.event_format = options.event_format;
         let workspace = fs::canonicalize(&agent.session().header().cwd)?;
         agent.register_live_owner(
             replay.owner_epoch,
@@ -517,6 +520,7 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                 approval = coordinator.clone();
             }
             drain_input_responses(&mut pending_inputs, &mut output, &mut replay)?;
+            host.drain_outbound(&mut output, &mut event_sequence, &mut replay)?;
             drain_provider_events(&mut jobs, &mut output, &mut event_sequence, &mut replay)?;
             for (id, (_, coordinator)) in &access {
                 if let Some(context) = pool.context(id) {
@@ -536,12 +540,35 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
             // core turns the denial into a durable tool result and may still
             // let the provider return a useful final explanation.
             if stopping {
+                host.shutdown_all(if explicit_shutdown { "shutdown" } else { "eof" });
                 for (_, coordinator) in access.values() {
                     if let Some(coordinator) = coordinator {
-                        if explicit_shutdown {
+                        let cancelled_ids = if explicit_shutdown {
+                            let ids = coordinator.cancel_all_with_ids();
                             coordinator.emergency_cancel();
+                            ids
                         } else {
-                            coordinator.cancel_all();
+                            coordinator.cancel_all_with_ids()
+                        };
+                        if !cancelled_ids.is_empty() {
+                            let ev = crate::core::AgentEvent::ApprovalCancelled {
+                                request_ids: cancelled_ids,
+                                reason: if explicit_shutdown {
+                                    "shutdown".into()
+                                } else {
+                                    "eof".into()
+                                },
+                            };
+                            let current = event_sequence;
+                            event_sequence = event_sequence.saturating_add(1);
+                            if let Ok(val) = serde_json::to_value(&ev) {
+                                let env =
+                                    crate::protocol::StdioEvent::new(current, None, None, val);
+                                if let Ok(line) = crate::protocol::encode_line(&env) {
+                                    let _ = output.write_all(line.as_bytes());
+                                    let _ = output.flush();
+                                }
+                            }
                         }
                     }
                 }
@@ -661,6 +688,7 @@ pub(super) fn run_async_stdio<R: io::Read + Send + 'static, W: Write>(
                         &mut request_to_job,
                         &mut pending_steers,
                         &mut pending_shutdown,
+                        &mut host,
                         &mut output,
                         &mut event_sequence,
                         &mut replay,

@@ -60,6 +60,9 @@ flowchart TD
 | C-RAISIN-ZENPI-SUB-SPEC | `../raisin/docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md` | zenpi-branch-r3-arm64 | V | ZPM-011, ZPM-012, ZPP-015, ZPP-017 |
 | C-ZPI-V61-DEEPSEEK-SPEC | `blueprints/ZENPI_V6_1_DEEPSEEK_RESILIENCE_SPEC.md` | 2026-12-31 | V | ZPM-013, ZPP-018, ZPM-014 |
 | C-ZPI-V62-GPT-RESPONSES-SPEC | `blueprints/ZENPI_V6_2_GPT_RESPONSES_PARITY_SPEC.md` | 2026-12-31 | V | ZPM-015, ZPP-019, ZPM-016 |
+| C-ZPI-V67-HEADLESS-USAGE-SPEC | `blueprints/ZENPI_V6_7_HEADLESS_USAGE_SPEC.md` | 2027-01-01 | V | ZPM-025, ZPP-024..031, ZPM-026 |
+| C-V67-CARBON-GRILL | `Docs/learn/v67-carbon-grill/V67_CARBON_GRILL_RECEIPT.md` | 2027-01-01 | V | ZPM-025, ZPP-024..031, ZPM-026 |
+| C-RAISIN-V14-USAGE-SPEC | `../raisin/docs/V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md` | 2027-01-01 | V | ZPM-025, ZPP-024, ZPM-026 |
 
 ## Checklist
 
@@ -75,7 +78,7 @@ flowchart TD
 
 - [x] [ZPM-002] Wire Synergy CLI/Runtime Entry Points & Bidirectional `zenterm` × `zenpi` Live Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): expose `zenpi layout export|import`, `zenpi dag snapshot [--json]`, and `zenpi ssh attach|recover` subcommands alongside `--mode headless`; verify round-trip golden compatibility for `BentoLayoutSpec` v1 (`Freeform` + 5 `Preset`s + `Dashboard`), `AgentGraphSnapshot` v1 (isolated Bento cards vs Sugiyama layered DAGs), and `HeadlessAgentBridge` v1 (`from_sequence` disconnect replay with zero duplicate tool invocations) against `../zenterm` schemas, plus `b3ehive` boundary check (`0` `src/tui <-> src/ssh` or `src/synergy -> leaf` references)
   - layer: L4
-  - depends_on: [ZPM-001, zpp#ZPP-001, zpp#ZPP-002, zpp#ZPP-003, zpp#ZPP-004, zpt#ZPT-004, zpo#ZPO-003]
+  - depends_on: [zpt#ZPT-004, zpo#ZPO-003]
   - owned_paths: src/main.rs, src/lib.rs, tests/synergy_interop.rs, verify/gates/gate_zpm_interop.sh
   - oracle: verify/gates/gate_zpm_interop.sh
   - tier: T2
@@ -109,7 +112,7 @@ flowchart TD
 
 - [x] [ZPM-005] Wire v4 Live CLI Subcommands (`layout`/`dag`/`ssh`), Clean `src/lib.rs` Exports & Full `HeadlessAgentBridge` Interop Gate (`src/main.rs`, `src/lib.rs`, `tests/synergy_interop.rs`): remove deleted module exports from `src/lib.rs`; upgrade `zenpi ssh attach|recover`, `zenpi layout import`, and `zenpi dag snapshot` in `src/main.rs` to resolve real `~/.ssh/config` hosts and support live execution alongside `--dry-run` JSON plans; expand `tests/synergy_interop.rs` to verify `HeadlessAgentBridge` v1 lifecycle, `BentoLayoutSpec` v1 round-trip with live capability filtering, 2,000-agent registry slicing, and zero boundary violations
   - layer: L4
-  - depends_on: [ZPM-002, ZPM-004, zpp#ZPP-007, zpo#ZPO-004, zpt#ZPT-009]
+  - depends_on: [zpo#ZPO-004, zpt#ZPT-009]
   - owned_paths: src/main.rs, src/lib.rs, tests/synergy_interop.rs, verify/gates/gate_zpm_v4_interop.sh
   - oracle: verify/gates/gate_zpm_v4_interop.sh
   - tier: T2
@@ -143,7 +146,7 @@ flowchart TD
 
 - [x] [ZPM-008] Finalize Linge 4-PR Occam Closure, README Sandbox/Trajectory Docs & Full Release Verification (`README.md`, `verify/gates/gate_zpm_v4_pr_closure.sh`): document atomic-write sibling temp files (`.<filename>.zenpi-<pid>-<counter>`) and `/trajectory` (`Alt-T`) KV-cache inspection in `README.md`; prove full `G-RUST` (fmt + clippy default & `--all-features`), `headless_wal_compaction`, `stage1_tool_output`, `tools`, `tui_trajectory`, `tui_approval_focus`, `tui_agents`, `tui_synergy_golden`, `pi_kernel_parity`, `ssh_disconnect_recovery`, `synergy_interop`, `--features remote`, real `G-LOAD(2000)` (`idle rss_mib_p99 <= 6.5 MiB`), and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L4
-  - depends_on: [ZPM-006, ZPM-007, zpp#ZPP-008, zpt#ZPT-010]
+  - depends_on: [ZPM-006, zpt#ZPT-010]
   - owned_paths: README.md, verify/gates/gate_zpm_v4_pr_closure.sh
   - oracle: verify/gates/gate_zpm_v4_pr_closure.sh
   - tier: T2
@@ -167,7 +170,7 @@ flowchart TD
 - [x] [ZPM-010] Finalize v5 CLI (`--solo` & `config.toml` `default_mode`), Delete Retired Modules, Slim Deps (`19 -> 17`) & Prove Full Perf/Memory/GPT/Anti-Slop Closure (`teardown`): drop 1-call `httpdate` and optionalize `rustls` under `remote` (+ `[dev-dependencies]`) in `Cargo.toml`/`Cargo.lock` while preserving `ring`/`getrandom`/`yaml_serde`, tightening `tools/bench_runtime.py` `normal_dependencies_max = 17` and updating `Docs/quality/runtime-budget-v2.md` with the 3-tier idle-vs-active memory, `32 MiB` mailbox, and `<= 12 MiB` `20 MiB`-multimodal peak-delta gates; hard-delete `src/folder_source.rs` (`485` LOC) and `src/directory_picker.rs` (`475` LOC) plus remove remaining `Zone`/`ZoneModels` across `src/view_model.rs`, `src/config.rs`, `src/core/`, `tests/config.rs`, and `tests/tui_directory_picker.rs`; wire `RunMode::Solo` (`--solo`, `--mode solo`) with fail-closed TTY check, `default_mode = "tui" | "solo"` config support, `ApprovalMode::ReadOnly` (preserving `ZPP-007` + `OC-002` child non-escalation), `BuiltinSelection { dag: true, session_mail: true }` + `default_dag_node = Some("main")`, and direct `crate::tui::solo::run_solo` dispatch; update `tests/mode_boundary.rs` (exact 3 modes) and `README.md` (documenting `--solo`, 3-tier memory/blob offload, and first-class `pi`-parity GPT/Codex usage); pass full closure gate (`G-RUST` default + `--all-features`, `tests/gpt_responses_parity.rs`, `tests/session_fast_open.rs`, `bench_runtime.py --near-cap` `<= 340 MiB` RSS, real `G-LOAD(2000)` `idle <= 5.50 MiB` & `after <= 7.00 MiB`, per-file prod LOC caps, `K0 = 0%`, zero-workbench imports in `src/tui/solo/`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`)
   - layer: L4
   - teardown: true
-  - depends_on: [ZPM-008, ZPM-009, zpp#ZPP-012, zpp#ZPP-013, zpo#ZPO-005, zpt#ZPT-013]
+  - depends_on: [ZPM-008, zpo#ZPO-005, zpt#ZPT-013]
   - owned_paths: Cargo.toml, Cargo.lock, tools/bench_runtime.py, Docs/quality/runtime-budget-v2.md, src/lib.rs, src/view_model.rs, src/config.rs, src/core/, src/folder_source.rs, src/directory_picker.rs, tests/config.rs, tests/tui_directory_picker.rs, tests/mode_boundary.rs, README.md, verify/gates/gate_zpm_v5_closure.sh
   - oracle: verify/gates/gate_zpm_v5_closure.sh
   - tier: T2
@@ -191,7 +194,7 @@ flowchart TD
 - [x] [ZPM-012] Wire v6 CLI (`zenpi profile`, `zenpi btw`), Multi-Arch `raisin-slab` FFI Bridge (`linux/x86_64` + `linux/aarch64` MikroTik + `macos/aarch64` Mach-O), AST Boundary Test, Frozen `well-v1` Rubric Scoring & Cross-Repo Closure (`teardown`): expose `zenpi profile list|show|set` and `zenpi btw --parent <session_id> <prompt>` in `src/main.rs` / `src/lib.rs`; add optional Cargo feature `raisin-slab` linking `../raisin`'s Lean-4-certified `raisin_slab_kernel.o` (`<= 6` GPRs/export) natively across **Linux `x86_64` (`x86#X86-023`), Linux `aarch64` (`arm#ARM-001`/`ARM-002`), AND macOS Apple Silicon `aarch64` Mach-O (`arm#ARM-003`)** via `build.rs` + audited `src/slab/ffi.rs` (`<= 120 LOC`) with clean zero-warning pure-Rust fallback on unsupported targets (preserving `cargo clippy/test --all-features` everywhere!) and `0`-byte differential parity across `10,000+` valid & corrupt-tail frames in `tests/v6_slab_interop.rs` + shared Lean `slab_abi_v1.tsv`; add full Rust `crate::{tui,ssh}` boundary check to `tests/mode_boundary.rs`; run `tools/bench_memory_ceiling.py` (`zpp#ZPP-017`) verifying `G-LOAD(2000)` `VmRSS <= 5.50 MiB`, `100%` clean prefix sharing, and Stage-1 ceiling receipt (`> 512 KiB/proc` multi-proc `Private_Dirty` or `128 MB` flash budget triggers Stage-2/3), score against frozen `verify/rubrics/v6_rubric.json` (`rubric-score --expected-sha bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`), emit single unified per-column medal Grand Table (`🏅 🥈 🥉`), update `README.md`, and pass `verify/gates/gate_zpm_v6_closure.sh` (full `G-RUST`, `verify_lean.py self-check` + `verify_lean.py stack`, `gate_zpm_v6_canon.sh`, and `../zenterm/verify/gates/gate_synergy_blueprints.sh`)
   - layer: L9
   - teardown: true
-  - depends_on: [ZPM-010, ZPM-011, zpp#ZPP-017, zpo#ZPO-006, zpt#ZPT-014]
+  - depends_on: [zpo#ZPO-006, zpt#ZPT-014]
   - owned_paths: Cargo.toml, Cargo.lock, build.rs, src/slab/ffi.rs, src/slab/mod.rs, src/main.rs, src/lib.rs, tests/mode_boundary.rs, tests/v6_slab_interop.rs, README.md, verify/gates/gate_zpm_v6_closure.sh
   - oracle: verify/gates/gate_zpm_v6_closure.sh
   - tier: T2
@@ -216,7 +219,7 @@ flowchart TD
 - [x] [ZPM-014] Finalize v6.1 DeepSeek High-Concurrency Resilience Closure & Full Verification Gate (`verify/gates/gate_zpm_v61_deepseek_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v61_deepseek.sh` (`tests/deepseek_chat_resilience.rs`, `tests/stage1_chat_stream.rs`, `tests/pi_kernel_parity.rs`, `tests/empty_final_answer.rs`, `tests/length_truncation.rs`, `tests/stage1_model_registry.rs`, `tests/stage1_semantic_compaction.rs`), verify zero dependency bloat (`normal_dependencies <= 17`, `0` `tokio`), pass `gate_zpm_v61_canon.sh`, `gate_zpm_v6_canon.sh`, Lean 4 `b3elean` stack certification, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L11
   - teardown: true
-  - depends_on: [ZPM-012, ZPM-013, zpp#ZPP-018]
+  - depends_on: [zpp#ZPP-018]
   - owned_paths: verify/gates/gate_zpm_v61_deepseek_closure.sh
   - oracle: verify/gates/gate_zpm_v61_deepseek_closure.sh
   - tier: T2
@@ -241,7 +244,7 @@ flowchart TD
 - [x] [ZPM-016] Finalize v6.2 GPT Responses Tool Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v62_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v62_gpt_responses.sh` (`tests/gpt_responses_tool_resilience.rs`, `tests/gpt_responses_parity.rs`, `tests/solo_subagent_mail.rs`, `tests/deepseek_chat_resilience.rs`, `tests/stage1_model_registry.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `src/protocols/responses.rs <= 1800` LOC, zero `.harbor/` tracked in git), and pass `gate_zpm_v62_canon.sh`, `gate_zpm_v61_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L13
   - teardown: true
-  - depends_on: [ZPM-014, ZPM-015, zpp#ZPP-019]
+  - depends_on: [zpp#ZPP-019]
   - owned_paths: verify/gates/gate_zpm_v62_closure.sh
   - oracle: verify/gates/gate_zpm_v62_closure.sh
   - tier: T2
@@ -266,7 +269,7 @@ flowchart TD
 - [x] [ZPM-018] Finalize v6.3 Multi-Hunk `edit_file` & Auto-Compaction Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v63_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v63_multihunk_compaction.sh` (`tests/multihunk_edit_compaction_resilience.rs`, `tests/stage1_semantic_compaction.rs`, `tests/gpt_responses_tool_resilience.rs`, `tests/solo_subagent_mail.rs`, `tests/deepseek_chat_resilience.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `tools_exec.rs`/`compaction.rs <= 1800` LOC, `0` `.harbor/` tracked in git), and pass `gate_zpm_v63_canon.sh`, `gate_zpm_v62_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L15
   - teardown: true
-  - depends_on: [ZPM-016, ZPM-017, zpp#ZPP-020]
+  - depends_on: [zpp#ZPP-020]
   - owned_paths: verify/gates/gate_zpm_v63_closure.sh
   - oracle: verify/gates/gate_zpm_v63_closure.sh
   - tier: T2
@@ -291,7 +294,7 @@ flowchart TD
 - [x] [ZPM-020] Finalize v6.4 Long-Reasoning & Context-Budget Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v64_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v64_context_reasoning.sh` (`tests/long_reasoning_context_bounds.rs`, `tests/gpt_responses_parity.rs`, `tests/gpt_responses_tool_resilience.rs`, `tests/stage1_semantic_compaction.rs`, `tests/stage1_model_registry.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `responses.rs`/`context.rs`/`compaction.rs <= 1800` LOC, `0` `.harbor/` tracked in git), and pass `gate_zpm_v64_canon.sh`, `gate_zpm_v63_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L17
   - teardown: true
-  - depends_on: [ZPM-018, ZPM-019, zpp#ZPP-021]
+  - depends_on: [zpp#ZPP-021]
   - owned_paths: verify/gates/gate_zpm_v64_closure.sh
   - oracle: verify/gates/gate_zpm_v64_closure.sh
   - tier: T2
@@ -316,7 +319,7 @@ flowchart TD
 - [x] [ZPM-022] Finalize v6.5 Transient Stream Retry Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v65_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v65_stream_retry.sh` (`tests/responses_stream_transient_retry.rs`, `tests/long_reasoning_context_bounds.rs`, `tests/pi_kernel_parity.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `0` `.harbor/` tracked in git), and pass `gate_zpm_v65_canon.sh`, `gate_zpm_v64_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L19
   - teardown: true
-  - depends_on: [ZPM-020, ZPM-021, zpp#ZPP-022]
+  - depends_on: [zpp#ZPP-022]
   - owned_paths: verify/gates/gate_zpm_v65_closure.sh
   - oracle: verify/gates/gate_zpm_v65_closure.sh
   - tier: T2
@@ -341,7 +344,7 @@ flowchart TD
 - [x] [ZPM-024] Finalize v6.6 Chat Repeat Finish Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v66_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v66_chat_repeat.sh` (`tests/chat_repeat_finish_resilience.rs`, `tests/deepseek_chat_resilience.rs`, `tests/pi_kernel_parity.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `0` `.harbor/` tracked in git), and pass `gate_zpm_v66_canon.sh`, `gate_zpm_v65_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
   - layer: L21
   - teardown: true
-  - depends_on: [ZPM-022, ZPM-023, zpp#ZPP-023]
+  - depends_on: [zpp#ZPP-023]
   - owned_paths: verify/gates/gate_zpm_v66_closure.sh
   - oracle: verify/gates/gate_zpm_v66_closure.sh
   - tier: T2
@@ -350,6 +353,31 @@ flowchart TD
   - estimate_basis: verify/gates/gate_zpm_v66_closure.sh (~55)
   - capability: [chat-repeat-finish-resilience]
   - canon: [C-ZPI-V66-CHAT-REPEAT-SPEC]
+
+- [x] [ZPM-025] Freeze v6.7 Zenwork Headless Engine Parity (`#29`) & Dual Rust/RaisinLang Pi-v3 Usage Ledger Canon (`blueprints/ZENPI_V6_7_HEADLESS_USAGE_SPEC.md`, `Docs/learn/v67-carbon-grill/V67_CARBON_GRILL_RECEIPT.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v67_canon.sh`): freeze all `8/8` Carbon (`Gemini Carbon (High)`) `[P0-TRAP]` lock-ins, zero-crate Windows native support, stdin-only dynamic `configure`, WORM-safe history hydration/fork/rewind, full-dimension `model_usage`/`turn_usage`/`tool_usage` + 8-category input breakdown, lock-free-of-`Mutex<Agent>` `HostToolBridge`, runtime permission switching & hooks, host-staged multimodal attachments, unified reasoning/subagent/bg-task/compaction events, zero-DOM `--slim-events`, pinned-active multi-session LRU routing, and dual Rust/RaisinLang (`<= 5`-GPR C-ABI, zero-arena, zero-JS) Pi-v3 usage-only ledger (`../raisin` Wave-25 `M-028`..`M-029`); validate both repos, Gantts, Lean 4 `b3elean` x2 & 3-repo federation via `verify/gates/gate_zpm_v67_canon.sh`
+  - layer: L22
+  - learn_shard: false
+  - depends_on: [ZPM-024]
+  - owned_paths: blueprints/ZENPI_V6_7_HEADLESS_USAGE_SPEC.md, Docs/learn/v67-carbon-grill/, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v67_canon.sh
+  - oracle: verify/gates/gate_zpm_v67_canon.sh
+  - tier: T0
+  - budget: loc<600
+  - est_loc: 280
+  - estimate_basis: ZENPI_V6_7_HEADLESS_USAGE_SPEC.md (~110) + V67_CARBON_GRILL_RECEIPT.md (~75) + blueprint_stack.json (~15) + gate_zpm_v67_canon.sh (~80)
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL, C-RAISIN-V14-USAGE-SPEC]
+
+- [x] [ZPM-026] Finalize v6.7 Zenwork Headless Parity (`#29`) & Dual Rust/RaisinLang Usage Ledger Closure (`README.md`, `verify/gates/gate_zpm_v67_closure.sh`, `teardown`): document `zenpi usage`, `usage_ledger`, Windows native execution, and Headless v2/v3 Zenwork engine capabilities in `README.md`; prove full `G-RUST` (`fmt`, `clippy` default & `--all-features`, full `cargo test --all-targets`), `--features raisin-slab` live native Mach-O/ELF `10,000`-record `0`-byte differential usage ledger parity, `tools/check_modes.py`, all `gate_zpp_v67_*` platform oracles, static invariants (`normal_dependencies <= 17`, `0` `tokio`/`memmap2`/`windows-sys`, `src/slab/ffi.rs <= 120`, `src/slab/usage_ffi.rs <= 60`, `src/headless/*.rs <= 1,600` prod LOC, `src/core/{turn_loop,tools_exec}.rs` & new modules `<= 1,800` LOC, `0` forbidden-vendor tokens), `gate_zpm_v67_canon.sh`, `gate_zpm_v6_canon.sh`, `../raisin/verify/gates/M-029.sh`, `b3elean` x2, and `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L25
+  - teardown: true
+  - depends_on: [zpp#ZPP-031]
+  - owned_paths: README.md, verify/gates/gate_zpm_v67_closure.sh
+  - oracle: verify/gates/gate_zpm_v67_closure.sh
+  - tier: T2
+  - budget: loc<350
+  - est_loc: 180
+  - estimate_basis: README.md v6.7 addendum (~55) + verify/gates/gate_zpm_v67_closure.sh (~125)
+  - capability: [usage-ledger-pi-v3-dual, windows-native-headless, zenwork-headless-v3-parity]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL, C-RAISIN-V14-USAGE-SPEC]
 
 ## Decisions
 

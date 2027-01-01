@@ -75,6 +75,67 @@ pub(crate) fn client(config: Config) -> ureq::Agent {
             .chain(RustlsConnector::default());
     ureq::Agent::with_parts(config, connector, CancelResolver(Cancellation))
 }
+
+/// Build a `ureq::Agent` applying host-injected proxy (`http_proxy` + `no_proxy`)
+/// and custom PEM CA bundle (`ca_cert_path`) without adding any new crates (`ZPP-026`).
+pub(crate) fn client_with_network(
+    base_builder: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    network: Option<&crate::core::host_config::HostNetworkConfig>,
+) -> Result<ureq::Agent, BackendError> {
+    let mut builder = base_builder;
+    if let Some(net) = network {
+        if let Some(proxy_url) = net.http_proxy.as_deref() {
+            let parsed = url::Url::parse(proxy_url).map_err(|e| {
+                BackendError::Configuration(format!("invalid host http_proxy: {e}"))
+            })?;
+            let proto = match parsed.scheme() {
+                "https" => ureq::ProxyProtocol::Https,
+                _ => ureq::ProxyProtocol::Http,
+            };
+            let mut pb = ureq::Proxy::builder(proto);
+            if let Some(host) = parsed.host_str() {
+                pb = pb.host(host);
+            }
+            if let Some(port) = parsed.port_or_known_default() {
+                pb = pb.port(port);
+            }
+            if !parsed.username().is_empty() {
+                pb = pb.username(parsed.username());
+            }
+            if let Some(pass) = parsed.password() {
+                pb = pb.password(pass);
+            }
+            for expr in &net.no_proxy {
+                let trimmed = expr.trim();
+                if !trimmed.is_empty() {
+                    pb = pb.no_proxy(trimmed);
+                }
+            }
+            let proxy = pb.build().map_err(|e| {
+                BackendError::Configuration(format!("failed to build host proxy: {e}"))
+            })?;
+            builder = builder.proxy(Some(proxy));
+        }
+        if let Some(pem_bytes) = net.ca_cert_pem.as_deref() {
+            let mut certs = Vec::new();
+            for item in ureq::tls::parse_pem(pem_bytes) {
+                if let Ok(ureq::tls::PemItem::Certificate(cert)) = item {
+                    certs.push(cert);
+                }
+            }
+            if certs.is_empty() {
+                return Err(BackendError::Configuration(
+                    "ca_cert_path contained no valid PEM certificates".into(),
+                ));
+            }
+            let tls = ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
+                .build();
+            builder = builder.tls_config(tls);
+        }
+    }
+    Ok(client(builder.build()))
+}
 /// Send on the calling thread; DNS, TCP, TLS and header waits all observe
 /// `cancelled` through `with_cancellation`.
 pub(crate) fn send_json(
@@ -443,7 +504,24 @@ impl CancelTransport {
                 &self.cancel,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            loop {
+                self.cancel.check()?;
+                let wait = remaining(end, reason)?;
+                match crate::win32::wait_socket_ready(
+                    self.stream.as_raw_socket() as usize,
+                    write,
+                    wait,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = write;
             self.cancel.check()?;

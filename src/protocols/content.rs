@@ -260,6 +260,17 @@ fn media_source(
         else {
             return Err(invalid("attachment source was not materialized".into()));
         };
+        if std::path::Path::new(path).is_absolute() {
+            // Host-authorized out-of-workspace staged attachment (`P1-7`):
+            // never record a raw absolute host path as a WorkspaceFile.
+            return Ok(if size_bytes > 0 {
+                MediaSource::SpilledBlob { sha256, size_bytes }
+            } else {
+                MediaSource::Ephemeral {
+                    handle_id: id.to_owned(),
+                }
+            });
+        }
         return Ok(MediaSource::WorkspaceFile {
             path: path.clone(),
             size_bytes,

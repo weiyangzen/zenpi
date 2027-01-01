@@ -167,11 +167,70 @@ pub(crate) fn validate_relative_attachment_path(path: &str) -> Result<(), Backen
     Ok(())
 }
 
+/// Allowed inline/blob media types for host-supplied payloads (`P1-7`).
+pub(crate) fn allowed_host_inline_mime(mime_type: &str) -> bool {
+    mime_type.starts_with("image/")
+        || mime_type.eq_ignore_ascii_case("application/pdf")
+        || mime_type.starts_with("text/")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputAttachmentWire {
+    kind: AttachmentKind,
+    mime_type: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    base64: Option<String>,
+    #[serde(default)]
+    blob_sha256: Option<String>,
+}
+
+impl TryFrom<InputAttachmentWire> for InputAttachment {
+    type Error = String;
+
+    fn try_from(wire: InputAttachmentWire) -> Result<Self, Self::Error> {
+        let count = usize::from(wire.path.is_some())
+            + usize::from(wire.url.is_some())
+            + usize::from(wire.file_id.is_some())
+            + usize::from(wire.base64.is_some())
+            + usize::from(wire.blob_sha256.is_some());
+        if count != 1 {
+            return Err(
+                "attachment requires exactly one of path, url, file_id, base64, or blob_sha256"
+                    .into(),
+            );
+        }
+        let url = if let Some(b64) = wire.base64 {
+            Some(format!("data:{};base64,{b64}", wire.mime_type))
+        } else if let Some(sha) = wire.blob_sha256 {
+            Some(format!("blob://sha256/{sha}"))
+        } else {
+            wire.url
+        };
+        Ok(Self {
+            kind: wire.kind,
+            mime_type: wire.mime_type,
+            path: wire.path,
+            url,
+            file_id: wire.file_id,
+        })
+    }
+}
+
 /// A user-visible attachment reference. Exactly one source is accepted. A
 /// workspace source is persisted as a relative path and materialized only for
 /// the current bounded provider request; bytes never enter the journal.
+/// Host JSONL inputs may also pass `base64` or `blob_sha256`, normalized into
+/// `data:` / `blob://sha256/` references for materialization without breaking
+/// existing struct literals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "InputAttachmentWire")]
 pub struct InputAttachment {
     pub kind: AttachmentKind,
     pub mime_type: String,
@@ -203,15 +262,39 @@ impl InputAttachment {
                 "attachment path is invalid".into(),
             ));
         }
-        if let Some(url) = &self.url
-            && (self.kind != AttachmentKind::Image
+        if let Some(url) = &self.url {
+            if let Some(sha) = url.strip_prefix("blob://sha256/") {
+                if !allowed_host_inline_mime(&self.mime_type)
+                    || sha.len() != 64
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(BackendError::Configuration(
+                        "blob_sha256 attachment requires valid 64-hex digest and image/pdf/text MIME"
+                            .into(),
+                    ));
+                }
+            } else if url.starts_with("data:") {
+                let max_b64 = MAX_ATTACHMENT_BYTES * 4 / 3 + 256;
+                if !allowed_host_inline_mime(&self.mime_type)
+                    || !url.contains(";base64,")
+                    || url.len() > max_b64
+                {
+                    return Err(BackendError::Configuration(
+                        "inline base64 attachment requires image/pdf/text MIME within 20 MiB"
+                            .into(),
+                    ));
+                }
+            } else if self.kind != AttachmentKind::Image
                 || url.len() > MAX_ATTACHMENT_URL_BYTES
                 || !url.starts_with("https://")
-                || url.chars().any(char::is_whitespace))
-        {
-            return Err(BackendError::Configuration(
-                "remote attachments must be HTTPS image URLs".into(),
-            ));
+                || url.chars().any(char::is_whitespace)
+            {
+                return Err(BackendError::Configuration(
+                    "remote attachments must be HTTPS image URLs".into(),
+                ));
+            }
         }
         if let Some(file_id) = &self.file_id {
             validate_provider_file_id(file_id)?;
@@ -1314,6 +1397,9 @@ pub struct OpenAiCompatibleBackend {
     circuit: Mutex<CircuitState>,
     registry: Option<(String, crate::providers::registry::ModelRegistry)>,
     explicit: Option<ExplicitProviderState>,
+    custom_headers: std::collections::BTreeMap<String, String>,
+    custom_auth_header: Option<(String, Option<String>)>,
+    prompt_cache_key_override: Option<String>,
 }
 
 struct ExplicitProviderState {
@@ -1483,7 +1569,107 @@ impl OpenAiCompatibleBackend {
             circuit: Mutex::new(CircuitState::default()),
             registry: None,
             explicit: None,
+            custom_headers: std::collections::BTreeMap::new(),
+            custom_auth_header: None,
+            prompt_cache_key_override: None,
         })
+    }
+
+    /// Construct a dynamic in-memory backend from a headless `configure` /
+    /// `switch_model_config` payload (`ZPP-026`, Issue `#29` P0-2).
+    /// Credentials, custom headers, proxy, and CA roots stay strictly in RAM.
+    pub fn from_host_configure(
+        req: &crate::core::host_config::HostConfigureRequest,
+        network: &crate::core::host_config::HostNetworkConfig,
+    ) -> Result<Self, BackendError> {
+        let provider_id = req
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openai")
+            .to_owned();
+        let wire_api = match req.wire_api.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => raw.parse::<OpenAiWireApi>()?,
+            _ if provider_id.eq_ignore_ascii_case("anthropic") => OpenAiWireApi::AnthropicMessages,
+            _ if provider_id.eq_ignore_ascii_case("google") => OpenAiWireApi::GoogleGenerativeAi,
+            _ if provider_id.eq_ignore_ascii_case("deepseek") => OpenAiWireApi::ChatCompletions,
+            _ => OpenAiWireApi::Responses,
+        };
+        let model = req
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| crate::providers::registry::default_model(&provider_id).map(str::to_owned))
+            .ok_or_else(|| BackendError::Configuration("configure requires `model_id`".into()))?;
+        let raw_base = req
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BackendError::Configuration("configure requires `base_url`".into()))?
+            .to_owned();
+        let endpoint = normalize_endpoint(raw_base, wire_api)?;
+        let (api_key, custom_auth_header) = match &req.auth {
+            Some(crate::core::host_config::HostAuth::ApiKey {
+                api_key,
+                header,
+                prefix,
+            }) => (
+                Some(api_key.clone()),
+                header.as_ref().map(|h| (h.clone(), prefix.clone())),
+            ),
+            Some(crate::core::host_config::HostAuth::Bearer { token }) => (
+                Some(token.clone()),
+                Some(("authorization".to_owned(), Some("Bearer".to_owned()))),
+            ),
+            Some(crate::core::host_config::HostAuth::None) | None => (None, None),
+        };
+        let timeout = Duration::from_secs(req.timeout_seconds.unwrap_or(120).clamp(1, 3600));
+        let mut backend = Self::from_validated_endpoint(
+            endpoint,
+            api_key,
+            model.clone(),
+            wire_api,
+            req.reasoning_level.clone(),
+            None,
+            timeout,
+        )?;
+        let cfg_builder = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false);
+        backend.client = transport::client_with_network(cfg_builder, Some(network))?;
+        backend.custom_headers = network.custom_headers.clone();
+        backend.custom_auth_header = custom_auth_header;
+        backend.prompt_cache_key_override = req.prompt_cache_key.clone();
+        if let Some(max_retries) = req.max_retries {
+            backend = backend.with_max_retries(max_retries)?;
+        }
+        let mut overrides = Vec::new();
+        if req.context_window.is_some() || req.max_output_tokens.is_some() {
+            overrides.push(crate::providers::registry::ModelOverride {
+                provider: provider_id.clone(),
+                id: model.clone(),
+                version: "host-override".into(),
+                status: None,
+                context_window: req.context_window,
+                max_output_tokens: req.max_output_tokens,
+                text: None,
+                images: None,
+                files: None,
+                tools: None,
+                structured_output: None,
+                streaming: None,
+                reasoning_levels: None,
+                price: None,
+            });
+        }
+        let registry = crate::providers::registry::ModelRegistry::with_overrides(&overrides)
+            .map_err(|e| BackendError::Configuration(e.to_string()))?;
+        backend = backend.with_model_registry(provider_id, registry)?;
+        Ok(backend)
     }
 
     pub(crate) fn from_connection(
@@ -1857,14 +2043,22 @@ impl OpenAiCompatibleBackend {
         // ZE-225: Responses and Codex key their prompt cache by session, so a
         // session's turns land on the same cache shard. Ad-hoc calls outside a
         // session (the `legacy` scope) and DeepSeek's dialect send no key.
+        let cache_key_source = self
+            .prompt_cache_key_override
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| {
+                (control.scope.session_id != RequestScope::LEGACY_SESSION
+                    && !control.scope.session_id.is_empty())
+                .then_some(control.scope.session_id.as_str())
+            });
         if wire_api == OpenAiWireApi::Responses
-            && control.scope.session_id != RequestScope::LEGACY_SESSION
-            && !control.scope.session_id.is_empty()
+            && let Some(key_src) = cache_key_source
             && route
                 .as_ref()
                 .is_none_or(|route| route.dialect() != crate::providers::Dialect::DeepSeek)
         {
-            body["prompt_cache_key"] = json!(clamp_prompt_cache_key(&control.scope.session_id));
+            body["prompt_cache_key"] = json!(clamp_prompt_cache_key(key_src));
         }
         let endpoint = if let Some(route) = &route {
             route.url().to_owned()
@@ -2021,8 +2215,19 @@ impl OpenAiCompatibleBackend {
                 .map_err(secret_error)?;
                 request_builder = request_builder.header(header_name, header);
             } else if let Some(key) = &self.api_key {
-                request_builder = request_builder.header(header_name, header_value(key));
+                if let Some((custom_name, prefix)) = &self.custom_auth_header {
+                    let val = match prefix.as_deref() {
+                        Some(p) if !p.is_empty() => format!("{p} {key}"),
+                        _ => key.clone(),
+                    };
+                    request_builder = request_builder.header(custom_name.as_str(), val);
+                } else {
+                    request_builder = request_builder.header(header_name, header_value(key));
+                }
             }
+        }
+        for (h_name, h_val) in &self.custom_headers {
+            request_builder = request_builder.header(h_name.as_str(), h_val.as_str());
         }
         // Both adapters use short receive slices so host cancellation can be
         // observed while a provider is sending a slow body. The Chat JSON

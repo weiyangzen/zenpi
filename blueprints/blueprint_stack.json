@@ -28,7 +28,11 @@
     "L18",
     "L19",
     "L20",
-    "L21"
+    "L21",
+    "L22",
+    "L23",
+    "L24",
+    "L25"
   ],
   "blueprints": [
     {
@@ -92,7 +96,10 @@
     "multihunk-edit-compaction-resilience",
     "long-reasoning-context-accuracy",
     "stream-transient-retry-resilience",
-    "chat-repeat-finish-resilience"
+    "chat-repeat-finish-resilience",
+    "usage-ledger-pi-v3-dual",
+    "windows-native-headless",
+    "zenwork-headless-v3-parity"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

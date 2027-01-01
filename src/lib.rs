@@ -44,7 +44,9 @@ pub mod tool_runtime;
 pub mod tools;
 pub mod trajectory;
 pub mod tui;
+pub mod usage_ledger;
 pub mod view_model;
+pub mod win32;
 pub mod worktree;
 
 #[cfg(unix)]

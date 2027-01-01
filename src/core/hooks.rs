@@ -87,23 +87,41 @@ impl Agent {
         &mut self,
         definitions: &[crate::tools::ToolDefinition],
     ) -> String {
-        let Some(runtime) = self.tools.as_ref() else {
-            return String::new();
+        let mut base = if let Some(override_prompt) = &self.host_overrides.system_prompt_override {
+            override_prompt.clone()
+        } else if let Some(runtime) = self.tools.as_ref() {
+            let built = crate::system_prompt::build(&crate::system_prompt::PromptInputs {
+                cwd: runtime.context.workspace_root(),
+                global_dir: self.system_prompt_home.as_deref(),
+                tools: definitions,
+                date: crate::system_prompt::today_utc(),
+            });
+            for message in built.diagnostics {
+                emit_tool_event(
+                    &mut self.events,
+                    self.live_tool_sink.as_ref(),
+                    AgentEvent::Warning { message },
+                );
+            }
+            built.text
+        } else {
+            String::new()
         };
-        let built = crate::system_prompt::build(&crate::system_prompt::PromptInputs {
-            cwd: runtime.context.workspace_root(),
-            global_dir: self.system_prompt_home.as_deref(),
-            tools: definitions,
-            date: crate::system_prompt::today_utc(),
-        });
-        for message in built.diagnostics {
-            emit_tool_event(
-                &mut self.events,
-                self.live_tool_sink.as_ref(),
-                AgentEvent::Warning { message },
-            );
+        if let Some(append) = self
+            .host_overrides
+            .system_prompt_append
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if !base.is_empty() && !base.ends_with('\n') {
+                base.push('\n');
+            }
+            base.push_str(append);
         }
-        format!("{}\n", built.text)
+        if !base.is_empty() && !base.ends_with('\n') {
+            base.push('\n');
+        }
+        base
     }
 
     /// Per-turn tool-iteration budget (ZS1-184). Mature coding agents keep

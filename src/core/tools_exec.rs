@@ -359,7 +359,21 @@ impl Agent {
             }
         };
         evidence.prohibition_gate_enforced = worker_preflight;
-        let approval_source = if runtime.policy.allows(definition.side_effect) {
+        let approval_source = if let Some(perms) = self.runtime_permissions.as_ref() {
+            if perms.is_denied(definition.side_effect) {
+                Some((ApprovalDecision::Deny, "runtime_permission_mode_plan"))
+            } else if !runtime.policy.allows(definition.side_effect) {
+                Some((ApprovalDecision::Deny, "side_effect_denied"))
+            } else if perms.is_granted(&call.name, definition.side_effect) {
+                Some((ApprovalDecision::Allow, "runtime_permission_mode"))
+            } else {
+                runtime.approval_policy.decide_after_preflight_source(
+                    definition.side_effect,
+                    &call.name,
+                    worker_preflight,
+                )
+            }
+        } else if runtime.policy.allows(definition.side_effect) {
             runtime.approval_policy.decide_after_preflight_source(
                 definition.side_effect,
                 &call.name,
@@ -616,6 +630,166 @@ impl Agent {
         evidence: &mut ToolExecutionEvidence,
         is_cancelled: &F,
     ) -> Result<ToolInvocation, AgentError> {
+        let tool_started = std::time::Instant::now();
+        // Host-delegated tool execution (`P1-5`) — runs via lock-free Condvar bridge
+        // so stdin `tool_delegate_response` replies never deadlock on `Mutex<Agent>`.
+        if let Some(bridge) = self.host_tool_bridge.clone()
+            && bridge.is_host_tool(&call.name)
+        {
+            if let Ok(Some(hook_reply)) = bridge.invoke_hook(
+                "before_tool",
+                turn_id,
+                &call.id,
+                &call.name,
+                &call.arguments,
+                is_cancelled,
+            ) && !hook_reply.allow
+            {
+                return Ok(tool_failure(
+                    call,
+                    crate::tools::ToolErrorCode::PolicyDenied,
+                    hook_reply
+                        .reason
+                        .as_deref()
+                        .unwrap_or("denied by host before_tool hook"),
+                    ToolInvocationOutcome::Denied,
+                ));
+            }
+            let delegated = bridge.invoke_host_tool(
+                turn_id,
+                &call.id,
+                &call.name,
+                &call.arguments,
+                is_cancelled,
+            );
+            let duration_ms = tool_started.elapsed().as_millis() as u64;
+            return match delegated {
+                Ok(resp) => {
+                    let output_bytes = resp.output.len() as u64;
+                    let _ = bridge.invoke_hook(
+                        "after_tool",
+                        turn_id,
+                        &call.id,
+                        &call.name,
+                        &serde_json::json!({ "success": resp.success, "output": resp.output }),
+                        is_cancelled,
+                    );
+                    emit_tool_event(
+                        &mut self.events,
+                        self.live_tool_sink.as_ref(),
+                        AgentEvent::ToolUsage {
+                            telemetry: Box::new(super::telemetry::ToolExecutionTelemetry {
+                                turn_id: turn_id.to_owned(),
+                                call_id: call.id.clone(),
+                                tool: call.name.clone(),
+                                side_effect: "host_delegated".into(),
+                                approval_status: "host_delegated".into(),
+                                duration_ms,
+                                success: resp.success,
+                                exit_code: None,
+                                stdout_bytes: output_bytes,
+                                stderr_bytes: 0,
+                                output_bytes,
+                                truncated: false,
+                                error_code: resp.error_code.clone(),
+                                additions: None,
+                                deletions: None,
+                                command_program: None,
+                                skill_name: None,
+                                host_metadata: resp.telemetry.clone(),
+                            }),
+                        },
+                    );
+                    if resp.success {
+                        Ok(ToolInvocation {
+                            output_capture: None,
+                            outcome: ToolInvocationOutcome::Succeeded,
+                            result: crate::tools::ToolResult::Success {
+                                call_id: call.id.clone(),
+                                tool: call.name.clone(),
+                                output: serde_json::json!({
+                                    "output": resp.output,
+                                    "content_parts": resp.content_parts,
+                                    "telemetry": resp.telemetry,
+                                }),
+                                content: None,
+                            },
+                        })
+                    } else {
+                        Ok(tool_failure(
+                            call,
+                            crate::tools::ToolErrorCode::CommandFailed,
+                            if resp.output.is_empty() {
+                                resp.error_code
+                                    .as_deref()
+                                    .unwrap_or("host delegated tool failed")
+                            } else {
+                                &resp.output
+                            },
+                            ToolInvocationOutcome::Failed,
+                        ))
+                    }
+                }
+                Err(msg) => Ok(tool_failure(
+                    call,
+                    if msg.contains("cancelled") {
+                        crate::tools::ToolErrorCode::Cancelled
+                    } else {
+                        crate::tools::ToolErrorCode::CommandFailed
+                    },
+                    &msg,
+                    if msg.contains("cancelled") {
+                        ToolInvocationOutcome::Cancelled
+                    } else {
+                        ToolInvocationOutcome::Failed
+                    },
+                )),
+            };
+        }
+
+        // Opt-in host `before_tool` hook for builtin tools (`P1-6`).
+        let mut host_rewritten_call = None;
+        if let Some(bridge) = self.host_tool_bridge.clone()
+            && bridge.hook_config().before_tool
+        {
+            match bridge.invoke_hook(
+                "before_tool",
+                turn_id,
+                &call.id,
+                &call.name,
+                &call.arguments,
+                is_cancelled,
+            ) {
+                Ok(Some(reply)) if !reply.allow => {
+                    return Ok(tool_failure(
+                        call,
+                        crate::tools::ToolErrorCode::PolicyDenied,
+                        reply
+                            .reason
+                            .as_deref()
+                            .unwrap_or("denied by host before_tool hook"),
+                        ToolInvocationOutcome::Denied,
+                    ));
+                }
+                Ok(Some(reply)) => {
+                    if let Some(args) = reply.modified_arguments {
+                        let mut updated = call.clone();
+                        updated.arguments = args;
+                        host_rewritten_call = Some(updated);
+                    }
+                }
+                Err(msg) => {
+                    return Ok(tool_failure(
+                        call,
+                        crate::tools::ToolErrorCode::PolicyDenied,
+                        &msg,
+                        ToolInvocationOutcome::Denied,
+                    ));
+                }
+                Ok(None) => {}
+            }
+        }
+        let call = host_rewritten_call.as_ref().unwrap_or(call);
         let rewritten;
         let call = if let Some(extensions) = self
             .extensions
@@ -1005,6 +1179,123 @@ impl Agent {
                 success: invocation.result.is_success(),
             },
         );
+        // Full-dimension per-tool telemetry (`ZPP-028`, Issue `#29` P0-4).
+        let is_host = self
+            .host_tool_bridge
+            .as_ref()
+            .is_some_and(|b| b.is_host_tool(&call.name));
+        if !is_host {
+            let side_effect = self
+                .tools
+                .as_ref()
+                .and_then(|rt| rt.registry.definition(&call.name))
+                .map(|d| format!("{:?}", d.side_effect).to_ascii_lowercase())
+                .unwrap_or_else(|| "unknown".into());
+            let (exit_code, stdout_bytes, stderr_bytes, truncated, error_code) =
+                match &invocation.result {
+                    crate::tools::ToolResult::Success { output, .. } => (
+                        output
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .map(|v| v as i32),
+                        output
+                            .get("stdout")
+                            .and_then(Value::as_str)
+                            .map_or(0, |s| s.len() as u64),
+                        output
+                            .get("stderr")
+                            .and_then(Value::as_str)
+                            .map_or(0, |s| s.len() as u64),
+                        output
+                            .get("stdout_truncated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || output
+                                .get("stderr_truncated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            || output
+                                .get("truncated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        None,
+                    ),
+                    crate::tools::ToolResult::Error { error, .. } => {
+                        (None, 0, 0, false, Some(format!("{:?}", error.code)))
+                    }
+                };
+            let (additions, deletions) = if call.name == "edit_file" {
+                let old_s = call
+                    .arguments
+                    .get("old")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let new_s = call
+                    .arguments
+                    .get("new")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (a, d) = super::telemetry::count_line_diff(old_s, new_s);
+                (Some(a), Some(d))
+            } else if call.name == "write_file" {
+                let content = call
+                    .arguments
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (Some(content.lines().count() as u64), Some(0))
+            } else {
+                (None, None)
+            };
+            let command_program = if call.name == "run_command" {
+                call.arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .and_then(super::telemetry::extract_command_program)
+            } else {
+                None
+            };
+            let skill_name = if call.name == "load_skill" {
+                call.arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let approval_status = match invocation.outcome {
+                ToolInvocationOutcome::Denied => "denied",
+                ToolInvocationOutcome::Cancelled => "cancelled",
+                _ => "approved",
+            }
+            .to_owned();
+            emit_tool_event(
+                &mut self.events,
+                self.live_tool_sink.as_ref(),
+                AgentEvent::ToolUsage {
+                    telemetry: Box::new(super::telemetry::ToolExecutionTelemetry {
+                        turn_id: turn_id.to_owned(),
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        side_effect,
+                        approval_status,
+                        duration_ms: 0,
+                        success: invocation.result.is_success(),
+                        exit_code,
+                        stdout_bytes,
+                        stderr_bytes,
+                        output_bytes: model_text.len() as u64,
+                        truncated,
+                        error_code,
+                        additions,
+                        deletions,
+                        command_program,
+                        skill_name,
+                        host_metadata: None,
+                    }),
+                },
+            );
+        }
         self.session.finish_operation(
             operation_id,
             match invocation.outcome {

@@ -111,24 +111,33 @@ impl Agent {
         for input in attachments {
             input.validate()?;
             if let Some(path) = &input.path {
-                let runtime = self.tools.as_ref().ok_or_else(|| {
-                    AgentError::InvalidTurn(
-                        "workspace attachments require a configured tool workspace".into(),
-                    )
-                })?;
-                let (relative, mut file, meta_len) = runtime
-                    .context
-                    .open_attachment(path, MAX_ATTACHMENT_BYTES)?;
+                let (filename, mut file, meta_len) = if Path::new(path).is_absolute() {
+                    open_host_staged_attachment(
+                        path,
+                        &self.host_overrides.attachment_roots,
+                        MAX_ATTACHMENT_BYTES,
+                    )?
+                } else {
+                    let runtime = self.tools.as_ref().ok_or_else(|| {
+                        AgentError::InvalidTurn(
+                            "workspace attachments require a configured tool workspace".into(),
+                        )
+                    })?;
+                    let (relative, file, meta_len) = runtime
+                        .context
+                        .open_attachment(path, MAX_ATTACHMENT_BYTES)?;
+                    let fname = relative
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned);
+                    (fname, file, meta_len)
+                };
                 let approx_size = usize::try_from(meta_len).unwrap_or(usize::MAX);
                 if total.saturating_add(approx_size) > MAX_TOTAL_ATTACHMENT_BYTES {
                     return Err(AgentError::InvalidTurn(format!(
                         "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
                     )));
                 }
-                let filename = relative
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(str::to_owned);
                 let should_spill = approx_size > INLINE_MEDIA_THRESHOLD_BYTES
                     || inline_ram_bytes.saturating_add(approx_size) > MAX_SESSION_MEDIA_RAM_BYTES;
                 if should_spill {
@@ -209,6 +218,90 @@ impl Agent {
                             sha256: Some(digest),
                         });
                     }
+                }
+            } else if let Some(url) = &input.url
+                && let Some(sha) = url.strip_prefix("blob://sha256/")
+            {
+                let store = MediaBlobStore::default_store();
+                let blob_path = store.blob_path(sha).map_err(|e| {
+                    AgentError::InvalidTurn(format!("invalid blob_sha256 `{sha}`: {e}"))
+                })?;
+                let meta = std::fs::metadata(&blob_path).map_err(|e| {
+                    AgentError::InvalidTurn(format!("blob_sha256 `{sha}` not found: {e}"))
+                })?;
+                let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+                if size > MAX_ATTACHMENT_BYTES {
+                    return Err(AgentError::Tool(crate::tools::ToolError::LimitExceeded(
+                        format!("blob exceeds {MAX_ATTACHMENT_BYTES} bytes"),
+                    )));
+                }
+                total = total.saturating_add(size);
+                if total > MAX_TOTAL_ATTACHMENT_BYTES {
+                    return Err(AgentError::InvalidTurn(format!(
+                        "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
+                    )));
+                }
+                materialized.push(RequestAttachment::spilled(
+                    input_turn_id,
+                    input.clone(),
+                    None,
+                    sha.to_owned(),
+                    meta.len(),
+                ));
+            } else if let Some(url) = &input.url
+                && let Some((_, b64)) = url
+                    .strip_prefix("data:")
+                    .and_then(|s| s.split_once(";base64,"))
+            {
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        AgentError::InvalidTurn(format!("invalid base64 attachment: {e}"))
+                    })?;
+                if bytes.len() > MAX_ATTACHMENT_BYTES {
+                    return Err(AgentError::Tool(crate::tools::ToolError::LimitExceeded(
+                        format!("attachment exceeds {MAX_ATTACHMENT_BYTES} bytes"),
+                    )));
+                }
+                let size = bytes.len();
+                total = total.saturating_add(size);
+                if total > MAX_TOTAL_ATTACHMENT_BYTES {
+                    return Err(AgentError::InvalidTurn(format!(
+                        "attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} total bytes"
+                    )));
+                }
+                let mut sanitized_input = input.clone();
+                if size > INLINE_MEDIA_THRESHOLD_BYTES
+                    || inline_ram_bytes.saturating_add(size) > MAX_SESSION_MEDIA_RAM_BYTES
+                {
+                    let blob = MediaBlobStore::default_store()
+                        .put_bytes(&bytes, Some(input.mime_type.as_str()))
+                        .map_err(|error| {
+                            AgentError::InvalidTurn(format!(
+                                "failed to spill inline attachment to blob store: {error}"
+                            ))
+                        })?;
+                    sanitized_input.url = Some(format!("blob://sha256/{}", blob.sha256));
+                    materialized.push(RequestAttachment::spilled(
+                        input_turn_id,
+                        sanitized_input,
+                        None,
+                        blob.sha256,
+                        blob.size_bytes,
+                    ));
+                } else {
+                    inline_ram_bytes = inline_ram_bytes.saturating_add(size);
+                    let digest = format!("{:x}", Sha256::digest(&bytes));
+                    sanitized_input.url = None;
+                    materialized.push(RequestAttachment {
+                        turn_id: input_turn_id.to_owned(),
+                        input: sanitized_input,
+                        filename: None,
+                        data: Some(bytes),
+                        size_bytes: Some(u64::try_from(size).unwrap_or(u64::MAX)),
+                        sha256: Some(digest),
+                    });
                 }
             } else {
                 materialized.push(RequestAttachment {
@@ -301,17 +394,84 @@ impl Agent {
     }
 }
 
+/// Open an absolute host-staged attachment strictly inside one of the
+/// host-authorized `attachment_roots` directories (`O_NOFOLLOW`, regular file,
+/// `<= max_bytes`). Rejects any path outside configured roots fail-closed.
+fn open_host_staged_attachment(
+    raw_path: &str,
+    attachment_roots: &[std::path::PathBuf],
+    max_bytes: usize,
+) -> Result<(Option<String>, std::fs::File, u64), AgentError> {
+    if attachment_roots.is_empty() {
+        return Err(AgentError::Tool(crate::tools::ToolError::PathDenied(
+            "absolute attachment path denied: no host attachment_roots configured".into(),
+        )));
+    }
+    let path = Path::new(raw_path);
+    let sym_meta = std::fs::symlink_metadata(path)
+        .map_err(|_| AgentError::Tool(crate::tools::ToolError::PathDenied(raw_path.into())))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(AgentError::Tool(crate::tools::ToolError::PathDenied(
+            "host staged attachment must be a regular non-symlink file".into(),
+        )));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| AgentError::Tool(crate::tools::ToolError::PathDenied(raw_path.into())))?;
+    if !attachment_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        return Err(AgentError::Tool(crate::tools::ToolError::PathDenied(
+            "absolute attachment path is outside host-authorized attachment_roots".into(),
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&canonical)
+        .map_err(|e| AgentError::Tool(crate::tools::ToolError::Io(e)))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| AgentError::Tool(crate::tools::ToolError::Io(e)))?;
+    if !meta.is_file() {
+        return Err(AgentError::Tool(crate::tools::ToolError::PathDenied(
+            "host staged attachment is not a regular file".into(),
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(AgentError::Tool(crate::tools::ToolError::LimitExceeded(
+            format!("attachment exceeds {max_bytes} bytes"),
+        )));
+    }
+    let filename = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    Ok((filename, file, meta.len()))
+}
+
 pub(super) fn attachment_journal_metadata(
     attachments: &[crate::backend::RequestAttachment],
 ) -> Vec<Value> {
     attachments
         .iter()
         .map(|attachment| {
+            let safe_url = attachment
+                .input
+                .url
+                .as_deref()
+                .filter(|u| !u.starts_with("data:"));
             serde_json::json!({
                 "kind": attachment.input.kind,
                 "mime_type": attachment.input.mime_type,
                 "path": attachment.input.path,
-                "url": attachment.input.url,
+                "url": safe_url,
                 "file_id": attachment.input.file_id,
                 "size_bytes": attachment.size_bytes,
                 "sha256": attachment.sha256,

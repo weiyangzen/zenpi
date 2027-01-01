@@ -747,6 +747,55 @@ impl Agent {
         self.compact_context_with_control(|| false)
     }
 
+    /// Explicit headless/manual compaction supporting optional custom summary
+    /// instructions and emitting unified `CompactionStarted`/`CompactionCompleted`
+    /// lifecycle events (`ZPP-027`, Issue `#29` P1-10).
+    pub fn compact_context_with_instructions(
+        &mut self,
+        instructions: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<CompactionReport, AgentError> {
+        if let Some(note) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            self.session.append_event(serde_json::json!({
+                "type": "compaction_instructions",
+                "instructions": note,
+            }))?;
+        }
+        let before_est = if self.session.is_slab_backed() {
+            crate::context::estimate_tokens_from_views(self.session.iter_turn_views()).input_tokens
+        } else {
+            self.context_source_for_provider()
+                .map(|t| crate::context::estimate_tokens(&t).input_tokens)
+                .unwrap_or(0)
+        };
+        super::emit_tool_event(
+            &mut self.events,
+            self.live_tool_sink.as_ref(),
+            super::AgentEvent::CompactionStarted {
+                trigger: "explicit".into(),
+                before_tokens: before_est,
+            },
+        );
+        let report = self.compact_context_with_control(cancelled)?;
+        let summary = report
+            .semantic_checkpoint
+            .as_ref()
+            .map(|cp| cp.summary.clone());
+        super::emit_tool_event(
+            &mut self.events,
+            self.live_tool_sink.as_ref(),
+            super::AgentEvent::CompactionCompleted {
+                trigger: "explicit".into(),
+                compacted: report.compacted,
+                before_tokens: report.estimated_tokens_before,
+                after_tokens: report.estimated_tokens_after,
+                summary,
+                boundary_seq: report.marker_sequence,
+            },
+        );
+        Ok(report)
+    }
+
     pub fn compact_context_with_control(
         &mut self,
         cancelled: impl Fn() -> bool,

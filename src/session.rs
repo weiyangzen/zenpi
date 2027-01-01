@@ -1752,6 +1752,13 @@ impl SessionStore {
         self.tree.as_ref().and_then(|tree| tree.active_leaf())
     }
 
+    pub fn tree_entry_id_for_turn(&self, turn_id: &str) -> Option<&str> {
+        self.tree
+            .as_ref()
+            .and_then(|tree| tree.entry_for_turn(turn_id))
+            .map(|entry| entry.id.as_str())
+    }
+
     pub fn tree_enabled(&self) -> bool {
         self.tree.is_some()
     }
@@ -2820,7 +2827,9 @@ impl<'a> AppendLock<'a> {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        crate::win32::lock_file_sentinel(file, true)?;
+        #[cfg(not(any(unix, windows)))]
         lock_exclusive(file)?;
         Ok(Self(file))
     }
@@ -2834,6 +2843,10 @@ impl Drop for AppendLock<'_> {
             // SAFETY: the borrowed descriptor is valid until after this guard
             // is dropped, and this guard acquired its exclusive flock.
             unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::win32::unlock_file_sentinel(self.0);
         }
     }
 }
@@ -2855,7 +2868,15 @@ fn lock_exclusive(file: &File) -> Result<(), SessionError> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match crate::win32::lock_file_sentinel(file, false) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(SessionError::Locked),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         Err(SessionError::InvalidRecord(

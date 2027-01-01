@@ -404,6 +404,7 @@ fn eof_drain_deadline_cancels_a_wedged_turn_with_a_terminal_response() {
         output,
         HeadlessOptions {
             eof_drain: Duration::from_millis(300),
+            ..HeadlessOptions::default()
         },
     )
     .unwrap();

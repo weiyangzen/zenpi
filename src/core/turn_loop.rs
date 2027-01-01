@@ -762,7 +762,7 @@ impl Agent {
                 .backend
                 .model_capabilities(self.model.as_deref())?
                 .is_none_or(|capabilities| capabilities.tools);
-            let definitions: Vec<crate::tools::ToolDefinition> = self
+            let mut definitions: Vec<crate::tools::ToolDefinition> = self
                 .tools
                 .as_ref()
                 .map(|runtime| {
@@ -771,11 +771,23 @@ impl Agent {
                         .definitions()
                         .into_iter()
                         .filter(|definition| {
-                            model_tools && self.turn_skills().tool_allowed(&definition.name)
+                            model_tools
+                                && self.turn_skills().tool_allowed(&definition.name)
+                                && self
+                                    .host_tool_bridge
+                                    .as_ref()
+                                    .is_none_or(|b| b.builtin_permitted(&definition.name))
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if model_tools && let Some(bridge) = self.host_tool_bridge.as_ref() {
+                for host_def in bridge.host_tool_definitions() {
+                    if !definitions.iter().any(|d| d.name == host_def.name) {
+                        definitions.push(host_def);
+                    }
+                }
+            }
             let resource_text = self
                 .active_resources
                 .as_ref()
@@ -972,11 +984,20 @@ impl Agent {
                 &definitions,
                 &prepared.turns,
             );
+            let input_breakdown = self.breakdown_cache.compute_cached(
+                Some(&instructions),
+                &definitions,
+                &prepared.turns,
+            );
             let started_ms = unix_time_ms();
             let mut first_token_ms = None;
+            let mut phase_tracker = super::telemetry::StreamPhaseTracker::new(started_ms);
+            let live_sink_ref = self.live_tool_sink.clone();
+            let mut synthesized_events: Vec<super::AgentEvent> = Vec::new();
             let completion =
                 self.backend
                     .complete_with_request_control(request, &mut control, &mut |event| {
+                        let now = unix_time_ms();
                         if first_token_ms.is_none()
                             && matches!(
                                 event,
@@ -985,16 +1006,124 @@ impl Agent {
                                     | ProviderEvent::ToolCallDelta { .. }
                             )
                         {
-                            first_token_ms = Some(unix_time_ms());
+                            first_token_ms = Some(now);
+                        }
+                        for syn in phase_tracker.observe(&event, now) {
+                            let ev = match syn {
+                                super::telemetry::SynthesizedReasoning::Start { block_index } => {
+                                    super::AgentEvent::ReasoningStart {
+                                        turn_id: turn_id.to_owned(),
+                                        block_index,
+                                    }
+                                }
+                                super::telemetry::SynthesizedReasoning::Done {
+                                    block_index,
+                                    text,
+                                } => super::AgentEvent::ReasoningDone {
+                                    turn_id: turn_id.to_owned(),
+                                    block_index,
+                                    text,
+                                    signature: None,
+                                },
+                            };
+                            if let Some(sink) = &live_sink_ref {
+                                sink(ev);
+                            } else {
+                                synthesized_events.push(ev);
+                            }
                         }
                         provider_sink(event)?;
                         Ok(())
                     });
+            let completed_ms = unix_time_ms();
+            let (phase_metrics, trailing_reasoning) = phase_tracker.finish(completed_ms);
+            if let Some(super::telemetry::SynthesizedReasoning::Done { block_index, text }) =
+                trailing_reasoning
+            {
+                let sig = completion.as_ref().ok().and_then(|c| {
+                    c.annotations.iter().find_map(|ann| {
+                        (ann.get("type").and_then(Value::as_str) == Some("reasoning"))
+                            .then(|| {
+                                ann.get("signature")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .flatten()
+                    })
+                });
+                let ev = super::AgentEvent::ReasoningDone {
+                    turn_id: turn_id.to_owned(),
+                    block_index,
+                    text,
+                    signature: sig,
+                };
+                if let Some(sink) = &live_sink_ref {
+                    sink(ev);
+                } else {
+                    synthesized_events.push(ev);
+                }
+            }
+            for ev in synthesized_events {
+                self.events.push(ev);
+            }
             let timing = crate::trajectory::RequestTiming {
                 started_ms,
                 first_token_ms,
-                completed_ms: unix_time_ms(),
+                completed_ms,
             };
+            let model_label = completion
+                .as_ref()
+                .ok()
+                .and_then(|c| c.model.clone())
+                .or_else(|| self.model.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let provider_label = self.backend.name().to_owned();
+            let telemetry_ev = match &completion {
+                Ok(c) => super::telemetry::ModelRequestTelemetry::for_success(
+                    turn_id,
+                    provider_label.clone(),
+                    model_label.clone(),
+                    None,
+                    "primary",
+                    tool_iterations as u32,
+                    u32::from(overflow_retried),
+                    c.stop_reason,
+                    c.usage,
+                    phase_metrics,
+                    input_breakdown,
+                ),
+                Err(err) => super::telemetry::ModelRequestTelemetry::for_error(
+                    turn_id,
+                    provider_label.clone(),
+                    model_label.clone(),
+                    None,
+                    "primary",
+                    tool_iterations as u32,
+                    u32::from(overflow_retried),
+                    matches!(err, BackendError::ContextOverflow { .. }),
+                    err.code(),
+                    matches!(
+                        err,
+                        BackendError::StreamTransient { .. }
+                            | BackendError::Transport(_)
+                            | BackendError::DeadlineExceeded
+                            | BackendError::HeaderTimeout(_)
+                            | BackendError::HttpStatus {
+                                status: 429 | 500..=599,
+                                ..
+                            }
+                    ),
+                    phase_metrics,
+                    input_breakdown,
+                ),
+            };
+            super::emit_tool_event(
+                &mut self.events,
+                self.live_tool_sink.as_ref(),
+                super::AgentEvent::ModelUsage {
+                    telemetry: Box::new(telemetry_ev),
+                },
+            );
             let previous = self
                 .last_request_fingerprint
                 .as_ref()
@@ -1011,6 +1140,29 @@ impl Agent {
                 self.last_request_fingerprint = Some((session_id, fingerprint));
             }
             pump.finish()?;
+            if let Ok(c) = &completion
+                && let Some(usage) = c.usage
+            {
+                let cwd = self
+                    .tools
+                    .as_ref()
+                    .map(|r| r.context.workspace_root().to_path_buf())
+                    .unwrap_or_else(|| {
+                        std::path::PathBuf::from(self.session.header().cwd.as_str())
+                    });
+                let sid = self.session.session_id();
+                let _ = self
+                    .usage_ledger
+                    .record_turn(&crate::usage_ledger::UsageTurnRecord {
+                        session_id: sid,
+                        cwd: &cwd,
+                        provider: &provider_label,
+                        model: &model_label,
+                        started_ms,
+                        completed_ms,
+                        usage,
+                    });
+            }
             if let Some(error) = admission_error {
                 return Err(error);
             }

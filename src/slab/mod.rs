@@ -11,6 +11,7 @@ pub mod ffi;
 pub mod gc;
 pub mod roslab;
 pub mod spine;
+pub mod usage_ffi;
 pub mod vm;
 
 pub use abi::{

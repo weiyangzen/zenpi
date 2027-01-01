@@ -40,12 +40,19 @@ pub(crate) struct WorkerLease(File);
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // Closing only our descriptor may retain flock through a concurrent
-        // fork's inherited descriptor until exec. Release on every owner path,
-        // including recovery probes and preparation failures.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // Closing only our descriptor may retain flock through a concurrent
+            // fork's inherited descriptor until exec. Release on every owner path,
+            // including recovery probes and preparation failures.
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::win32::unlock_file_sentinel(&self.0);
         }
     }
 }
@@ -175,33 +182,55 @@ pub(crate) fn key(project: &str, session: &str, tab: &str, slot: u16) -> Result<
 }
 
 fn directory(path: &Path, private: bool) -> Result<PathBuf, String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    match builder.create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & (if private { 0o077 } else { 0o022 }) != 0
-        || path.canonicalize().map_err(|error| error.to_string())? != path
+    #[cfg(unix)]
     {
-        return Err("worker journal directory must be canonical, private and user-owned".into());
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & (if private { 0o077 } else { 0o022 }) != 0
+            || path.canonicalize().map_err(|error| error.to_string())? != path
+        {
+            return Err(
+                "worker journal directory must be canonical, private and user-owned".into(),
+            );
+        }
+        Ok(path.to_owned())
     }
-    Ok(path.to_owned())
+    #[cfg(not(unix))]
+    {
+        let _ = private;
+        std::fs::create_dir_all(path).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err("worker journal directory must be a non-symlink directory".into());
+        }
+        Ok(path.to_owned())
+    }
 }
 
 fn private_file(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    metadata.is_file()
-        && !metadata.file_type().is_symlink()
-        && metadata.nlink() == 1
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.mode() & 0o077 == 0
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.nlink() == 1
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file() && !metadata.file_type().is_symlink()
+    }
 }
 
 fn validate_journal(path: &Path) -> Result<(), String> {
@@ -214,15 +243,22 @@ fn validate_journal(path: &Path) -> Result<(), String> {
 
 /// Read a retired worker journal without preparing an Agent, lease or directory.
 pub(crate) fn read_existing_journal(path: &Path) -> Result<crate::session::SessionStore, String> {
-    use std::os::unix::fs::MetadataExt;
     let parent = path.parent().ok_or("worker journal has no directory")?;
     let directory = std::fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
-    if !directory.is_dir()
-        || directory.file_type().is_symlink()
-        || directory.uid() != unsafe { libc::geteuid() }
-        || directory.mode() & 0o077 != 0
-        || parent.canonicalize().map_err(|error| error.to_string())? != parent
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        if !directory.is_dir()
+            || directory.file_type().is_symlink()
+            || directory.uid() != unsafe { libc::geteuid() }
+            || directory.mode() & 0o077 != 0
+            || parent.canonicalize().map_err(|error| error.to_string())? != parent
+        {
+            return Err("unsafe worker journal directory".into());
+        }
+    }
+    #[cfg(not(unix))]
+    if !directory.is_dir() || directory.file_type().is_symlink() {
         return Err("unsafe worker journal directory".into());
     }
     validate_journal(path)?;
@@ -234,12 +270,20 @@ pub(crate) fn read_existing_journal(path: &Path) -> Result<crate::session::Sessi
         .map_err(|error| error.to_string())?;
     validate_journal(path)?;
     let after = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if metadata.dev() != after.dev()
-        || metadata.ino() != after.ino()
-        || metadata.len() != after.len()
-        || metadata.mtime() != after.mtime()
-        || metadata.mtime_nsec() != after.mtime_nsec()
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.dev() != after.dev()
+            || metadata.ino() != after.ino()
+            || metadata.len() != after.len()
+            || metadata.mtime() != after.mtime()
+            || metadata.mtime_nsec() != after.mtime_nsec()
+        {
+            return Err("worker journal changed during observation".into());
+        }
+    }
+    #[cfg(not(unix))]
+    if metadata.len() != after.len() {
         return Err("worker journal changed during observation".into());
     }
     Ok(journal)
@@ -250,18 +294,30 @@ fn lease(path: &Path) -> Result<WorkerLease, String> {
 }
 
 pub(crate) fn existing_lease(path: &Path) -> Result<Option<WorkerLease>, String> {
-    use std::os::unix::fs::MetadataExt;
     let parent = path.parent().ok_or("worker lease has no directory")?;
     match std::fs::symlink_metadata(parent) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
-        Ok(metadata)
-            if metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.mode() & 0o077 == 0
-                && parent.canonicalize().map_err(|error| error.to_string())? == parent => {}
-        _ => return Err("worker lease directory must be canonical, private and user-owned".into()),
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o077 != 0
+                    || parent.canonicalize().map_err(|error| error.to_string())? != parent
+                {
+                    return Err(
+                        "worker lease directory must be canonical, private and user-owned".into(),
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err("worker lease directory must be a non-symlink directory".into());
+            }
+        }
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -271,34 +327,48 @@ pub(crate) fn existing_lease(path: &Path) -> Result<Option<WorkerLease>, String>
 }
 
 fn open_lease(path: &Path, create: bool) -> Result<WorkerLease, String> {
-    use std::os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    };
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|error| error.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|error| error.to_string())?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     let actual = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !private_file(&metadata)
-        || !private_file(&actual)
-        || metadata.dev() != actual.dev()
-        || metadata.ino() != actual.ino()
+    #[cfg(unix)]
     {
-        return Err("worker lease must be a private regular file without aliases".into());
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        if !private_file(&metadata)
+            || !private_file(&actual)
+            || metadata.dev() != actual.dev()
+            || metadata.ino() != actual.ino()
+        {
+            return Err("worker lease must be a private regular file without aliases".into());
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("worker journal already has an execution owner".into());
+        }
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("worker journal already has an execution owner".into());
+    #[cfg(windows)]
+    {
+        if !private_file(&metadata) || !private_file(&actual) {
+            return Err("worker lease must be a private regular file".into());
+        }
+        crate::win32::lock_file_sentinel(&file, false)
+            .map_err(|_| "worker journal already has an execution owner".to_owned())?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (&metadata, &actual);
+        return Err("worker lease locking unsupported on this platform".into());
     }
     Ok(WorkerLease(file))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{project_workspace::ProjectOwnerPool, session::SessionStore};

@@ -25,13 +25,17 @@ use crate::{
 };
 
 mod attachments;
+pub mod bg_tasks;
 pub mod btw;
 mod cli;
 mod cli_auth;
 mod compaction;
+pub mod history_hydrate;
 mod hooks;
+pub mod host_config;
 mod selection;
 mod session_ops;
+pub mod telemetry;
 mod tools_exec;
 mod turn_loop;
 
@@ -507,6 +511,54 @@ pub enum AgentEvent {
     Warning {
         message: String,
     },
+    /// Unified reasoning block lifecycle synthesized across all protocols (`P1-8`).
+    ReasoningStart {
+        turn_id: String,
+        block_index: u32,
+    },
+    ReasoningDone {
+        turn_id: String,
+        block_index: u32,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    /// Full-dimension per-request model usage & streaming telemetry (`P0-4`).
+    ModelUsage {
+        telemetry: Box<telemetry::ModelRequestTelemetry>,
+    },
+    /// Full-dimension per-tool-call telemetry (`P0-4`).
+    ToolUsage {
+        telemetry: Box<telemetry::ToolExecutionTelemetry>,
+    },
+    /// Unified auto/manual compaction lifecycle events (`P1-10`).
+    CompactionStarted {
+        trigger: String,
+        before_tokens: u64,
+    },
+    CompactionCompleted {
+        trigger: String,
+        compacted: bool,
+        before_tokens: u64,
+        after_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        boundary_seq: u64,
+    },
+    /// Unified subagent lifecycle event (`P1-9`).
+    Subagent {
+        phase: String,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Emitted when pending approval requests are invalidated by turn cancel/end (`P1-6`).
+    ApprovalCancelled {
+        request_ids: Vec<String>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -646,6 +698,21 @@ pub struct Agent {
     /// Global zenpi directory probed for `AGENTS.md`/`SYSTEM.md` (ZE-230).
     /// Project owners use `$ZENPI_HOME`; bare embedders opt in explicitly.
     system_prompt_home: Option<PathBuf>,
+    /// Compact (`<= 16 B`, `+0 B` idle heap, `+0` FDs) Pi-v3 usage-only ledger (`ZPP-024`).
+    usage_ledger: crate::usage_ledger::UsageLedger,
+    /// Dynamic in-memory-only host overrides (`ZPP-026`, never persisted to disk/WAL).
+    host_overrides: host_config::HostRuntimeOverrides,
+    /// Optional lock-free host tool delegation & opt-in hook bridge (`ZPP-029`).
+    host_tool_bridge: Option<std::sync::Arc<crate::headless::host_bridge::HostToolBridge>>,
+    /// Optional shared runtime permission mode (`ZPP-029`, updated mid-turn outside `Mutex<Agent>`).
+    runtime_permissions:
+        Option<std::sync::Arc<crate::headless::host_bridge::RuntimePermissionState>>,
+    /// Optional background shell task supervisor (`ZPP-029`, outside `Mutex<Agent>`).
+    bg_tasks: Option<std::sync::Arc<bg_tasks::BgTaskManager>>,
+    /// Optional subagent cancellation registry (`ZPP-029`, outside `Mutex<Agent>`).
+    subagent_cancels: Option<std::sync::Arc<crate::headless::host_bridge::SubagentCancelRegistry>>,
+    /// Incremental `O(1)` 8-category input token breakdown cache (`ZPP-028`).
+    breakdown_cache: telemetry::IncrementalBreakdownCache,
 }
 
 /// ZS1-187: identical repeated calls allowed per turn before the excess is

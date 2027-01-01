@@ -53,6 +53,7 @@ fn try_synergy_subcommand(args: &[String]) -> Option<Result<(), String>> {
         Some("ssh") => Some(cmd_ssh(&args[1..])),
         Some("profile") => Some(cmd_profile(&args[1..])),
         Some("btw") => Some(cmd_btw(&args[1..])),
+        Some("usage") => Some(cmd_usage(&args[1..])),
         _ => None,
     }
 }
@@ -715,5 +716,64 @@ fn cmd_btw(args: &[String]) -> Result<(), String> {
             "read_only": matches!(tier, BtwExecutionTier::IntraProcessReadOnly),
         })
     );
+    Ok(())
+}
+
+fn cmd_usage(args: &[String]) -> Result<(), String> {
+    let mut as_json = false;
+    let mut since: Option<String> = None;
+    let mut until: Option<String> = None;
+    let mut root: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--since" => {
+                i += 1;
+                since = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--since requires YYYY-MM-DD".to_owned())?
+                        .clone(),
+                );
+            }
+            "--until" => {
+                i += 1;
+                until = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--until requires YYYY-MM-DD".to_owned())?
+                        .clone(),
+                );
+            }
+            "--root" => {
+                i += 1;
+                root =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        "--root requires a directory path".to_owned()
+                    })?));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: zenpi usage [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--root PATH]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+        i += 1;
+    }
+    let root = root
+        .or_else(zenpi::usage_ledger::default_usage_root)
+        .ok_or_else(|| "unable to determine usage directory; pass --root PATH".to_owned())?;
+    let report =
+        zenpi::usage_ledger::aggregate_usage_dir(&root, since.as_deref(), until.as_deref())
+            .map_err(|e| format!("scan usage `{}`: {e}", root.display()))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", zenpi::usage_ledger::format_usage_human(&report));
+    }
     Ok(())
 }

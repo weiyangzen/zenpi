@@ -72,7 +72,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 - [x] [ZPP-005] Execute Business Occam's Razor Prune (`teardown`): hard-delete 9 disposable/domain modules (`src/diagnostics.rs`, `src/persona.rs`, `src/exploration.rs`, `src/goal_daemon.rs`, `src/domain_execution.rs`, `src/domain_store.rs`, `src/domains.rs`, `src/runtime_intent.rs`, `src/sync.rs`) and their obsolete tests while moving `"domains.jsonl"` exclusion into `src/session.rs` (`src/remote/sessions.rs`), preserving historical `persona_selected`/runtime-intent session decode & headless `request_fingerprint` normalization, and returning deterministic retired-command errors in `src/slash.rs`/`src/headless.rs`; slim `src/resources.rs` (drop port-lease & resource-bus UI projections while keeping headless `/resources`), `src/b3.rs` (keep handoffs/digests), `src/governance.rs` (keep budgets/fail-closed controls), and remove `arch_owners`/`arch.jsonl` duplication from `src/project_workspace.rs` & `src/worktree/` plus retired `--goal-*` CLI flags from `src/core.rs`
   - layer: L2
   - teardown: true
-  - depends_on: [zpm#ZPM-002, zpm#ZPM-004, ZPP-003, ZPP-004]
+  - depends_on: [zpm#ZPM-002, zpm#ZPM-004]
   - owned_paths: src/diagnostics.rs, src/persona.rs, src/exploration.rs, src/goal_daemon.rs, src/domain_execution.rs, src/domain_store.rs, src/domains.rs, src/runtime_intent.rs, src/sync.rs, src/b3.rs, src/resources.rs, src/governance.rs, src/core.rs, src/headless.rs, src/session.rs, src/slash.rs, src/project_workspace.rs, src/worktree/, src/remote/sessions.rs, verify/gates/gate_zpp_v4_occam_prune.sh
   - oracle: verify/gates/gate_zpp_v4_occam_prune.sh
   - tier: T2
@@ -84,7 +84,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-006] Collapse Duplicate Layout Engines (`src/layout.rs` -> `src/synergy/bento/`) & Add `herdr` BSP Ergonomics: fold `TabId`, `PaneId`, responsive breakpoints, `ColumnRatios`, `LayoutPreset`, and legacy `LayoutPreferences` migration from `src/layout.rs` (`1,767` LOC) into a single modular `src/synergy/bento/` engine and delete `src/layout.rs`; fix preset-switch `collapsed` slot normalization so `PresetLayoutSpec::validate` never rejects mode/preset switches; separate v1 wire slot IDs (100% preserved for `zenterm`) from live pane capabilities; add `herdr`-learned insulated `prev_focus` MRU history, predictive `panes_after_split` PTY sizing, overlap-first directional focus (`find_in_direction`), outer-edge fallback keyboard resize, and `topology_signature` for stale-drag safety
   - layer: L2
-  - depends_on: [zpm#ZPM-004, ZPP-001, ZPP-005]
+  - depends_on: [ZPP-005]
   - owned_paths: src/layout.rs, src/synergy/bento.rs, src/synergy/bento/, src/config.rs, verify/gates/gate_zpp_v4_layout_unify.sh
   - oracle: verify/gates/gate_zpp_v4_layout_unify.sh
   - tier: T2
@@ -96,7 +96,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-007] Build `HeadlessAgentBridge` v1, 2,000-Agent Registry Index, Durable Cursor Separation & PTY Alt-Screen/Job-Control Polish (`src/synergy/{mod.rs,bridge.rs,agent_graph.rs,durable.rs}`, `src/dag.rs`, `src/pty_shell.rs`): implement real `HeadlessAgentBridge` v1 (`peek`, `attach`, `steer`, `approve`, `cancel`, `resume` over LF-JSONL) and host-side `AgentRegistry` indexing `2,000+` agents with bounded filter/sort AST (`depth <= 8`, `nodes <= 64`) and bounded `AgentGraphSnapshot` window projection; separate PTY byte offsets, headless event sequences, and historical `goal_daemons` decode in `src/synergy/durable.rs` (never resuming retired `goal:<target>` keys); remove unconditional `--auto` child spawn in `src/dag.rs` (inherit explicit policy + separate stderr); add `?1049h/l` alt-screen tracking, combining-mark preservation, and `herdr`-learned `(pid, start_token)` background job-control tracking in `src/pty_shell.rs`
   - layer: L2
-  - depends_on: [ZPP-002, ZPP-004, ZPP-005, ZPP-006]
+  - depends_on: [ZPP-006]
   - owned_paths: src/synergy/mod.rs, src/synergy/bridge.rs, src/synergy/agent_graph.rs, src/synergy/durable.rs, src/dag.rs, src/pty_shell.rs, verify/gates/gate_zpp_v4_bridge_durable.sh
   - oracle: verify/gates/gate_zpp_v4_bridge_durable.sh
   - tier: T2
@@ -109,7 +109,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 - [x] [ZPP-008] Integrate Deduplicated Core, Protocol, Tooling & Trajectory KV-Cache Engine from PRs #16/#17/#19 (`teardown`): verify PR #16 control-char sanitization in `src/tool_output.rs` (`tests/stage1_tool_output.rs`); fix `BlueprintGate::compile` `src/tools.rs:201` hardcoded `120_000` cap to `MAX_COMMAND_TIMEOUT_MS` (`86_400_000`) without regressing `ZE-201` optional no-default semantics (`tests/tools.rs`); add `Usage.reasoning_tokens`/`new`/`reports_cache` in `src/backend.rs` and DeepSeek/Anthropic-proxy/OpenAI/Gemini breakdowns in `src/protocols/{mod,anthropic,google}.rs`; add UI-independent `src/trajectory.rs` (hardening `wire_metadata` for `content_refs`/`annotations`/`native_history`), `src/core.rs` per-request `RequestFingerprint` + TTFT (clearing `pending_request_metadata` on entry), mandatory hidden `dd22b8b1` `src/context.rs` `estimate_tokens` `"request"` exclusion, `/trajectory` in `src/slash.rs` + `src/headless.rs`, `pub mod trajectory;` in `src/lib.rs`, and 4 MiB-bounded `DagStore::snapshot` / `to_agent_graph_snapshot_bounded` in `src/dag.rs`
   - layer: L2
   - teardown: true
-  - depends_on: [zpm#ZPM-005, zpm#ZPM-007, ZPP-005, ZPP-007]
+  - depends_on: [zpm#ZPM-005, zpm#ZPM-007]
   - owned_paths: src/lib.rs, src/tool_output.rs, src/tools.rs, src/backend.rs, src/protocols/, src/trajectory.rs, src/core.rs, src/context.rs, src/slash.rs, src/headless.rs, src/dag.rs, tests/stage1_tool_output.rs, tests/tools.rs, verify/gates/gate_zpp_v4_pr_core.sh
   - oracle: verify/gates/gate_zpp_v4_pr_core.sh
   - tier: T2
@@ -183,7 +183,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-014] Zenterm-Parity L1 Tab & L2 Page Layered Profile Spec (`TabPageProfileSpec v1`), 3-State `PageResidency` & SubTab/Recovery Checkpointing (`src/synergy/profile.rs`, `src/synergy/mod.rs`, `src/config.rs`, `src/project_workspace/`, `src/worktree/subtab.rs`, `tests/tab_page_profile.rs`): implement sparse 3-layer `EffectiveProfile::resolve(global, tab_override, page_override, explicit_confirm)` in `src/synergy/profile.rs` (`#![forbid(unsafe_code)]`, zero leaf deps, mirrored cleanly to `zenterm` `Workspace/Tab.meta["agent_profile"]`) supporting `provider_profile`, `model`, `reasoning_effort`, `approval_mode` (non-escalating child/page guard matching Lean 4 `ProfileCascadeV1`, preserving `ZPP-007`+`OC-002`), `tools_policy`, `accent` (`AccentToken` 6-color parity), `env_refs` (**allowlisted variable/auth-slot names ONLY — `0` literal values, hard-rejecting `LD_*`/`DYLD_*`/`PATH`/`HOME`/`SSH_*`/`GIT_SSH*`**), `memory_tier` (`Resident | LazyHibernate | EphemeralBtw`), and `layout_template` (`Freeform | PresetTemplate(kind)` — excluding `Solo` & workspace-global `Dashboard` per `zenterm` `V182` Flaw `F1`); extend `ProjectTab`/`ProjectWorkspace`, authoritative L2 `src/worktree/subtab.rs::HostSubtab`, and `SessionRecoverySnapshot` (`src/synergy/mod.rs`) with forward-compat sparse overrides; implement **3-state `PageResidency::{Active, BusyBackground, Hibernated}`** (hibernating ONLY when `phase == Idle && pending_approvals == 0 && pinned_btw == 0`, preserving active streams/approvals/pinned `/btw` in `BusyBackground` while trimming cold pages to `<= 3 KiB` dirty RAM & `< 2 ms` wake); lock in `tests/tab_page_profile.rs`
   - layer: L6
-  - depends_on: [zpm#ZPM-011, ZPP-012]
+  - depends_on: [zpm#ZPM-011]
   - owned_paths: src/synergy/profile.rs, src/synergy/mod.rs, src/config.rs, src/project_workspace/, src/worktree/subtab.rs, tests/tab_page_profile.rs, verify/gates/gate_zpp_v6_profiles.sh
   - oracle: verify/gates/gate_zpp_v6_profiles.sh
   - tier: T2
@@ -195,7 +195,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-015] Rust Extreme Asymmetric Non-Shrinking WORM `PROT_READ` Engine (`SlabABI v1`), Exact `32B` `SpineEntryV1`, Hard-Link Lineage GC & Blob/Legacy Compat (`src/slab/`, `src/lib.rs`, `src/session.rs`, `src/session_tree.rs`, `src/protocols/blob_store.rs`, `tests/slab_prefix_cache.rs`): implement pure `#![forbid(unsafe_code)]` Little-Endian `SlabABI v1` byte codecs in `src/slab/abi.rs` (`64B` `SlabHeaderV1`, `64B` `TurnFrameHeaderV1` with all **8 `RecordKind`s**, `RelSpan32`, `blob_ref_count`, `16B` `ContentAtomV1`, `64B` `SpineHeaderV1`, **exact `32B` zero-padding `SpineEntryV1`**, `256B` `BranchManifestV1`, Castagnoli CRC32C); isolate all OS VM syscalls inside ONE audited module `src/slab/vm.rs` (`<= 240 LOC`: **Strict Non-Shrinking WORM Inode Law** — `0` `ftruncate` on live slabs eliminating macOS `flock`-on-`close` `SIGBUS`, `0` `SYS_mseal` on dynamic VMAs, `O_NOFOLLOW`/`S_IFREG`/`st_size >= len` + `mmap(PROT_READ, MAP_SHARED)` + immediate `close(fd)`, dynamic `Arc<MmapSegment>` remap on growth, runtime `4K`/`16K` page size, Linux `MADV_DONTNEED`, macOS `MADV_FREE_REUSABLE`/`MADV_FREE_REUSE`); implement crash-atomic cross-process commit (`fallocate`/`F_PREALLOCATE` with `fst_offset=0` → `pwrite(frame)` advancing `st_size` → `pwrite(32B SpineEntryV1)`), `fs::hard_link` `deps/` + `EXDEV` range-copy/`clonefile` fallback, `MAX_EXTENT_CHAIN = 8` tiny-tail coalescing, and copy-compact + `unlink(old)` GC in `src/slab/{mod,extent,spine,gc}.rs`; upgrade `SessionStore`/`fork_at_tree_leaf` (`src/session.rs`, `src/session_tree.rs`) with lazy `TurnView<'_>` API + legacy `<path>.jsonl` auto-detect; wire `HAS_BLOBS` `.slab` ref scanning into `MediaBlobStore::gc` (`src/protocols/blob_store.rs`); lock multi-process physical page sharing, torn-tail recovery, parent-delete, `EXDEV`, and shared Lean `slab_abi_v1.tsv` golden parity in `tests/slab_prefix_cache.rs`
   - layer: L6
-  - depends_on: [zpm#ZPM-011, ZPP-012]
+  - depends_on: [zpm#ZPM-011]
   - owned_paths: src/slab/, src/lib.rs, src/session.rs, src/session_tree.rs, src/protocols/blob_store.rs, tests/slab_prefix_cache.rs, verify/gates/gate_zpp_v6_slab.sh
   - oracle: verify/gates/gate_zpp_v6_slab.sh
   - tier: T3
@@ -231,7 +231,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-018] Harden Chat SSE/JSON Streaming, Long-Reasoning Bounds, DeepSeek Builtin Catalog & Recoverable Malformed Tool-Call Turn Loop for Issues `#21`–`#24` (`src/backend.rs`, `src/protocols/chat.rs`, `src/providers/registry.rs`, `src/core/turn_loop.rs`, `src/core/compaction.rs`, `tests/deepseek_chat_resilience.rs`, `tests/stage1_chat_stream.rs`, `tests/pi_kernel_parity.rs`): tolerate strictly no-op post-`finish_reason` choice deltas (`finish_reason: null` with empty/null content, reasoning, refusal, and tool calls) while still rejecting late substantive payloads or conflicting terminal reasons (`#21`); raise `MAX_REASONING_BYTES` from `64 KiB` to `512 KiB` with O(1) incremental text-length folding in `Reasoning::fold()`, verbatim signed `native_history` replay, and `64 KiB` display-only `"reasoning"` preview capping to respect `MAX_SESSION_RECORD_BYTES = 1 MiB` (`#22`); register `"deepseek-chat"` and `"deepseek-v4.1-flash"` alongside `"deepseek-flash"` and `"deepseek-reasoner"` in `ModelRegistry` with `131_072 / 65_536 / reasoning=true / Builtin` (`#23`); convert valid-ID/name malformed or non-object Chat tool-call JSON arguments into non-dispatched host-annotated `malformed_tool_call` entries (`ToolCallDone` suppressed, provider spoofing rejected) refused in `turn_loop.rs` with `ToolErrorCode::InvalidArguments` so models self-correct instead of aborting, treat Turn-0 `StopReason::Length` with reasoning as a valid truncated completion rather than `EmptyResponse`, and honor explicit `model_overrides.max_output_tokens > 8192` in `explicit_output_limit` (`#24`); lock all four fixes and security invariants in `tests/deepseek_chat_resilience.rs`
   - layer: L10
-  - depends_on: [zpm#ZPM-013, ZPP-016]
+  - depends_on: [zpm#ZPM-013]
   - owned_paths: src/backend.rs, src/protocols/chat.rs, src/providers/registry.rs, src/core/turn_loop.rs, src/core/compaction.rs, tests/deepseek_chat_resilience.rs, tests/stage1_chat_stream.rs, tests/pi_kernel_parity.rs, verify/gates/gate_zpp_v61_deepseek.sh
   - oracle: verify/gates/gate_zpp_v61_deepseek.sh
   - tier: T2
@@ -243,7 +243,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-019] Harden OpenAI/GPT Responses Function Tool Encoding (`strict: false`), `edit_file` Placeholder Parsing, Recoverable Malformed Responses Tool Calls & GPT-6.2 Builtin Catalog for Issue `#25` (`src/protocols/responses.rs`, `src/tools.rs`, `src/providers/registry.rs`, `tests/gpt_responses_tool_resilience.rs`): emit `"strict": false` on Responses API function tool definitions so OpenAI's default `strict: true` grammar never deadlocks optional-parameter tools (`edit_file`, `read_file`, `search_files`, `run_command`); harden `parse_edit_hunks()` in `src/tools.rs` to ignore `null` union fields and tolerate empty placeholder `old: ""`/`new: ""` alongside non-empty `edits` (or empty `edits: []` alongside non-empty `old`) while still rejecting genuinely conflicting non-empty `old`/`new` + `edits`; mirror `#24`'s host-owned `MALFORMED_TOOL_CALL_ANNOTATION` recovery into `src/protocols/responses.rs` (suppressing `ToolCallDone`, rejecting provider spoofing, preserving structural fail-closed checks); register `gpt-6.2`, `gpt-6.2-sol`, and `gpt-6.2-astra` in `ModelRegistry` (`openai` + `openai-codex`, `272_000` ctx / `128_000` max output / `xhigh` + `max`); lock offline coverage in `tests/gpt_responses_tool_resilience.rs`
   - layer: L12
-  - depends_on: [zpm#ZPM-015, ZPP-018]
+  - depends_on: [zpm#ZPM-015]
   - owned_paths: src/protocols/responses.rs, src/protocols/mod.rs, src/tools.rs, src/providers/registry.rs, tests/gpt_responses_tool_resilience.rs, verify/gates/gate_zpp_v62_gpt_responses.sh
   - oracle: verify/gates/gate_zpp_v62_gpt_responses.sh
   - tier: T2
@@ -255,7 +255,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-020] Fix Multi-Hunk `edit_file` Disk Budget Accounting & Optional Active-Turn Auto-Compaction Resilience for Issue `#26` (`src/core/tools_exec.rs`, `src/core/compaction.rs`, `tests/multihunk_edit_compaction_resilience.rs`, `verify/gates/gate_zpp_v63_multihunk_compaction.sh`): extend `workspace_write_budget_bytes()` to sum byte lengths across `edits[i]["new"]` (and optional top-level `"new"`) while treating `null` placeholders cleanly; convert malformed built-in `write_file`/`edit_file` arguments in `prepare_tool()` into recoverable `ToolErrorCode::InvalidArguments` tool failures (charging 0 disk bytes, never executing) while keeping unknown third-party `WorkspaceWrite` tools fail-closed; honor explicit `model_overrides.max_output_tokens` in semantic compaction when `reserved_output_tokens` is at default `8192`; on optional (`!required`) early threshold auto-compaction during an active turn (`active_turn_id.is_some()`), retain the previous checkpoint, record `context_compaction_skipped`, and continue with `unchanged` if summary validation fails (keeping manual `/compact` and required over-budget/forced compaction strictly fail-closed); lock all invariants in `tests/multihunk_edit_compaction_resilience.rs`
   - layer: L14
-  - depends_on: [zpm#ZPM-017, ZPP-019]
+  - depends_on: [zpm#ZPM-017]
   - owned_paths: src/core/tools_exec.rs, src/core/compaction.rs, tests/multihunk_edit_compaction_resilience.rs, verify/gates/gate_zpp_v63_multihunk_compaction.sh
   - oracle: verify/gates/gate_zpp_v63_multihunk_compaction.sh
   - tier: T2
@@ -267,7 +267,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-021] Fix Responses Reasoning Item/Byte Bounds, Default Full Model Context Windows & Ciphertext-Free Token Estimation for Issue `#27` (`src/protocols/responses.rs`, `src/context.rs`, `src/core/mod.rs`, `src/core/session_ops.rs`, `src/core/compaction.rs`, `tests/long_reasoning_context_bounds.rs`, `verify/gates/gate_zpp_v64_context_reasoning.sh`): raise `MAX_RESPONSES_REASONING_ITEMS` to `256` and `MAX_RESPONSES_REASONING_BYTES` to `768 KiB`, dedup `id`-less reasoning items by value in `push_unique_reasoning_item()`, cap display-only `"reasoning"` summaries at `64 KiB`, and gracefully omit oversized fresh `native_history` replay blobs while keeping non-reasoning checks and journal replay validation strictly fail-closed; add `context_budget_explicit` on `Agent` so default headless/TUI/solo sessions inherit full `272K`/`200K`/`1M` model windows while explicit `set_context_budget()` and unknown-model `32K/4K` caps are unchanged; strip opaque `encrypted_content`/local audit metadata and avoid `TurnRole::Tool` `model_text` double-counting in `estimate_single_turn_bytes()`; lock all fixes in `tests/long_reasoning_context_bounds.rs`
   - layer: L16
-  - depends_on: [zpm#ZPM-019, ZPP-020]
+  - depends_on: [zpm#ZPM-019]
   - owned_paths: src/protocols/responses.rs, src/protocols/mod.rs, src/context.rs, src/providers/registry.rs, src/governance.rs, src/core/mod.rs, src/core/session_ops.rs, src/core/selection.rs, src/core/compaction.rs, src/core/turn_loop.rs, tests/long_reasoning_context_bounds.rs, tests/gpt_responses_tool_resilience.rs, verify/gates/gate_zpp_v64_context_reasoning.sh
   - oracle: verify/gates/gate_zpp_v64_context_reasoning.sh
   - tier: T2
@@ -279,7 +279,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-022] Classify Transient Responses SSE `Request blocked.` & Gateway Stream Errors as Retryable `StreamTransient` for Issue `#28` (`src/backend.rs`, `tests/responses_stream_transient_retry.rs`, `verify/gates/gate_zpp_v65_stream_retry.sh`): expand `is_stream_transient_text()` in `src/backend.rs` to recognize `"request blocked"`, `"stream disconnected"`, `"connection reset"`, `"bad gateway"`, `"gateway timeout"`, `"too many requests"`, `"concurrency limit exceeded"`, `"timeout waiting for account"`, `"model_unavailable"`, and `"no available accounts"`; add `stream_transient_retry_after_ms()` (`1_000ms` floor on edge-block / quota / concurrency markers, `None` on general transient markers) wired into `BackendError::provider_error()`; preserve fail-closed non-retry behavior for permanent `invalid_request_error`/`invalid_prompt` and post-delta stream failures (`emitted == true`); lock end-to-end mock-HTTP retry & multi-turn Agent recovery in `tests/responses_stream_transient_retry.rs`
   - layer: L18
-  - depends_on: [zpm#ZPM-021, ZPP-021]
+  - depends_on: [zpm#ZPM-021]
   - owned_paths: src/backend.rs, tests/responses_stream_transient_retry.rs, verify/gates/gate_zpp_v65_stream_retry.sh
   - oracle: verify/gates/gate_zpp_v65_stream_retry.sh
   - tier: T2
@@ -291,7 +291,7 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
 
 - [x] [ZPP-023] Accept Chat Completions `finish_reason="repeat"` as Truncated `StopReason::Length` for Issue `#30` (`src/protocols/chat.rs`, `tests/chat_repeat_finish_resilience.rs`, `verify/gates/gate_zpp_v66_chat_repeat.sh`): introduce `is_truncated_chat_finish_reason()` in `src/protocols/chat.rs` matching `"length" | "repeat"` across both SSE streaming (`Stream::event`, `Stream::finish`) and non-streaming JSON (`validate_json`, `chat_json_completion`); map `"repeat"` to `StopReason::Length` while preserving exact `{"type":"chat_finish_reason","finish_reason":"repeat"}` annotation, ensuring truncated/in-flight tool calls are refused rather than executed and reasoning-only turns do not trigger `EmptyResponse`, while keeping `"content_filter"` and arbitrary unknown finish reasons fail-closed; lock all streaming/JSON/multi-turn Agent invariants in `tests/chat_repeat_finish_resilience.rs`
   - layer: L20
-  - depends_on: [zpm#ZPM-023, ZPP-022]
+  - depends_on: [zpm#ZPM-023]
   - owned_paths: src/protocols/chat.rs, tests/chat_repeat_finish_resilience.rs, verify/gates/gate_zpp_v66_chat_repeat.sh
   - oracle: verify/gates/gate_zpp_v66_chat_repeat.sh
   - tier: T2
@@ -300,6 +300,102 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - estimate_basis: src/protocols/chat.rs (~30) + tests/chat_repeat_finish_resilience.rs (~270) + gate_zpp_v66_chat_repeat.sh (~20)
   - capability: [chat-repeat-finish-resilience, deepseek-stream-resilience]
   - canon: [C-ZPI-V66-CHAT-REPEAT-SPEC]
+
+- [x] [ZPP-024] Dual Rust & RaisinLang Zero-JS Pi-v3 Usage-Only Ledger, Native `zenpi usage` CLI & `<= 5`-GPR FFI (`src/usage_ledger.rs`, `src/slab/usage_ffi.rs`, `src/slab/mod.rs`, `src/main.rs`, `src/config.rs`, `src/core/btw.rs`, `tests/usage_ledger_interop.rs`): implement `#![forbid(unsafe_code)]` stateless zero-FD `$ZENPI_HOME/usage/sessions/YYYY-MM-DD/<sanitized_session_id>.jsonl` (`0600` + `O_NOFOLLOW`, `create_new` atomic header+turn vs `O_APPEND` turn, `+0 B` idle RSS, zero prompts/secrets, sanitized project basename `"cwd"`, conservation-exact `input = sat_sub(sat_sub(in, cache_r), cache_w)` eliminating Anthropic `cacheWrite` double-count); bind `raisin_usage_normalize`/`raisin_usage_encode_turn`/`raisin_usage_scan_jsonl` in `src/slab/usage_ffi.rs` (`<= 60 LOC`, leaving `src/slab/ffi.rs` at `96 <= 120 LOC`) with clean pure-Rust fallback; expose `usage_ledger = "pi_v3" | "off"` in `ConfigFile`, `ZENPI_USAGE_LEDGER`, `--no-usage-ledger`, `/btw` ledger accounting, and single-pass `64 KiB`-buffered native `zenpi usage [--json] [--since] [--until] [--root]` CLI; prove `0`-byte Rust == Raisin FFI parity across `10,000+` records, 80-way concurrency, and midnight rollover in `tests/usage_ledger_interop.rs` via `verify/gates/gate_zpp_v67_usage_ledger.sh`
+  - layer: L23
+  - depends_on: [zpm#ZPM-025]
+  - owned_paths: src/usage_ledger.rs, src/slab/usage_ffi.rs, src/slab/mod.rs, src/main.rs, src/config.rs, src/core/btw.rs, tests/usage_ledger_interop.rs, verify/gates/gate_zpp_v67_usage_ledger.sh
+  - oracle: verify/gates/gate_zpp_v67_usage_ledger.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 940
+  - estimate_basis: src/usage_ledger.rs (~460) + src/slab/usage_ffi.rs & mod.rs (~65) + src/config.rs, main.rs & btw.rs wiring (~95) + tests/usage_ledger_interop.rs & gate (~320)
+  - capability: [usage-ledger-pi-v3-dual, raisin-slab-ffi-bridge]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL, C-RAISIN-V14-USAGE-SPEC]
+
+- [x] [ZPP-025] Zero-Crate Windows Native Support (`LockFileEx` High Sentinel, Job Object, `PeekNamedPipe`, `ws2_32::select`) & Cross-Repo Unix Guards (`src/win32.rs`, `src/session.rs`, `src/tools.rs`, `src/extension_runtime.rs`, `src/external_editor.rs`, `src/worktree/worker.rs`, `src/auth/resolve.rs`): implement raw `kernel32`/`ws2_32` FFI in `src/win32.rs` (`LockFileEx`/`UnlockFileEx` 1-byte sentinel at `0x7FFF_FFFF_FFFF_FFFE` avoiding mandatory read-lock collision, `CreateJobObjectW`/`SetInformationJobObject` with compile-time `size_of` assertion `144`/`112` & `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`, PowerShell/`cmd.exe`/Git Bash shell runner + `PeekNamedPipe`, `ws2_32::select`); guard all unguarded Unix-only imports across `external_editor.rs`, `worktree/worker.rs`, `auth/resolve.rs`, and `extension_runtime.rs` via `verify/gates/gate_zpp_v67_windows.sh`
+  - layer: L23
+  - depends_on: [zpm#ZPM-025]
+  - owned_paths: src/win32.rs, src/session.rs, src/tools.rs, src/extension_runtime.rs, src/external_editor.rs, src/worktree/worker.rs, src/auth/resolve.rs, verify/gates/gate_zpp_v67_windows.sh
+  - oracle: verify/gates/gate_zpp_v67_windows.sh
+  - tier: T2
+  - budget: loc<1600
+  - est_loc: 760
+  - estimate_basis: src/win32.rs (~420) + Windows hooks & Unix guards across session/tools/extension/editor/worker/auth (~280) + gate (~60)
+  - capability: [windows-native-headless]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-030] CLI `--version`/`--auto-resume`/`--slim-events`/`--no-usage-ledger`/`--max-resident-sessions`, Enriched `config doctor --json`, `check_modes.py` & Windows CI Smoke (`src/core/{cli,cli_auth}.rs`, `tools/check_modes.py`, `.github/workflows/ci.yml`, `tests/win32_and_doctor.rs`): add `--version`/`-V` (immediate exit 0), `--auto-resume`, `--slim-events`, `--no-usage-ledger`, and `--max-resident-sessions`; enrich `config doctor --json` with `version`, `platform` (`os`, `arch`), `protocol_version`, `supported_protocol_versions`, and `capabilities` (preserving exit-code contract for `tests/config.rs`); update `tools/check_modes.py` to `src/core/cli.rs` + `[Tui, Solo, Headless]` and add `windows-smoke` CI job to `.github/workflows/ci.yml`; lock in `tests/win32_and_doctor.rs` via `verify/gates/gate_zpp_v67_cli_doctor.sh`
+  - layer: L23
+  - depends_on: [ZPP-025]
+  - owned_paths: src/core/cli.rs, src/core/cli_auth.rs, tools/check_modes.py, .github/workflows/ci.yml, tests/win32_and_doctor.rs, verify/gates/gate_zpp_v67_cli_doctor.sh
+  - oracle: verify/gates/gate_zpp_v67_cli_doctor.sh
+  - tier: T2
+  - budget: loc<1000
+  - est_loc: 460
+  - estimate_basis: cli.rs & cli_auth.rs (~190) + check_modes.py & ci.yml (~60) + tests/win32_and_doctor.rs & gate (~210)
+  - capability: [windows-native-headless, zenwork-headless-v3-parity]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-026] Stdin-Only Dynamic Host `configure` / `switch_model_config`, `ureq 3.4` Proxy/NoProxy/CA & Host-Staged Multimodal Attachments (`src/core/host_config.rs`, `src/core/attachments.rs`, `src/backend.rs`, `src/backend/transport.rs`, `src/providers/connection.rs`, `src/protocols/blob_store.rs`, `tests/headless_configure_attachments.rs`): implement `HostConfigureRequest` (`provider_id`, `model_id`, `wire_api`, `base_url`, in-memory `auth` + custom CRLF-checked headers, `reasoning_level`, `max_output_tokens`, `context_window` as in-memory `FieldSource::UserOverride`, `http_proxy`/`no_proxy` via `ureq::Proxy::builder`, PEM `ca_cert_path` via `ureq::tls::{TlsConfig, RootCerts, parse_pem}` without direct `rustls`, `system_prompt` override/append, `prompt_cache_key`, `attachment_roots`) with zero disk/WAL secret persistence; wire `#[cfg(windows)]` `ws2_32::select` in `transport.rs`; extend `attachments.rs` & `backend.rs` with host-authorized canonical `attachment_roots` (`O_NOFOLLOW`, `<= 20 MiB`) and inline `base64` / `blob_sha256` sources (`image/*`, `application/pdf`, `text/*`, spilled to `MediaBlobStore` > 256 KiB); lock in `tests/headless_configure_attachments.rs` via `verify/gates/gate_zpp_v67_host_config.sh`
+  - layer: L23
+  - depends_on: [ZPP-025]
+  - owned_paths: src/core/host_config.rs, src/core/attachments.rs, src/backend.rs, src/backend/transport.rs, src/providers/connection.rs, src/protocols/blob_store.rs, tests/headless_configure_attachments.rs, verify/gates/gate_zpp_v67_host_config.sh
+  - oracle: verify/gates/gate_zpp_v67_host_config.sh
+  - tier: T2
+  - budget: loc<2000
+  - est_loc: 1080
+  - estimate_basis: src/core/host_config.rs (~360) + backend/transport/connection proxy/CA/headers/override (~290) + attachments/blob_store host roots & inline base64 (~180) + tests/headless_configure_attachments.rs & gate (~250)
+  - capability: [zenwork-headless-v3-parity, tiered-memory-blob-offload]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-027] Zenwork History Hydration (`hydrate_history`/`import_history`), WORM-Safe Fork/Rewind & Unified Explicit `compact` Protocol (`src/core/history_hydrate.rs`, `src/core/compaction.rs`, `src/core/session_ops.rs`, `src/session_tree.rs`, `tests/headless_history_compact.rs`): implement standardized `hydrate_history` accepting `user`/`assistant`/`tool`/`system` messages with `text`, `reasoning`, `reasoning_signature`, `tool_calls`, `tool_call_id`, `tool_name`, `is_error`, `attachments`, `timestamp_ms`, `model`, `usage`, and `compaction_summary` checkpoints; implement WORM-safe `fork_at_turn` & `rewind_to_turn`/`truncate_after` via `SessionTree` active leaf (`0` `ftruncate` on `.slab`); extend `compaction.rs` with explicit `compact_with_instructions(instructions)` emitting unified `CompactionStarted`/`CompactionCompleted { before_tokens, after_tokens, summary, boundary_seq }` on both manual and auto compaction + recording compaction usage in `UsageLedger`; lock in `tests/headless_history_compact.rs` via `verify/gates/gate_zpp_v67_history_compact.sh`
+  - layer: L23
+  - depends_on: [ZPP-024]
+  - owned_paths: src/core/history_hydrate.rs, src/core/compaction.rs, src/core/session_ops.rs, src/session_tree.rs, tests/headless_history_compact.rs, verify/gates/gate_zpp_v67_history_compact.sh
+  - oracle: verify/gates/gate_zpp_v67_history_compact.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 880
+  - estimate_basis: src/core/history_hydrate.rs (~360) + compaction.rs/session_ops.rs/session_tree.rs (~240) + tests/headless_history_compact.rs & gate (~280)
+  - capability: [zenwork-headless-v3-parity, durable-session-recovery]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-028] Full-Dimension `model_usage`/`turn_usage`/`tool_usage` Telemetry, 8-Category Context Breakdown, Unified Reasoning Events & Turn-Loop UsageLedger Wiring (`src/core/telemetry.rs`, `src/core/turn_loop.rs`, `src/core/tools_exec.rs`, `src/core/mod.rs`, `tests/headless_telemetry_reasoning.rs`): implement `src/core/telemetry.rs` capturing attribution (`provider_id`, `model_id`, `reasoning_level`, `query_source`, `attempt_index`, `retry_count`, `finish_reason`, `context_exceeded`, `error_code`, `retryable`), exact streaming phase spans (`started_at_ms`, `first_token_at_ms`, `completed_at_ms`, `duration_ms`, `time_to_first_token_ms`, `reasoning`/`text`/`tool_input` durations & block counts), explicit token contract flags (`input_tokens_include_cache_read`, `output_tokens_include_reasoning`), `O(1)`-cached 8-category input breakdown (`system_prompt`, `tool_definition`, `user_message`, `injected_context`, `skill_injection`, `tool_io`, `history_reasoning`, `history_reply`), and rich tool telemetry (timing, `exit_code`, `stdout_bytes`/`stderr_bytes`/`output_bytes`, `truncated`, `side_effect`, `approval_status`, `error_code`, `write_file`/`edit_file` `additions`/`deletions`, `command_program`, `skill_name`, passthrough); synthesize `AgentEvent::ReasoningStart`/`ReasoningDone` (preserving `ProviderEvent` golden traces!) and wire `UsageLedger::record_turn` while keeping `turn_loop.rs` & `tools_exec.rs` `<= 1,800` total LOC; lock in `tests/headless_telemetry_reasoning.rs` via `verify/gates/gate_zpp_v67_telemetry.sh`
+  - layer: L24
+  - depends_on: [ZPP-026, ZPP-027]
+  - owned_paths: src/core/telemetry.rs, src/core/turn_loop.rs, src/core/tools_exec.rs, src/core/mod.rs, tests/headless_telemetry_reasoning.rs, verify/gates/gate_zpp_v67_telemetry.sh
+  - oracle: verify/gates/gate_zpp_v67_telemetry.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 960
+  - estimate_basis: src/core/telemetry.rs (~460) + thin hooks in turn_loop.rs/tools_exec.rs/mod.rs (~190) + tests/headless_telemetry_reasoning.rs & gate (~310)
+  - capability: [zenwork-headless-v3-parity, usage-ledger-pi-v3-dual]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-029] Host-Delegated Tool Bridge, Runtime Permissions/Hooks, Subagent Cancel & Background Shell Tasks (`src/headless/{host_bridge,dispatch_host}.rs`, `src/core/bg_tasks.rs`, `src/dag.rs`, `src/approval.rs`, `src/tool_runtime.rs`, `src/protocol.rs`): implement lock-free-of-`Mutex<Agent>` `HostToolBridge` (`tool_delegate_request`/`response`/`cancel` + opt-in `before_tool`/`after_tool` hooks + parallel-safe host tools), mid-turn `set_permission_mode` (`plan`/`build`/`edit`/`yolo`) + denial `reason` & `remember_scope` (`once`/`session`/`rule`) + `approval_cancelled`, unified subagent lifecycle events + `cancel_subagent`, `run_in_background` (`task_id`/`task_output`/`task_stop`), and new `protocol.rs` commands (`configure`, `hydrate_history`, `fork`, `rewind`, `compact`, `tool_delegate_response`, `tool_hook_response`, `set_permission_mode`, `cancel_subagent`, `task_output`, `task_stop`) via `verify/gates/gate_zpp_v67_host_bridge.sh`
+  - layer: L24
+  - depends_on: [ZPP-030]
+  - owned_paths: src/headless/host_bridge.rs, src/headless/dispatch_host.rs, src/core/bg_tasks.rs, src/dag.rs, src/approval.rs, src/tool_runtime.rs, src/protocol.rs, verify/gates/gate_zpp_v67_host_bridge.sh
+  - oracle: verify/gates/gate_zpp_v67_host_bridge.sh
+  - tier: T2
+  - budget: loc<2400
+  - est_loc: 1380
+  - estimate_basis: host_bridge.rs & dispatch_host.rs (~680) + bg_tasks.rs/dag.rs/approval.rs/tool_runtime.rs/protocol.rs (~640) + gate (~60)
+  - capability: [zenwork-headless-v3-parity, headless-agent-bridge-v1, subagent-session-bus]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
+
+- [x] [ZPP-031] Zero-DOM `--slim-events`, Pinned-Active Multi-Session LRU Router, Replay Secret Redaction, Wire Integration & Protocol Contract Doc (`src/headless/{slim,session_router,dispatch,async_loop,event_buffer,replay,mod}.rs`, `Docs/HEADLESS_PROTOCOL_CONTRACT.md`, `tests/headless_zenwork_bridge.rs`): implement zero-DOM `SlimDeltaEnvelope` (`--slim-events` / `event_format: "slim"` skipping delta WAL writes & `view`/`project`/`block`), single-process multi-session `session_id` routing with pinned-active LRU eviction + `trim_allocator_heaps()`, secret redaction in `replay.rs` for `configure`, thin wire hooks across `dispatch`/`async_loop`/`event_buffer`/`mod` keeping every `src/headless/*.rs <= 1,600` prod LOC, and standalone `Docs/HEADLESS_PROTOCOL_CONTRACT.md`; lock all P0–P2 end-to-end headless flows in `tests/headless_zenwork_bridge.rs` via `verify/gates/gate_zpp_v67_headless_bridge.sh`
+  - layer: L24
+  - depends_on: [ZPP-028, ZPP-029]
+  - owned_paths: src/headless/slim.rs, src/headless/session_router.rs, src/headless/dispatch.rs, src/headless/async_loop.rs, src/headless/event_buffer.rs, src/headless/replay.rs, src/headless/mod.rs, Docs/HEADLESS_PROTOCOL_CONTRACT.md, tests/headless_zenwork_bridge.rs, verify/gates/gate_zpp_v67_headless_bridge.sh
+  - oracle: verify/gates/gate_zpp_v67_headless_bridge.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 1120
+  - estimate_basis: slim.rs & session_router.rs (~420) + thin hooks in dispatch/async_loop/event_buffer/replay/mod (~160) + HEADLESS_PROTOCOL_CONTRACT.md (~240) + tests/headless_zenwork_bridge.rs & gate (~300)
+  - capability: [zenwork-headless-v3-parity, headless-agent-bridge-v1]
+  - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
 
 ## Decisions
 

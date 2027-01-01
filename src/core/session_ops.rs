@@ -294,6 +294,13 @@ impl Agent {
             worker_admission_operation: None,
             live_owners: crate::session::LiveSessionRegistry::default(),
             system_prompt_home: None,
+            usage_ledger: crate::usage_ledger::UsageLedger::default(),
+            host_overrides: super::host_config::HostRuntimeOverrides::default(),
+            host_tool_bridge: None,
+            runtime_permissions: None,
+            bg_tasks: None,
+            subagent_cancels: None,
+            breakdown_cache: super::telemetry::IncrementalBreakdownCache::default(),
         };
         for operation in recovered {
             agent.events.push(AgentEvent::Error {
@@ -304,6 +311,182 @@ impl Agent {
             });
         }
         agent
+    }
+
+    pub fn set_usage_ledger(&mut self, ledger: crate::usage_ledger::UsageLedger) {
+        self.usage_ledger = ledger;
+    }
+
+    pub fn usage_ledger_mut(&mut self) -> &mut crate::usage_ledger::UsageLedger {
+        &mut self.usage_ledger
+    }
+
+    pub fn host_overrides(&self) -> &super::host_config::HostRuntimeOverrides {
+        &self.host_overrides
+    }
+
+    pub fn attach_host_bridge(
+        &mut self,
+        bridge: std::sync::Arc<crate::headless::host_bridge::HostToolBridge>,
+    ) {
+        self.host_tool_bridge = Some(bridge);
+    }
+
+    pub fn attach_runtime_permissions(
+        &mut self,
+        perms: std::sync::Arc<crate::headless::host_bridge::RuntimePermissionState>,
+    ) {
+        self.runtime_permissions = Some(perms);
+    }
+
+    pub fn attach_bg_tasks(&mut self, bg: std::sync::Arc<super::bg_tasks::BgTaskManager>) {
+        if let Some(runtime) = self.tools.as_mut() {
+            runtime.context = runtime
+                .context
+                .clone()
+                .with_bg_tasks(std::sync::Arc::clone(&bg));
+        }
+        self.bg_tasks = Some(bg);
+    }
+
+    pub fn attach_subagent_cancels(
+        &mut self,
+        cancels: std::sync::Arc<crate::headless::host_bridge::SubagentCancelRegistry>,
+    ) {
+        self.subagent_cancels = Some(cancels);
+    }
+
+    /// Apply a dynamic host-injected configuration (`configure` / `switch_model_config`)
+    /// strictly in process memory with zero secrets persisted to disk/WAL (`ZPP-026`).
+    pub fn apply_host_configure(
+        &mut self,
+        req: &super::host_config::HostConfigureRequest,
+    ) -> Result<super::host_config::HostConfigureReceipt, AgentError> {
+        if self.phase == AgentPhase::Closed {
+            return Err(AgentError::Closed);
+        }
+        if self.phase != AgentPhase::Idle {
+            return Err(AgentError::NotIdle);
+        }
+        let (network, attachment_roots) = req
+            .validate_and_extract()
+            .map_err(AgentError::InvalidTurn)?;
+        let backend_rebuilt = req.base_url.is_some()
+            || req.auth.is_some()
+            || req.wire_api.is_some()
+            || req.http_proxy.is_some()
+            || req.ca_cert_path.is_some()
+            || !req.custom_headers.is_empty();
+        let (provider_id, model_id, wire_api_str, base_url_str) = if backend_rebuilt {
+            let built =
+                crate::backend::OpenAiCompatibleBackend::from_host_configure(req, &network)?;
+            let model_name = built.model().to_owned();
+            let wire_name = format!("{:?}", built.wire_api()).to_ascii_lowercase();
+            let endpoint_str = built.endpoint().to_owned();
+            self.backend = Box::new(built);
+            self.model = Some(model_name.clone());
+            (
+                req.provider_id.clone().unwrap_or_else(|| "openai".into()),
+                model_name,
+                wire_name,
+                endpoint_str,
+            )
+        } else {
+            if let Some(model) = req
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.model = Some(model.to_owned());
+            }
+            (
+                req.provider_id
+                    .clone()
+                    .unwrap_or_else(|| self.backend.name().to_owned()),
+                self.model.clone().unwrap_or_default(),
+                req.wire_api.clone().unwrap_or_else(|| "current".into()),
+                req.base_url.clone().unwrap_or_default(),
+            )
+        };
+        if let Some(window) = req.context_window {
+            let reserved = req
+                .max_output_tokens
+                .unwrap_or(self.context_budget.reserved_output_tokens)
+                .min(window.saturating_sub(1).max(1));
+            self.set_context_budget(crate::context::ContextBudget {
+                max_tokens: window,
+                reserved_output_tokens: reserved,
+            });
+        }
+        if let Some(override_prompt) = &req.system_prompt_override {
+            self.host_overrides.system_prompt_override = Some(override_prompt.clone());
+        }
+        if let Some(append_prompt) = &req.system_prompt_append {
+            self.host_overrides.system_prompt_append = Some(append_prompt.clone());
+        }
+        if let Some(cache_key) = &req.prompt_cache_key {
+            self.host_overrides.prompt_cache_key = Some(cache_key.clone());
+        }
+        if let Some(roots) = attachment_roots {
+            self.host_overrides.attachment_roots = roots;
+        }
+        self.host_overrides.network = network.clone();
+        let system_prompt_mode = if self.host_overrides.system_prompt_override.is_some() {
+            "override"
+        } else if self.host_overrides.system_prompt_append.is_some() {
+            "append"
+        } else {
+            "default"
+        };
+        Ok(super::host_config::HostConfigureReceipt {
+            provider_id,
+            model_id,
+            wire_api: wire_api_str,
+            base_url: base_url_str,
+            auth_configured: req
+                .auth
+                .as_ref()
+                .is_some_and(super::host_config::HostAuth::is_configured),
+            custom_header_keys: network.custom_headers.keys().cloned().collect(),
+            reasoning_level: req.reasoning_level.clone(),
+            max_output_tokens: req.max_output_tokens,
+            context_window: req.context_window,
+            proxy_configured: network.http_proxy.is_some(),
+            ca_cert_configured: network.ca_cert_pem.is_some(),
+            system_prompt_mode: system_prompt_mode.into(),
+            prompt_cache_key_set: self.host_overrides.prompt_cache_key.is_some(),
+            attachment_roots_count: self.host_overrides.attachment_roots.len(),
+            event_format: req.event_format.clone().unwrap_or_else(|| "full".into()),
+        })
+    }
+
+    /// Hydrate existing host chat history (Zenwork compatibility `P0-3`).
+    pub fn hydrate_history(
+        &mut self,
+        req: &super::history_hydrate::HydrateHistoryRequest,
+    ) -> Result<super::history_hydrate::HydrateHistoryReceipt, AgentError> {
+        if self.phase == AgentPhase::Closed {
+            return Err(AgentError::Closed);
+        }
+        if self.phase != AgentPhase::Idle {
+            return Err(AgentError::NotIdle);
+        }
+        super::history_hydrate::hydrate_session_history(&mut self.session, req)
+    }
+
+    /// WORM-safe rewind / truncate_after / branch fork via `SessionTree` active leaf (`0` `ftruncate`).
+    pub fn rewind_to_turn(
+        &mut self,
+        target_turn_id: &str,
+    ) -> Result<super::history_hydrate::SessionBranchReceipt, AgentError> {
+        if self.phase == AgentPhase::Closed {
+            return Err(AgentError::Closed);
+        }
+        if self.phase != AgentPhase::Idle {
+            return Err(AgentError::NotIdle);
+        }
+        super::history_hydrate::rewind_session_to_turn(&mut self.session, target_turn_id)
     }
 
     /// Persist terminal interruption markers for operations left open by a

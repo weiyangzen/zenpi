@@ -439,4 +439,27 @@ impl BtwEngine {
         transport::read_bytes(resp.body_mut(), 4 * 1024 * 1024, cancelled)
             .map_err(|e| e.to_string())
     }
+
+    /// Best-effort Pi-v3 usage-ledger recording for a completed `/btw` request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_btw_usage(
+        ledger: &mut crate::usage_ledger::UsageLedger,
+        session_id: &str,
+        cwd: &std::path::Path,
+        provider: &str,
+        model: &str,
+        started_ms: u64,
+        completed_ms: u64,
+        usage: crate::backend::Usage,
+    ) -> bool {
+        ledger.record_turn(&crate::usage_ledger::UsageTurnRecord {
+            session_id,
+            cwd,
+            provider,
+            model,
+            started_ms,
+            completed_ms,
+            usage,
+        })
+    }
 }

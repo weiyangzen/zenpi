@@ -558,6 +558,7 @@ mod tests {
     };
     use std::cell::Cell;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{
         Arc, Barrier,
@@ -618,6 +619,7 @@ mod tests {
     }
     fn fixture(oauth: bool, ttl: u64) -> (tempfile::TempDir, CredentialStore, ValidatedRoute) {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store =
             CredentialStore::new(dir.path().canonicalize().unwrap().join("auth.json")).unwrap();
@@ -1136,15 +1138,23 @@ mod tests {
         let mut admission = |_, _: &RequestScope| Ok(());
         let mut control = self::control(&route, &mut admission);
         let mut http = |_: &codex::RefreshRequest, _: &RequestControl<'_>| {
+            #[cfg(unix)]
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             Ok(tokens(60_000))
         };
-        assert!(matches!(
-            resolver.resolve_with(&route, &mut control, 0, None, &mut http),
-            Err(AuthError::StorageFailed)
-        ));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(metadata(&store).state, CredentialState::RefreshInFlight);
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                resolver.resolve_with(&route, &mut control, 0, None, &mut http),
+                Err(AuthError::StorageFailed)
+            ));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(metadata(&store).state, CredentialState::RefreshInFlight);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&path, &resolver, &mut control, &mut http, &store);
+        }
     }
 
     #[test]
@@ -1340,6 +1350,7 @@ mod tests {
     #[test]
     fn initial_anonymous_and_legacy_do_not_read_or_create_store() {
         let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory
             .path()

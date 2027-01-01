@@ -241,6 +241,17 @@ Example:
 {"type":"shutdown","id":"s-1"}
 ```
 
+### Headless v6.7 Engine Capabilities (Zenwork Parity `#29` & Built-in Pi-v3 Usage Ledger)
+
+See [`Docs/HEADLESS_PROTOCOL_CONTRACT.md`](Docs/HEADLESS_PROTOCOL_CONTRACT.md) for the complete machine-readable JSONL contract:
+
+- **Windows Native Support (Zero New Crates)**: Raw `kernel32`/`ws2_32` FFI (`LockFileEx` high sentinel `0x7FFF_FFFF_FFFF_FFFE`, Win32 Job Object `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`, `PeekNamedPipe`, `ws2_32::select`, PowerShell/`cmd.exe`/Git Bash), `zenpi --version`, and enriched `zenpi config doctor --json` (`version`, `platform`, `protocol_version`, `supported_protocol_versions`, `capabilities`).
+- **Dynamic Host Configuration & Staged Attachments**: In-memory stdin `configure` / `switch_model_config` (in-memory auth, custom headers, `http_proxy`/`no_proxy`, PEM `ca_cert_path`, `system_prompt_override`/`append`, `prompt_cache_key`, zero secrets persisted to disk/WAL), host-authorized `attachment_roots`, and inline `base64`/`blob_sha256` payloads.
+- **History Compatibility & Compaction**: `hydrate_history` / `import_history`, WORM-safe `fork` / `rewind` / `truncate_after` via `SessionTree` (`0` `ftruncate`), `--auto-resume`, and explicit `compact { instructions? }` sharing `compaction_started`/`compaction_completed`.
+- **Full-Dimension Telemetry & Reasoning**: `model_usage` (attribution, TTFT, streaming phase durations/block counts, explicit token inclusion flags, `O(1)` 8-category input breakdown), `tool_usage` (timing, exit codes, byte counts, line diff additions/deletions, program/skill), and unified `reasoning_start`/`reasoning_delta`/`reasoning_done`.
+- **Host Tool Bridge, Permissions, Subagents, BG Tasks & Scale**: Lock-free-of-`Mutex<Agent>` `register_tools` / `tool_delegate_request`/`response`/`cancel`, opt-in `before_tool`/`after_tool` hooks, immediate mid-turn `set_permission_mode` (`plan`/`build`/`edit`/`yolo`), `cancel_subagent`, `run_command { run_in_background: true }` + `task_output`/`task_stop`, zero-DOM `--slim-events`, and single-process multi-session LRU routing (`--max-resident-sessions N`).
+- **Zero-JS Pi-v3 Usage-Only Ledger (`zenpi usage`)**: Stateless zero-FD append to `$ZENPI_HOME/usage/sessions/YYYY-MM-DD/<sanitized_session_id>.jsonl` (`0600` + `O_NOFOLLOW`, `<= 16 B` inline / `+0 B` idle heap, zero prompts/secrets/full-paths; configurable via `usage_ledger = "pi_v3" | "off"`, `ZENPI_USAGE_LEDGER=off`, or `--no-usage-ledger`), scanned natively by `zenpi usage [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--root PATH]` with optional Lean-4-certified Raisin Wave-25 native Mach-O/ELF FFI (`--features raisin-slab`, `0`-byte parity).
+
 ### Development
 
 ```bash

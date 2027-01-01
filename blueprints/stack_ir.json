@@ -4,35 +4,30 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "2f157e52ce6e7f63d14d100ddd31ba80dd39f97f34da70c681c0e21183d327b0"
+      "sha256": "6959a069ca8b489ac2836c43a3b68b9b3556d025ea3f08525cf81de8b48f0a65"
     },
     {
       "blueprint_id": "zpo",
       "path": "blueprints/03_Leaf_SshRecovery_Ops_Blueprint.md",
       "role": "leaf",
-      "sha256": "a4ee0c36dc31cc921ef87dcf4b2a0c63b7a70e2e702469e3027808fccb1d6fc7"
+      "sha256": "18502d7cc88d9dd57b0e018ca55f471db2a8cec19fded5f10190115c0535d060"
     },
     {
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "e2ba805c5f7e0103b11dbaeae4db380fe34bf751892fb5596f3730da81c1cbdb"
+      "sha256": "e7aea047d6b746e2f6d6c79fc99c3a92697f905eae66573239e5da3a5e38fa0b"
     },
     {
       "blueprint_id": "zpt",
       "path": "blueprints/02_Leaf_TuiCraft_Bento_Blueprint.md",
       "role": "leaf",
-      "sha256": "5b0bd62c4430de8d7cfc435f62d6dfb3f774ec01aa47070a44f049157810e0d4"
+      "sha256": "2c0109ac69428b59cf23f8573f86fe6de7eec9c2a1fc7ff8b9d1f154331ddc4a"
     }
   ],
   "budget_enforcement": "empirical",
   "default_budget_loc_cap": 5000,
   "edges": [
-    {
-      "from": "zpm#ZPM-001",
-      "kind": "local",
-      "to": "zpm#ZPM-002"
-    },
     {
       "from": "zpm#ZPM-001",
       "kind": "local",
@@ -70,11 +65,6 @@
     },
     {
       "from": "zpm#ZPM-002",
-      "kind": "local",
-      "to": "zpm#ZPM-005"
-    },
-    {
-      "from": "zpm#ZPM-002",
       "kind": "cross",
       "to": "zpp#ZPP-005"
     },
@@ -86,32 +76,12 @@
     {
       "from": "zpm#ZPM-004",
       "kind": "local",
-      "to": "zpm#ZPM-005"
-    },
-    {
-      "from": "zpm#ZPM-004",
-      "kind": "local",
       "to": "zpm#ZPM-007"
     },
     {
       "from": "zpm#ZPM-004",
       "kind": "cross",
-      "to": "zpo#ZPO-004"
-    },
-    {
-      "from": "zpm#ZPM-004",
-      "kind": "cross",
       "to": "zpp#ZPP-005"
-    },
-    {
-      "from": "zpm#ZPM-004",
-      "kind": "cross",
-      "to": "zpp#ZPP-006"
-    },
-    {
-      "from": "zpm#ZPM-004",
-      "kind": "cross",
-      "to": "zpt#ZPT-005"
     },
     {
       "from": "zpm#ZPM-005",
@@ -131,11 +101,6 @@
     {
       "from": "zpm#ZPM-007",
       "kind": "local",
-      "to": "zpm#ZPM-008"
-    },
-    {
-      "from": "zpm#ZPM-007",
-      "kind": "local",
       "to": "zpm#ZPM-009"
     },
     {
@@ -144,24 +109,9 @@
       "to": "zpp#ZPP-008"
     },
     {
-      "from": "zpm#ZPM-007",
-      "kind": "cross",
-      "to": "zpt#ZPT-010"
-    },
-    {
       "from": "zpm#ZPM-008",
       "kind": "local",
       "to": "zpm#ZPM-010"
-    },
-    {
-      "from": "zpm#ZPM-009",
-      "kind": "local",
-      "to": "zpm#ZPM-010"
-    },
-    {
-      "from": "zpm#ZPM-009",
-      "kind": "cross",
-      "to": "zpo#ZPO-005"
     },
     {
       "from": "zpm#ZPM-009",
@@ -169,29 +119,9 @@
       "to": "zpp#ZPP-009"
     },
     {
-      "from": "zpm#ZPM-009",
-      "kind": "cross",
-      "to": "zpt#ZPT-011"
-    },
-    {
-      "from": "zpm#ZPM-009",
-      "kind": "cross",
-      "to": "zpt#ZPT-012"
-    },
-    {
       "from": "zpm#ZPM-010",
       "kind": "local",
       "to": "zpm#ZPM-011"
-    },
-    {
-      "from": "zpm#ZPM-010",
-      "kind": "local",
-      "to": "zpm#ZPM-012"
-    },
-    {
-      "from": "zpm#ZPM-011",
-      "kind": "local",
-      "to": "zpm#ZPM-012"
     },
     {
       "from": "zpm#ZPM-011",
@@ -204,24 +134,9 @@
       "to": "zpp#ZPP-015"
     },
     {
-      "from": "zpm#ZPM-011",
-      "kind": "cross",
-      "to": "zpt#ZPT-014"
-    },
-    {
       "from": "zpm#ZPM-012",
       "kind": "local",
       "to": "zpm#ZPM-013"
-    },
-    {
-      "from": "zpm#ZPM-012",
-      "kind": "local",
-      "to": "zpm#ZPM-014"
-    },
-    {
-      "from": "zpm#ZPM-013",
-      "kind": "local",
-      "to": "zpm#ZPM-014"
     },
     {
       "from": "zpm#ZPM-013",
@@ -234,16 +149,6 @@
       "to": "zpm#ZPM-015"
     },
     {
-      "from": "zpm#ZPM-014",
-      "kind": "local",
-      "to": "zpm#ZPM-016"
-    },
-    {
-      "from": "zpm#ZPM-015",
-      "kind": "local",
-      "to": "zpm#ZPM-016"
-    },
-    {
       "from": "zpm#ZPM-015",
       "kind": "cross",
       "to": "zpp#ZPP-019"
@@ -252,16 +157,6 @@
       "from": "zpm#ZPM-016",
       "kind": "local",
       "to": "zpm#ZPM-017"
-    },
-    {
-      "from": "zpm#ZPM-016",
-      "kind": "local",
-      "to": "zpm#ZPM-018"
-    },
-    {
-      "from": "zpm#ZPM-017",
-      "kind": "local",
-      "to": "zpm#ZPM-018"
     },
     {
       "from": "zpm#ZPM-017",
@@ -274,16 +169,6 @@
       "to": "zpm#ZPM-019"
     },
     {
-      "from": "zpm#ZPM-018",
-      "kind": "local",
-      "to": "zpm#ZPM-020"
-    },
-    {
-      "from": "zpm#ZPM-019",
-      "kind": "local",
-      "to": "zpm#ZPM-020"
-    },
-    {
       "from": "zpm#ZPM-019",
       "kind": "cross",
       "to": "zpp#ZPP-021"
@@ -292,16 +177,6 @@
       "from": "zpm#ZPM-020",
       "kind": "local",
       "to": "zpm#ZPM-021"
-    },
-    {
-      "from": "zpm#ZPM-020",
-      "kind": "local",
-      "to": "zpm#ZPM-022"
-    },
-    {
-      "from": "zpm#ZPM-021",
-      "kind": "local",
-      "to": "zpm#ZPM-022"
     },
     {
       "from": "zpm#ZPM-021",
@@ -314,19 +189,24 @@
       "to": "zpm#ZPM-023"
     },
     {
-      "from": "zpm#ZPM-022",
-      "kind": "local",
-      "to": "zpm#ZPM-024"
-    },
-    {
-      "from": "zpm#ZPM-023",
-      "kind": "local",
-      "to": "zpm#ZPM-024"
-    },
-    {
       "from": "zpm#ZPM-023",
       "kind": "cross",
       "to": "zpp#ZPP-023"
+    },
+    {
+      "from": "zpm#ZPM-024",
+      "kind": "local",
+      "to": "zpm#ZPM-025"
+    },
+    {
+      "from": "zpm#ZPM-025",
+      "kind": "cross",
+      "to": "zpp#ZPP-024"
+    },
+    {
+      "from": "zpm#ZPM-025",
+      "kind": "cross",
+      "to": "zpp#ZPP-025"
     },
     {
       "from": "zpo#ZPO-001",
@@ -344,19 +224,9 @@
       "to": "zpm#ZPM-002"
     },
     {
-      "from": "zpo#ZPO-003",
-      "kind": "local",
-      "to": "zpo#ZPO-004"
-    },
-    {
       "from": "zpo#ZPO-004",
       "kind": "cross",
       "to": "zpm#ZPM-005"
-    },
-    {
-      "from": "zpo#ZPO-004",
-      "kind": "local",
-      "to": "zpo#ZPO-005"
     },
     {
       "from": "zpo#ZPO-005",
@@ -364,19 +234,9 @@
       "to": "zpm#ZPM-010"
     },
     {
-      "from": "zpo#ZPO-005",
-      "kind": "local",
-      "to": "zpo#ZPO-006"
-    },
-    {
       "from": "zpo#ZPO-006",
       "kind": "cross",
       "to": "zpm#ZPM-012"
-    },
-    {
-      "from": "zpp#ZPP-001",
-      "kind": "cross",
-      "to": "zpm#ZPM-002"
     },
     {
       "from": "zpp#ZPP-001",
@@ -395,11 +255,6 @@
     },
     {
       "from": "zpp#ZPP-001",
-      "kind": "local",
-      "to": "zpp#ZPP-006"
-    },
-    {
-      "from": "zpp#ZPP-001",
       "kind": "cross",
       "to": "zpt#ZPT-001"
     },
@@ -410,48 +265,13 @@
     },
     {
       "from": "zpp#ZPP-002",
-      "kind": "cross",
-      "to": "zpm#ZPM-002"
-    },
-    {
-      "from": "zpp#ZPP-002",
-      "kind": "cross",
-      "to": "zpo#ZPO-003"
-    },
-    {
-      "from": "zpp#ZPP-002",
-      "kind": "local",
-      "to": "zpp#ZPP-004"
-    },
-    {
-      "from": "zpp#ZPP-002",
-      "kind": "local",
-      "to": "zpp#ZPP-007"
-    },
-    {
-      "from": "zpp#ZPP-002",
-      "kind": "cross",
-      "to": "zpt#ZPT-003"
-    },
-    {
-      "from": "zpp#ZPP-003",
-      "kind": "cross",
-      "to": "zpm#ZPM-002"
-    },
-    {
-      "from": "zpp#ZPP-003",
       "kind": "local",
       "to": "zpp#ZPP-004"
     },
     {
       "from": "zpp#ZPP-003",
       "kind": "local",
-      "to": "zpp#ZPP-005"
-    },
-    {
-      "from": "zpp#ZPP-004",
-      "kind": "cross",
-      "to": "zpm#ZPM-002"
+      "to": "zpp#ZPP-004"
     },
     {
       "from": "zpp#ZPP-004",
@@ -461,47 +281,12 @@
     {
       "from": "zpp#ZPP-004",
       "kind": "cross",
-      "to": "zpo#ZPO-002"
-    },
-    {
-      "from": "zpp#ZPP-004",
-      "kind": "local",
-      "to": "zpp#ZPP-005"
-    },
-    {
-      "from": "zpp#ZPP-004",
-      "kind": "local",
-      "to": "zpp#ZPP-007"
-    },
-    {
-      "from": "zpp#ZPP-004",
-      "kind": "cross",
       "to": "zpt#ZPT-003"
-    },
-    {
-      "from": "zpp#ZPP-004",
-      "kind": "cross",
-      "to": "zpt#ZPT-004"
-    },
-    {
-      "from": "zpp#ZPP-005",
-      "kind": "cross",
-      "to": "zpo#ZPO-004"
     },
     {
       "from": "zpp#ZPP-005",
       "kind": "local",
       "to": "zpp#ZPP-006"
-    },
-    {
-      "from": "zpp#ZPP-005",
-      "kind": "local",
-      "to": "zpp#ZPP-007"
-    },
-    {
-      "from": "zpp#ZPP-005",
-      "kind": "local",
-      "to": "zpp#ZPP-008"
     },
     {
       "from": "zpp#ZPP-006",
@@ -514,49 +299,14 @@
       "to": "zpt#ZPT-005"
     },
     {
-      "from": "zpp#ZPP-006",
-      "kind": "cross",
-      "to": "zpt#ZPT-006"
-    },
-    {
-      "from": "zpp#ZPP-006",
-      "kind": "cross",
-      "to": "zpt#ZPT-007"
-    },
-    {
-      "from": "zpp#ZPP-007",
-      "kind": "cross",
-      "to": "zpm#ZPM-005"
-    },
-    {
       "from": "zpp#ZPP-007",
       "kind": "cross",
       "to": "zpo#ZPO-004"
     },
     {
       "from": "zpp#ZPP-007",
-      "kind": "local",
-      "to": "zpp#ZPP-008"
-    },
-    {
-      "from": "zpp#ZPP-007",
       "kind": "cross",
       "to": "zpt#ZPT-007"
-    },
-    {
-      "from": "zpp#ZPP-007",
-      "kind": "cross",
-      "to": "zpt#ZPT-008"
-    },
-    {
-      "from": "zpp#ZPP-007",
-      "kind": "cross",
-      "to": "zpt#ZPT-009"
-    },
-    {
-      "from": "zpp#ZPP-008",
-      "kind": "cross",
-      "to": "zpm#ZPM-008"
     },
     {
       "from": "zpp#ZPP-008",
@@ -601,32 +351,7 @@
     {
       "from": "zpp#ZPP-012",
       "kind": "cross",
-      "to": "zpm#ZPM-010"
-    },
-    {
-      "from": "zpp#ZPP-012",
-      "kind": "local",
-      "to": "zpp#ZPP-014"
-    },
-    {
-      "from": "zpp#ZPP-012",
-      "kind": "local",
-      "to": "zpp#ZPP-015"
-    },
-    {
-      "from": "zpp#ZPP-012",
-      "kind": "cross",
       "to": "zpt#ZPT-012"
-    },
-    {
-      "from": "zpp#ZPP-012",
-      "kind": "cross",
-      "to": "zpt#ZPT-013"
-    },
-    {
-      "from": "zpp#ZPP-013",
-      "kind": "cross",
-      "to": "zpm#ZPM-010"
     },
     {
       "from": "zpp#ZPP-013",
@@ -635,18 +360,8 @@
     },
     {
       "from": "zpp#ZPP-014",
-      "kind": "cross",
-      "to": "zpo#ZPO-006"
-    },
-    {
-      "from": "zpp#ZPP-014",
       "kind": "local",
       "to": "zpp#ZPP-017"
-    },
-    {
-      "from": "zpp#ZPP-014",
-      "kind": "cross",
-      "to": "zpt#ZPT-014"
     },
     {
       "from": "zpp#ZPP-015",
@@ -657,16 +372,6 @@
       "from": "zpp#ZPP-016",
       "kind": "local",
       "to": "zpp#ZPP-017"
-    },
-    {
-      "from": "zpp#ZPP-016",
-      "kind": "local",
-      "to": "zpp#ZPP-018"
-    },
-    {
-      "from": "zpp#ZPP-017",
-      "kind": "cross",
-      "to": "zpm#ZPM-012"
     },
     {
       "from": "zpp#ZPP-017",
@@ -684,19 +389,9 @@
       "to": "zpm#ZPM-014"
     },
     {
-      "from": "zpp#ZPP-018",
-      "kind": "local",
-      "to": "zpp#ZPP-019"
-    },
-    {
       "from": "zpp#ZPP-019",
       "kind": "cross",
       "to": "zpm#ZPM-016"
-    },
-    {
-      "from": "zpp#ZPP-019",
-      "kind": "local",
-      "to": "zpp#ZPP-020"
     },
     {
       "from": "zpp#ZPP-020",
@@ -704,19 +399,9 @@
       "to": "zpm#ZPM-018"
     },
     {
-      "from": "zpp#ZPP-020",
-      "kind": "local",
-      "to": "zpp#ZPP-021"
-    },
-    {
       "from": "zpp#ZPP-021",
       "kind": "cross",
       "to": "zpm#ZPM-020"
-    },
-    {
-      "from": "zpp#ZPP-021",
-      "kind": "local",
-      "to": "zpp#ZPP-022"
     },
     {
       "from": "zpp#ZPP-022",
@@ -724,14 +409,54 @@
       "to": "zpm#ZPM-022"
     },
     {
-      "from": "zpp#ZPP-022",
-      "kind": "local",
-      "to": "zpp#ZPP-023"
-    },
-    {
       "from": "zpp#ZPP-023",
       "kind": "cross",
       "to": "zpm#ZPM-024"
+    },
+    {
+      "from": "zpp#ZPP-024",
+      "kind": "local",
+      "to": "zpp#ZPP-027"
+    },
+    {
+      "from": "zpp#ZPP-025",
+      "kind": "local",
+      "to": "zpp#ZPP-026"
+    },
+    {
+      "from": "zpp#ZPP-025",
+      "kind": "local",
+      "to": "zpp#ZPP-030"
+    },
+    {
+      "from": "zpp#ZPP-026",
+      "kind": "local",
+      "to": "zpp#ZPP-028"
+    },
+    {
+      "from": "zpp#ZPP-027",
+      "kind": "local",
+      "to": "zpp#ZPP-028"
+    },
+    {
+      "from": "zpp#ZPP-028",
+      "kind": "local",
+      "to": "zpp#ZPP-031"
+    },
+    {
+      "from": "zpp#ZPP-029",
+      "kind": "local",
+      "to": "zpp#ZPP-031"
+    },
+    {
+      "from": "zpp#ZPP-030",
+      "kind": "local",
+      "to": "zpp#ZPP-029"
+    },
+    {
+      "from": "zpp#ZPP-031",
+      "kind": "cross",
+      "to": "zpm#ZPM-026"
     },
     {
       "from": "zpt#ZPT-001",
@@ -759,24 +484,9 @@
       "to": "zpm#ZPM-002"
     },
     {
-      "from": "zpt#ZPT-004",
-      "kind": "local",
-      "to": "zpt#ZPT-005"
-    },
-    {
       "from": "zpt#ZPT-005",
       "kind": "local",
       "to": "zpt#ZPT-006"
-    },
-    {
-      "from": "zpt#ZPT-005",
-      "kind": "local",
-      "to": "zpt#ZPT-007"
-    },
-    {
-      "from": "zpt#ZPT-005",
-      "kind": "local",
-      "to": "zpt#ZPT-008"
     },
     {
       "from": "zpt#ZPT-006",
@@ -789,11 +499,6 @@
       "to": "zpt#ZPT-008"
     },
     {
-      "from": "zpt#ZPT-007",
-      "kind": "local",
-      "to": "zpt#ZPT-009"
-    },
-    {
       "from": "zpt#ZPT-008",
       "kind": "local",
       "to": "zpt#ZPT-009"
@@ -802,11 +507,6 @@
       "from": "zpt#ZPT-009",
       "kind": "cross",
       "to": "zpm#ZPM-005"
-    },
-    {
-      "from": "zpt#ZPT-009",
-      "kind": "local",
-      "to": "zpt#ZPT-010"
     },
     {
       "from": "zpt#ZPT-010",
@@ -832,11 +532,6 @@
       "from": "zpt#ZPT-013",
       "kind": "cross",
       "to": "zpm#ZPM-010"
-    },
-    {
-      "from": "zpt#ZPT-013",
-      "kind": "local",
-      "to": "zpt#ZPT-014"
     },
     {
       "from": "zpt#ZPT-014",
@@ -866,7 +561,11 @@
     "L18",
     "L19",
     "L20",
-    "L21"
+    "L21",
+    "L22",
+    "L23",
+    "L24",
+    "L25"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1660,6 +1359,68 @@
           "verify",
           "gates",
           "gate_zpm_v66_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 600,
+      "capabilities": [],
+      "est_loc": 280,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-025",
+      "layer": "L22",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_7_HEADLESS_USAGE_SPEC.md"
+        ],
+        [
+          "Docs",
+          "learn",
+          "v67-carbon-grill"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v67_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 350,
+      "capabilities": [
+        "usage-ledger-pi-v3-dual",
+        "windows-native-headless",
+        "zenwork-headless-v3-parity"
+      ],
+      "est_loc": 180,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-026",
+      "layer": "L25",
+      "owned_paths": [
+        [
+          "README.md"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v67_closure.sh"
         ]
       ],
       "role": "master",
@@ -3183,6 +2944,436 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 1800,
+      "capabilities": [
+        "usage-ledger-pi-v3-dual",
+        "raisin-slab-ffi-bridge"
+      ],
+      "est_loc": 940,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-024",
+      "layer": "L23",
+      "owned_paths": [
+        [
+          "src",
+          "usage_ledger.rs"
+        ],
+        [
+          "src",
+          "slab",
+          "usage_ffi.rs"
+        ],
+        [
+          "src",
+          "slab",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "main.rs"
+        ],
+        [
+          "src",
+          "config.rs"
+        ],
+        [
+          "src",
+          "core",
+          "btw.rs"
+        ],
+        [
+          "tests",
+          "usage_ledger_interop.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_usage_ledger.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 1600,
+      "capabilities": [
+        "windows-native-headless"
+      ],
+      "est_loc": 760,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-025",
+      "layer": "L23",
+      "owned_paths": [
+        [
+          "src",
+          "win32.rs"
+        ],
+        [
+          "src",
+          "session.rs"
+        ],
+        [
+          "src",
+          "tools.rs"
+        ],
+        [
+          "src",
+          "extension_runtime.rs"
+        ],
+        [
+          "src",
+          "external_editor.rs"
+        ],
+        [
+          "src",
+          "worktree",
+          "worker.rs"
+        ],
+        [
+          "src",
+          "auth",
+          "resolve.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_windows.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2000,
+      "capabilities": [
+        "zenwork-headless-v3-parity",
+        "tiered-memory-blob-offload"
+      ],
+      "est_loc": 1080,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-026",
+      "layer": "L23",
+      "owned_paths": [
+        [
+          "src",
+          "core",
+          "host_config.rs"
+        ],
+        [
+          "src",
+          "core",
+          "attachments.rs"
+        ],
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "backend",
+          "transport.rs"
+        ],
+        [
+          "src",
+          "providers",
+          "connection.rs"
+        ],
+        [
+          "src",
+          "protocols",
+          "blob_store.rs"
+        ],
+        [
+          "tests",
+          "headless_configure_attachments.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_host_config.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 1800,
+      "capabilities": [
+        "zenwork-headless-v3-parity",
+        "durable-session-recovery"
+      ],
+      "est_loc": 880,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-027",
+      "layer": "L23",
+      "owned_paths": [
+        [
+          "src",
+          "core",
+          "history_hydrate.rs"
+        ],
+        [
+          "src",
+          "core",
+          "compaction.rs"
+        ],
+        [
+          "src",
+          "core",
+          "session_ops.rs"
+        ],
+        [
+          "src",
+          "session_tree.rs"
+        ],
+        [
+          "tests",
+          "headless_history_compact.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_history_compact.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 1800,
+      "capabilities": [
+        "zenwork-headless-v3-parity",
+        "usage-ledger-pi-v3-dual"
+      ],
+      "est_loc": 960,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-028",
+      "layer": "L24",
+      "owned_paths": [
+        [
+          "src",
+          "core",
+          "telemetry.rs"
+        ],
+        [
+          "src",
+          "core",
+          "turn_loop.rs"
+        ],
+        [
+          "src",
+          "core",
+          "tools_exec.rs"
+        ],
+        [
+          "src",
+          "core",
+          "mod.rs"
+        ],
+        [
+          "tests",
+          "headless_telemetry_reasoning.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_telemetry.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 2400,
+      "capabilities": [
+        "zenwork-headless-v3-parity",
+        "headless-agent-bridge-v1",
+        "subagent-session-bus"
+      ],
+      "est_loc": 1380,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-029",
+      "layer": "L24",
+      "owned_paths": [
+        [
+          "src",
+          "headless",
+          "host_bridge.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "dispatch_host.rs"
+        ],
+        [
+          "src",
+          "core",
+          "bg_tasks.rs"
+        ],
+        [
+          "src",
+          "dag.rs"
+        ],
+        [
+          "src",
+          "approval.rs"
+        ],
+        [
+          "src",
+          "tool_runtime.rs"
+        ],
+        [
+          "src",
+          "protocol.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_host_bridge.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 1000,
+      "capabilities": [
+        "windows-native-headless",
+        "zenwork-headless-v3-parity"
+      ],
+      "est_loc": 460,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-030",
+      "layer": "L23",
+      "owned_paths": [
+        [
+          "src",
+          "core",
+          "cli.rs"
+        ],
+        [
+          "src",
+          "core",
+          "cli_auth.rs"
+        ],
+        [
+          "tools",
+          "check_modes.py"
+        ],
+        [
+          ".github",
+          "workflows",
+          "ci.yml"
+        ],
+        [
+          "tests",
+          "win32_and_doctor.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_cli_doctor.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 1800,
+      "capabilities": [
+        "zenwork-headless-v3-parity",
+        "headless-agent-bridge-v1"
+      ],
+      "est_loc": 1120,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-031",
+      "layer": "L24",
+      "owned_paths": [
+        [
+          "src",
+          "headless",
+          "slim.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "session_router.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "dispatch.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "async_loop.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "event_buffer.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "replay.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "mod.rs"
+        ],
+        [
+          "Docs",
+          "HEADLESS_PROTOCOL_CONTRACT.md"
+        ],
+        [
+          "tests",
+          "headless_zenwork_bridge.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v67_headless_bridge.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3946,8 +4137,11 @@
     "trajectory-kv-cache",
     "two-tier-btw-roslab",
     "unified-bento-engine",
+    "usage-ledger-pi-v3-dual",
     "v5-occam-teardown",
-    "v5-perf-streaming"
+    "v5-perf-streaming",
+    "windows-native-headless",
+    "zenwork-headless-v3-parity"
   ],
   "require_empirical_budget": true,
   "schema_version": "b3ehive-stack-ir/v1",
@@ -4019,6 +4213,16 @@
     "zpm#ZPM-022",
     "zpm#ZPM-023",
     "zpp#ZPP-023",
-    "zpm#ZPM-024"
+    "zpm#ZPM-024",
+    "zpm#ZPM-025",
+    "zpp#ZPP-024",
+    "zpp#ZPP-025",
+    "zpp#ZPP-027",
+    "zpp#ZPP-026",
+    "zpp#ZPP-030",
+    "zpp#ZPP-028",
+    "zpp#ZPP-029",
+    "zpp#ZPP-031",
+    "zpm#ZPM-026"
   ]
 }

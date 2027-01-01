@@ -97,6 +97,7 @@ pub(super) struct ReplayState {
     pub(super) owner_epoch: u64,
     pub(super) next_sequence: u64,
     pub(super) acknowledged: u64,
+    pub(super) event_format: super::slim::EventFormat,
 }
 
 /// WAL size that triggers an online rewrite (ZE-303). `ZENPI_WAL_COMPACT_BYTES`
@@ -562,6 +563,17 @@ pub(super) fn request_fingerprint(request: &StdioRequest) -> Result<String, Head
         normalized.text = normalized.message.clone();
     }
     normalized.message = None;
+    // CRITICAL (`P0-TRAP-05`): Never hash or persist raw host-injected API keys,
+    // bearer tokens, secret headers, or proxy credentials into the replay ledger/WAL.
+    if let Some(cfg_val) = normalized.config.take() {
+        if let Ok(parsed) =
+            serde_json::from_value::<crate::core::host_config::HostConfigureRequest>(cfg_val)
+        {
+            normalized.config = Some(parsed.redacted_summary_value());
+        } else {
+            normalized.config = Some(json!({ "redacted": true }));
+        }
+    }
     if is_runtime_intent_request(request) {
         // Runtime intent identity predates the transport WAL and is shared by
         // the two supported wire projections and command/slash aliases.

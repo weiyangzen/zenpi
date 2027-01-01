@@ -721,6 +721,39 @@ fn write_provider_event_line<W: Write>(
     turn_id: Option<String>,
     event: &ProviderEvent,
 ) -> Result<(), HeadlessError> {
+    if replay.event_format == super::slim::EventFormat::Slim {
+        let slim_parts: Option<(&'static str, &str, Option<&str>)> = match event {
+            ProviderEvent::TextDelta { delta } => Some(("text_delta", delta.as_str(), None)),
+            ProviderEvent::ReasoningDelta { delta } => {
+                Some(("reasoning_delta", delta.as_str(), None))
+            }
+            ProviderEvent::ToolCallDelta {
+                call_id,
+                arguments_delta,
+                ..
+            } => Some((
+                "tool_call_delta",
+                arguments_delta.as_str(),
+                call_id.as_deref(),
+            )),
+            _ => None,
+        };
+        if let Some((kind, delta, call_id)) = slim_parts {
+            let current = *sequence;
+            *sequence = sequence.saturating_add(1);
+            // Zero-DOM fast path: skip WAL writes for droppable slim deltas.
+            super::slim::write_slim_delta(
+                output,
+                current,
+                None,
+                turn_id.as_deref(),
+                kind,
+                delta,
+                call_id,
+            )?;
+            return Ok(());
+        }
+    }
     let mut value = serde_json::to_value(event)?;
     if let Some(block) = provider_event_block(event)
         && let Some(object) = value.as_object_mut()

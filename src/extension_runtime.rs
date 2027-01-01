@@ -687,10 +687,26 @@ fn exchange_frame(
     }
 }
 
-// Match the command owner's fail-closed platform boundary. Blocking anonymous
-// pipe workers cannot provide this contract; a native cancellable pipe adapter
-// is required before enabling executable extensions on another platform.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn exchange_frame(
+    command: &mut Command,
+    encoded: &[u8],
+    limit: usize,
+    timeout: Duration,
+    _lease: Option<&ExtensionLease>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, ToolError> {
+    crate::win32::exchange_extension_frame_windows(command, encoded, limit, timeout, cancelled)
+        .map_err(|msg| {
+            if msg.contains("cancelled") {
+                ToolError::Cancelled
+            } else {
+                ToolError::CommandFailed(msg)
+            }
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn exchange_frame(
     _command: &mut Command,
     _encoded: &[u8],

@@ -772,6 +772,7 @@ pub struct ToolContext {
     session_path: Option<PathBuf>,
     session_id: Option<String>,
     default_dag_node: Option<String>,
+    bg_tasks: Option<Arc<crate::core::bg_tasks::BgTaskManager>>,
 }
 
 impl ToolContext {
@@ -793,7 +794,17 @@ impl ToolContext {
             session_path: None,
             session_id: None,
             default_dag_node: None,
+            bg_tasks: None,
         })
+    }
+
+    pub fn with_bg_tasks(mut self, manager: Arc<crate::core::bg_tasks::BgTaskManager>) -> Self {
+        self.bg_tasks = Some(manager);
+        self
+    }
+
+    pub fn bg_tasks(&self) -> Option<&Arc<crate::core::bg_tasks::BgTaskManager>> {
+        self.bg_tasks.as_ref()
     }
 
     /// Bind the owning session journal path and session ID for peer-session mail tools.
@@ -2971,6 +2982,27 @@ impl RunCommandTool {
         arguments: &Map<String, Value>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Value, ToolError> {
+        if arguments
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            context.admit_builtin("run_command", arguments)?;
+            reject_unknown(arguments, &["command", "timeout_ms", "run_in_background"])?;
+            let command = required_string(arguments, "command", MAX_COMMAND_BYTES)?;
+            if command.as_bytes().contains(&0) {
+                return Err(ToolError::InvalidArguments("command contains NUL".into()));
+            }
+            let manager = context.bg_tasks().ok_or_else(|| {
+                ToolError::Unsupported(
+                    "run_in_background requires an attached background task manager".into(),
+                )
+            })?;
+            let info = manager
+                .spawn_background(command, context.workspace_root().to_path_buf())
+                .map_err(ToolError::CommandFailed)?;
+            return serde_json::to_value(&info).map_err(ToolError::Json);
+        }
         let outcome = Self::run_supervised(context, arguments, cancelled)?;
         if outcome.cancelled {
             return Err(ToolError::Cancelled);
@@ -3006,7 +3038,102 @@ impl RunCommandTool {
         Self::encode_outcome(context, outcome)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn run_supervised(
+        context: &ToolContext,
+        arguments: &Map<String, Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CommandOutcome, ToolError> {
+        context.admit_builtin("run_command", arguments)?;
+        reject_unknown(arguments, &["command", "timeout_ms", "run_in_background"])?;
+        let command = required_string(arguments, "command", MAX_COMMAND_BYTES)?;
+        if command.as_bytes().contains(&0) {
+            return Err(ToolError::InvalidArguments("command contains NUL".into()));
+        }
+        let gate = context.checked_gate()?;
+        let timeout_ms = match gate {
+            Some(gate) => Some(bounded_usize(
+                arguments,
+                "timeout_ms",
+                gate.policy.max_command_timeout_ms as usize,
+                1,
+                gate.policy.max_command_timeout_ms as usize,
+            )? as u64),
+            None if arguments.contains_key("timeout_ms") => Some(bounded_usize(
+                arguments,
+                "timeout_ms",
+                1,
+                1,
+                MAX_COMMAND_TIMEOUT_MS as usize,
+            )? as u64),
+            None => None,
+        };
+        let output_cap = gate.map_or(MAX_COMMAND_OUTPUT_BYTES, |gate| {
+            gate.policy.max_command_output_bytes
+        });
+        if cancelled() {
+            return Ok(CommandOutcome {
+                status: "cancelled".into(),
+                origin: context.origin(),
+                exit_code: None,
+                signal: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: false,
+                cancelled: true,
+                timeout_ms: timeout_ms.unwrap_or(0),
+                child_reaped: true,
+                process_group_terminated: false,
+                policy_evidence: context.policy_evidence(),
+            });
+        }
+        let (
+            exit_code,
+            stdout_bytes,
+            stderr_bytes,
+            stdout_truncated,
+            stderr_truncated,
+            timed_out,
+            was_cancelled,
+            tree_terminated,
+        ) = crate::win32::run_supervised_windows_pipes(
+            &command,
+            context.workspace_root(),
+            timeout_ms,
+            output_cap,
+            cancelled,
+        )
+        .map_err(ToolError::Io)?;
+        let status = if was_cancelled {
+            "cancelled"
+        } else if timed_out {
+            "timed_out"
+        } else if exit_code == Some(0) {
+            "ok"
+        } else {
+            "failed"
+        };
+        Ok(CommandOutcome {
+            status: status.into(),
+            origin: context.origin(),
+            exit_code,
+            signal: None,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdout_truncated,
+            stderr_truncated,
+            timed_out,
+            cancelled: was_cancelled,
+            timeout_ms: timeout_ms.unwrap_or(0),
+            child_reaped: true,
+            process_group_terminated: tree_terminated,
+            policy_evidence: context.policy_evidence(),
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn run_supervised(
         _context: &ToolContext,
         _arguments: &Map<String, Value>,
@@ -3026,7 +3153,7 @@ impl RunCommandTool {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         context.admit_builtin("run_command", arguments)?;
-        reject_unknown(arguments, &["command", "timeout_ms"])?;
+        reject_unknown(arguments, &["command", "timeout_ms", "run_in_background"])?;
         let command = required_string(arguments, "command", MAX_COMMAND_BYTES)?;
         if command.as_bytes().contains(&0) {
             return Err(ToolError::InvalidArguments("command contains NUL".into()));
@@ -3712,6 +3839,10 @@ impl Tool for RunCommandTool {
                         "minimum": 1,
                         "maximum": MAX_COMMAND_TIMEOUT_MS,
                         "description": "Optional timeout in milliseconds (no default; capped at the 24h host ceiling). Tighter worker budgets still apply."
+                    },
+                    "run_in_background": {
+                        "type": "boolean",
+                        "description": "When true, spawn the command in a supervised background process group and return a task_id immediately."
                     }
                 },
                 "required": ["command"],

@@ -5,9 +5,12 @@ mod search;
 #[allow(dead_code)]
 mod tool_output;
 use zenpi::backend;
+use zenpi::core;
 use zenpi::dag;
 use zenpi::session;
 use zenpi::view_model;
+#[cfg(windows)]
+use zenpi::win32;
 
 #[path = "../src/security.rs"]
 #[allow(dead_code)]

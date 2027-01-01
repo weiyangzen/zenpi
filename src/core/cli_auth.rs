@@ -475,8 +475,9 @@ pub(super) fn print_help() {
         "zenpi host pair [--bind IP:PORT] [--advertise IP] [--tailnet] [--identity PATH] [--duration-seconds 1..300] [--plain] [--workspace PATH --session PATH [--desktop | --list-projects]] [--list-devices [--json] | --revoke-device ID]"
     );
     println!(
-        "zenpi [--solo | --mode tui|solo|headless] [--session PATH | -s NAME|ID | -c | --no-session] [--auto] [--eof-drain-secs N] [--max-tool-iterations N] [--tools a,b|none] [--backend openai|anthropic|google] [--profile NAME] [--model NAME]"
+        "zenpi [--version] [--solo | --mode tui|solo|headless] [--session PATH | -s NAME|ID | -c | --auto-resume | --no-session] [--auto] [--slim-events] [--no-usage-ledger] [--max-resident-sessions N] [--eof-drain-secs N] [--max-tool-iterations N] [--tools a,b|none] [--backend openai|anthropic|google] [--profile NAME] [--model NAME]"
     );
+    println!("zenpi usage [--json] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--root PATH]");
     println!("zenpi config import-codex [--profile NAME]");
     println!("zenpi config doctor [--profile NAME] [--json]");
     println!("zenpi config list [--json] | config use NAME");

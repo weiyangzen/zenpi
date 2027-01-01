@@ -212,6 +212,39 @@ pub struct StdioRequest {
     pub output: Option<OutputAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<ConnectionAction>,
+    // ---- Zenwork v6.7 Host Control Plane fields (`ZPP-026..031`, Issue `#29`) ----
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydrate: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_filter: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<Value>,
 }
 
 /// A validated command.  The command owns its payload so admission can move
@@ -269,6 +302,15 @@ pub enum Command {
         remember: bool,
         digest: Option<String>,
         message: Option<String>,
+    },
+    /// Zenwork v6.7 host control plane commands (`configure`, `switch_model_config`,
+    /// `hydrate_history`, `import_history`, `rewind`, `truncate_after`, `fork`,
+    /// `compact`, `register_tools`, `tool_delegate_response`, `tool_hook_response`,
+    /// `set_permission_mode`, `cancel_subagent`, `task_output`, `task_stop`,
+    /// `session_router`).
+    HostControl {
+        kind: String,
+        payload: Value,
     },
     Shutdown,
 }
@@ -556,7 +598,7 @@ impl StdioRequest {
                 if let Some(digest) = self.digest.as_deref() {
                     validate_identifier(digest, "digest")?;
                 }
-                let message = self.message.or(self.note);
+                let message = self.message.or(self.note).or(self.reason);
                 if let Some(ref msg) = message {
                     if msg.len() > MAX_TEXT_BYTES {
                         return Err(ProtocolError::FieldTooLong {
@@ -568,12 +610,114 @@ impl StdioRequest {
                         return Err(ProtocolError::InvalidField { field: "message" });
                     }
                 }
+                let remember = self.remember
+                    || matches!(self.remember_scope.as_deref(), Some("session" | "rule"));
                 Ok(Command::Approve {
                     approval_id,
                     decision,
-                    remember: self.remember,
+                    remember,
                     digest: self.digest,
                     message,
+                })
+            }
+            "configure" | "switch_model_config" => {
+                let payload = self
+                    .config
+                    .ok_or(ProtocolError::MissingField { field: "config" })?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload,
+                })
+            }
+            "hydrate_history" | "import_history" => {
+                let payload = self
+                    .hydrate
+                    .ok_or(ProtocolError::MissingField { field: "hydrate" })?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload,
+                })
+            }
+            "rewind" | "truncate_after" | "fork" => {
+                let target_id = self
+                    .target_id
+                    .ok_or(ProtocolError::MissingField { field: "target_id" })?;
+                validate_identifier(&target_id, "target_id")?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload: serde_json::json!({ "target_id": target_id }),
+                })
+            }
+            "compact" => Ok(Command::HostControl {
+                kind: self.kind,
+                payload: serde_json::json!({ "instructions": self.instructions }),
+            }),
+            "register_tools" => Ok(Command::HostControl {
+                kind: self.kind,
+                payload: serde_json::json!({
+                    "tools": self.tools.unwrap_or_else(|| serde_json::json!([])),
+                    "builtin_filter": self.builtin_filter,
+                    "hooks": self.hooks,
+                }),
+            }),
+            "tool_delegate_response" => {
+                let payload = self
+                    .delegate
+                    .ok_or(ProtocolError::MissingField { field: "delegate" })?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload,
+                })
+            }
+            "tool_hook_response" => {
+                let payload = self
+                    .hook
+                    .ok_or(ProtocolError::MissingField { field: "hook" })?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload,
+                })
+            }
+            "set_permission_mode" => {
+                let mode = self.permission_mode.ok_or(ProtocolError::MissingField {
+                    field: "permission_mode",
+                })?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload: serde_json::json!({ "mode": mode }),
+                })
+            }
+            "cancel_subagent" => {
+                let agent_id = self
+                    .agent_id
+                    .ok_or(ProtocolError::MissingField { field: "agent_id" })?;
+                validate_identifier(&agent_id, "agent_id")?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload: serde_json::json!({ "agent_id": agent_id }),
+                })
+            }
+            "task_output" | "task_stop" => {
+                let task_id = self
+                    .task_id
+                    .ok_or(ProtocolError::MissingField { field: "task_id" })?;
+                validate_identifier(&task_id, "task_id")?;
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload: serde_json::json!({
+                        "task_id": task_id,
+                        "stdout_offset": self.stdout_offset.unwrap_or(0),
+                        "stderr_offset": self.stderr_offset.unwrap_or(0),
+                    }),
+                })
+            }
+            "session_router" => {
+                let payload = self
+                    .router
+                    .unwrap_or_else(|| serde_json::json!({ "action": "list" }));
+                Ok(Command::HostControl {
+                    kind: self.kind,
+                    payload,
                 })
             }
             "shutdown" => Ok(Command::Shutdown),
@@ -1088,6 +1232,7 @@ pub fn command_name(command: &Command) -> &'static str {
         Command::Connection(_) => "connection",
         Command::UserShell(_) => "user_shell",
         Command::Approve { .. } => "approve",
+        Command::HostControl { .. } => "host_control",
         Command::Shutdown => "shutdown",
     }
 }

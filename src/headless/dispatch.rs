@@ -54,6 +54,7 @@ pub(super) fn process_async_line<W, F>(
     request_to_job: &mut HashMap<String, crate::runtime::JobId>,
     pending_steers: &mut VecDeque<PendingSteer>,
     pending_shutdown: &mut Option<(Option<String>, String, u16)>,
+    host: &mut super::dispatch_host::HostControlPlane,
     output: &mut W,
     event_sequence: &mut u64,
     replay: &mut ReplayState,
@@ -1518,6 +1519,18 @@ where
                     replay,
                 )?,
             }
+        }
+        Command::HostControl { kind, payload } => {
+            super::dispatch_host::dispatch_host_control(
+                &kind,
+                payload,
+                id,
+                request_version,
+                shared,
+                host,
+                output,
+                replay,
+            )?;
         }
         other @ (Command::Connection(_) | Command::Handoff { .. } | Command::Resume { .. }) => {
             match shared.try_lock() {

@@ -14,28 +14,33 @@ FORBIDDEN = ("print", "json", "rpc", "server", "daemon")
 
 
 def main() -> int:
-    core = (ROOT / "src/core.rs").read_text(encoding="utf-8")
+    core = (ROOT / "src/core/cli.rs").read_text(encoding="utf-8")
     match = re.search(r"pub enum RunMode\s*\{(.*?)\n\}", core, re.DOTALL)
-    if not match or re.findall(r"^\s*(Tui|Headless),?\s*$", match.group(1), re.MULTILINE) != [
+    if not match or re.findall(r"^\s*(Tui|Solo|Headless),?\s*$", match.group(1), re.MULTILINE) != [
         "Tui",
+        "Solo",
         "Headless",
     ]:
-        print("mode check: RunMode is not exactly Tui/Headless", file=sys.stderr)
+        print("mode check: RunMode is not exactly Tui/Solo/Headless", file=sys.stderr)
         return 1
     if re.search(r"RunMode::(?:Print|Json|Rpc|Server|Daemon)", core):
         print("mode check: forbidden RunMode variant", file=sys.stderr)
         return 1
     binary = ROOT / "target/debug/zenpi"
     command = ["cargo", "build", "--quiet", "--manifest-path", str(ROOT / "Cargo.toml")]
-    if platform.system() == "Darwin" and platform.machine() == "arm64":
+    if (
+        platform.system() == "Darwin"
+        and platform.machine() == "arm64"
+        and subprocess.run(["cargo", "+stable-aarch64-apple-darwin", "--version"], capture_output=True).returncode == 0
+    ):
         command.insert(1, "+stable-aarch64-apple-darwin")
     subprocess.run(
         command,
         check=True,
     )
     help_text = subprocess.run([str(binary), "--help"], text=True, capture_output=True, check=False).stdout.lower()
-    if "tui" not in help_text or "headless" not in help_text:
-        print("mode check: help does not advertise both public modes", file=sys.stderr)
+    if "tui" not in help_text or "solo" not in help_text or "headless" not in help_text:
+        print("mode check: help does not advertise all public modes (tui/solo/headless)", file=sys.stderr)
         return 1
     # `--json` is a config-output flag, not a runtime mode. Reject only mode
     # spellings/commands rather than arbitrary substrings in option names.
@@ -45,7 +50,7 @@ def main() -> int:
     ):
         print("mode check: help advertises a forbidden mode", file=sys.stderr)
         return 1
-    print("mode check: exactly tui/headless")
+    print("mode check: exactly tui/solo/headless")
     return 0
 
 
