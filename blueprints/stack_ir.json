@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "5fa73c1b2431b46996d4cfc4fd9f5462413b6529c4cecc1954b6dbb059c623bc"
+      "sha256": "2f157e52ce6e7f63d14d100ddd31ba80dd39f97f34da70c681c0e21183d327b0"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "5b2221ca516edba3cbc5a06307c2c1a42fd733e9cde2af32774817c0cb1889ea"
+      "sha256": "e2ba805c5f7e0103b11dbaeae4db380fe34bf751892fb5596f3730da81c1cbdb"
     },
     {
       "blueprint_id": "zpt",
@@ -307,6 +307,26 @@
       "from": "zpm#ZPM-021",
       "kind": "cross",
       "to": "zpp#ZPP-022"
+    },
+    {
+      "from": "zpm#ZPM-022",
+      "kind": "local",
+      "to": "zpm#ZPM-023"
+    },
+    {
+      "from": "zpm#ZPM-022",
+      "kind": "local",
+      "to": "zpm#ZPM-024"
+    },
+    {
+      "from": "zpm#ZPM-023",
+      "kind": "local",
+      "to": "zpm#ZPM-024"
+    },
+    {
+      "from": "zpm#ZPM-023",
+      "kind": "cross",
+      "to": "zpp#ZPP-023"
     },
     {
       "from": "zpo#ZPO-001",
@@ -704,6 +724,16 @@
       "to": "zpm#ZPM-022"
     },
     {
+      "from": "zpp#ZPP-022",
+      "kind": "local",
+      "to": "zpp#ZPP-023"
+    },
+    {
+      "from": "zpp#ZPP-023",
+      "kind": "cross",
+      "to": "zpm#ZPM-024"
+    },
+    {
       "from": "zpt#ZPT-001",
       "kind": "local",
       "to": "zpt#ZPT-002"
@@ -834,7 +864,9 @@
     "L16",
     "L17",
     "L18",
-    "L19"
+    "L19",
+    "L20",
+    "L21"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1576,6 +1608,58 @@
           "verify",
           "gates",
           "gate_zpm_v65_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 140,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-023",
+      "layer": "L20",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_6_CHAT_REPEAT_FINISH_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v66_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "chat-repeat-finish-resilience"
+      ],
+      "est_loc": 90,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-024",
+      "layer": "L21",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v66_closure.sh"
         ]
       ],
       "role": "master",
@@ -3066,6 +3150,39 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 500,
+      "capabilities": [
+        "chat-repeat-finish-resilience",
+        "deepseek-stream-resilience"
+      ],
+      "est_loc": 320,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-023",
+      "layer": "L20",
+      "owned_paths": [
+        [
+          "src",
+          "protocols",
+          "chat.rs"
+        ],
+        [
+          "tests",
+          "chat_repeat_finish_resilience.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v66_chat_repeat.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -3805,6 +3922,7 @@
   "promoted_capabilities": [
     "agent-relation-dag",
     "antislop-theme-render",
+    "chat-repeat-finish-resilience",
     "deepseek-stream-resilience",
     "durable-session-recovery",
     "gpt-responses-tool-resilience",
@@ -3898,6 +4016,9 @@
     "zpm#ZPM-020",
     "zpm#ZPM-021",
     "zpp#ZPP-022",
-    "zpm#ZPM-022"
+    "zpm#ZPM-022",
+    "zpm#ZPM-023",
+    "zpp#ZPP-023",
+    "zpm#ZPM-024"
   ]
 }

@@ -289,6 +289,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [stream-transient-retry-resilience, pi-gpt-responses-parity]
   - canon: [C-ZPI-V65-STREAM-RETRY-SPEC]
 
+- [x] [ZPP-023] Accept Chat Completions `finish_reason="repeat"` as Truncated `StopReason::Length` for Issue `#30` (`src/protocols/chat.rs`, `tests/chat_repeat_finish_resilience.rs`, `verify/gates/gate_zpp_v66_chat_repeat.sh`): introduce `is_truncated_chat_finish_reason()` in `src/protocols/chat.rs` matching `"length" | "repeat"` across both SSE streaming (`Stream::event`, `Stream::finish`) and non-streaming JSON (`validate_json`, `chat_json_completion`); map `"repeat"` to `StopReason::Length` while preserving exact `{"type":"chat_finish_reason","finish_reason":"repeat"}` annotation, ensuring truncated/in-flight tool calls are refused rather than executed and reasoning-only turns do not trigger `EmptyResponse`, while keeping `"content_filter"` and arbitrary unknown finish reasons fail-closed; lock all streaming/JSON/multi-turn Agent invariants in `tests/chat_repeat_finish_resilience.rs`
+  - layer: L20
+  - depends_on: [zpm#ZPM-023, ZPP-022]
+  - owned_paths: src/protocols/chat.rs, tests/chat_repeat_finish_resilience.rs, verify/gates/gate_zpp_v66_chat_repeat.sh
+  - oracle: verify/gates/gate_zpp_v66_chat_repeat.sh
+  - tier: T2
+  - budget: loc<500
+  - est_loc: 320
+  - estimate_basis: src/protocols/chat.rs (~30) + tests/chat_repeat_finish_resilience.rs (~270) + gate_zpp_v66_chat_repeat.sh (~20)
+  - capability: [chat-repeat-finish-resilience, deepseek-stream-resilience]
+  - canon: [C-ZPI-V66-CHAT-REPEAT-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

@@ -504,6 +504,14 @@ fn is_noop_post_finish_choice(choice: &Value) -> Result<bool, BackendError> {
     Ok(true)
 }
 
+/// Chat `finish_reason` values that signal truncated generation (`StopReason::Length`).
+/// Kimi / Moonshot Coding API emits `"repeat"` when its server-side repetition detector
+/// halts a turn early (Issue #30); treating it as truncated prevents partial/corrupted
+/// tool calls from executing while keeping multi-turn sessions alive.
+fn is_truncated_chat_finish_reason(reason: &str) -> bool {
+    matches!(reason, "length" | "repeat")
+}
+
 fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>), BackendError> {
     if let Some(error) = payload.get("error") {
         return Err(super::provider_error("Chat", error));
@@ -544,7 +552,7 @@ fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>),
         return Err(invalid("invalid Chat usage"));
     }
     let finish_reason = string_field(choice, "finish_reason")?;
-    let truncated = finish_reason == Some("length");
+    let truncated = finish_reason.is_some_and(is_truncated_chat_finish_reason);
     let mut calls = Vec::new();
     let mut malformed = Vec::new();
     let mut ids = BTreeSet::new();
@@ -582,7 +590,7 @@ fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>),
     match finish_reason {
         // Compatible servers often end complete tool calls with "stop".
         Some("tool_calls") if !calls.is_empty() => {}
-        Some("stop" | "length") => {}
+        Some("stop" | "length" | "repeat") => {}
         _ => return Err(invalid("Chat JSON missing or incomplete finish_reason")),
     }
     Ok((calls, malformed))
@@ -731,7 +739,9 @@ impl Stream {
         }
         if let Some(reason) = string_field(choice, "finish_reason")? {
             match reason {
-                "stop" | "tool_calls" | "length" => self.finish_reason = Some(reason.to_owned()),
+                "stop" | "tool_calls" | "length" | "repeat" => {
+                    self.finish_reason = Some(reason.to_owned());
+                }
                 "content_filter" => {
                     return Err(invalid(
                         "Chat output filtered (finish_reason=content_filter)",
@@ -753,7 +763,7 @@ impl Stream {
             .finish_reason
             .as_deref()
             .ok_or_else(|| invalid("Chat stream ended without finish_reason"))?;
-        let truncated = reason == "length";
+        let truncated = is_truncated_chat_finish_reason(reason);
         // "stop" beside complete tool calls is accepted (compatible servers);
         // "tool_calls" without any call is still malformed.
         if reason == "tool_calls" && self.calls.is_empty() {
@@ -1007,7 +1017,9 @@ pub(super) fn read_response(
         stop_reason: StopReason::Stop,
     };
     completion.stop_reason = super::stop_reason(
-        payload["choices"][0]["finish_reason"] == "length",
+        payload["choices"][0]["finish_reason"]
+            .as_str()
+            .is_some_and(is_truncated_chat_finish_reason),
         &completion,
     );
     push_malformed_annotations(&mut completion.annotations, &malformed)?;
