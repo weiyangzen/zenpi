@@ -296,9 +296,10 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
                 "id": "prompt",
                 "text": "use the staged attachment",
             },
-            {"schema_version": 2, "type": "shutdown", "id": "shutdown"},
         )
     ) + "\n"
+    # EOF drains the admitted prompt; an explicit shutdown frame races with the
+    # worker thread and cancels in-flight turns (src/headless.rs).
     first = run(
         [
             str(binary),
@@ -327,7 +328,6 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
         "diff",
         "attach",
         "prompt",
-        "shutdown",
     ):
         response = first_responses.get(request_id, {})
         if response.get("schema_version") != 2 or response.get("success") is not True:
@@ -411,9 +411,9 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
                 "id": "compact",
                 "text": "/compact",
             },
-            {"schema_version": 2, "type": "shutdown", "id": "shutdown-2"},
         )
     ) + "\n"
+    # EOF drains the async /compact worker cleanly without cancelling it.
     second = run(
         [
             str(binary),
@@ -456,7 +456,7 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
             if record.get("type") == "response" and record.get("id")
         }
     )
-    for request_id in ("compact", "resume", "shutdown-2"):
+    for request_id in ("compact", "resume"):
         response = second_responses.get(request_id, {})
         if response.get("schema_version") != 2 or response.get("success") is not True:
             raise AssertionError(
