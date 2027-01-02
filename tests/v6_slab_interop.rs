@@ -143,8 +143,13 @@ fn differential_10000_frames_crc_spine_and_scatter_zero_byte_divergence() {
     assert!(valid_seen >= 2_000 && corrupt_seen >= 8_000);
 
     // 3. Shared Lean 4 slab_abi_v1.tsv conformance vectors
-    let tsv =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../raisin/verify/conformance/slab_abi_v1.tsv");
+    let local_tsv =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("verify/conformance/slab_abi_v1.tsv");
+    let tsv = if local_tsv.is_file() {
+        local_tsv
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../raisin/verify/conformance/slab_abi_v1.tsv")
+    };
     if tsv.is_file() {
         let mut checked = 0usize;
         for line in std::fs::read_to_string(&tsv).unwrap().lines() {

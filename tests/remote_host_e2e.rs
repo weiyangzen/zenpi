@@ -1368,6 +1368,7 @@ fn android_jvm() -> (std::ffi::OsString, String) {
 /// TCP: pair -> prompt -> streaming output -> approval -> disconnect -> replay.
 /// The phone's final transcript must equal the host's durable journal exactly.
 #[test]
+#[ignore = "requires JDK 17 + Android SDK; run by tools/build_android_interop_classes.sh --run"]
 fn production_serve_and_kotlin_client_pair_prompt_stream_approve_disconnect_replay() {
     let (java, classpath) = android_jvm();
     let write = zenpi::tools::ToolCall {

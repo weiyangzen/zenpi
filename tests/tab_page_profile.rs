@@ -26,7 +26,12 @@ use zenpi::worktree::subtab::SubtabState;
 #[test]
 fn prof_vectors_match_shared_raisin_conformance_tsv() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let tsv_path = manifest_dir.join("../raisin/verify/conformance/slab_abi_v1.tsv");
+    let local_tsv = manifest_dir.join("verify/conformance/slab_abi_v1.tsv");
+    let tsv_path = if local_tsv.is_file() {
+        local_tsv
+    } else {
+        manifest_dir.join("../raisin/verify/conformance/slab_abi_v1.tsv")
+    };
     let text = std::fs::read_to_string(&tsv_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", tsv_path.display()));
 

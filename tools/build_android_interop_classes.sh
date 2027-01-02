@@ -53,3 +53,6 @@ for suite in ack approval session terminal workspace worktree model ""; do
     mkdir -p "$home/$test"
     ZENPI_HOME="$home/$test" cargo test --locked --features remote --test "$test" -- --ignored --test-threads=1
 done
+echo "== remote_host_e2e (ZE-590 Kotlin client E2E)"
+mkdir -p "$home/remote_host_e2e"
+ZENPI_HOME="$home/remote_host_e2e" cargo test --locked --features remote --test remote_host_e2e production_serve_and_kotlin_client_pair_prompt_stream_approve_disconnect_replay -- --ignored --test-threads=1

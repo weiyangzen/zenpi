@@ -24,8 +24,13 @@ fn usage_ledger_inline_size_and_shared_tsv_conformance() {
         "UsageLedger must stay <= 16 bytes inline on Agent"
     );
 
-    let tsv_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../raisin/verify/conformance/usage_ledger_pi_v3.tsv");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let local_tsv = manifest_dir.join("verify/conformance/usage_ledger_pi_v3.tsv");
+    let tsv_path = if local_tsv.is_file() {
+        local_tsv
+    } else {
+        manifest_dir.join("../raisin/verify/conformance/usage_ledger_pi_v3.tsv")
+    };
     if !tsv_path.is_file() {
         // Standalone checkout without sibling raisin repo: run core Anthropic vector.
         let mut out_rust = [0u64; 6];

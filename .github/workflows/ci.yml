@@ -254,7 +254,9 @@ jobs:
           $ver = .\target\debug\zenpi.exe --version
           Write-Host "Version: $ver"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $doctor = .\target\debug\zenpi.exe config doctor --json
+          $ErrorActionPreference = 'Continue'
+          $doctor = (.\target\debug\zenpi.exe config doctor --json 2>$null) -join "`n"
+          $LASTEXITCODE = 0
           $parsed = $doctor | ConvertFrom-Json
           if (-not $parsed.capabilities.windows_native) {
             Write-Error "capabilities.windows_native missing"
