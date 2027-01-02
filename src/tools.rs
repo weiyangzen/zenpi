@@ -4076,6 +4076,7 @@ pub(crate) fn wait_ready(_read: &[i32], _write: &[i32], timeout: Duration) {
 }
 
 /// Read every pump that has data, sleeping in poll(2) up to `timeout` first.
+#[cfg(unix)]
 fn pump_streams(pumps: &mut [StreamPump], timeout: Duration) {
     use std::os::fd::AsRawFd;
     let fds: Vec<_> = pumps
@@ -4090,6 +4091,7 @@ fn pump_streams(pumps: &mut [StreamPump], timeout: Duration) {
 }
 
 /// A non-blocking pipe reader that keeps the tail, where errors usually are.
+#[cfg(unix)]
 struct StreamPump {
     file: std::fs::File,
     max: usize,
@@ -4100,6 +4102,7 @@ struct StreamPump {
     artifact: Option<crate::tool_output::ArtifactWriter>,
 }
 
+#[cfg(unix)]
 impl StreamPump {
     fn new(
         fd: std::os::fd::OwnedFd,

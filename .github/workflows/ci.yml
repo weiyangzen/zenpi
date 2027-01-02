@@ -199,9 +199,20 @@ jobs:
 
       # Portrait screenshot goldens (ZE-519) are recorded on macOS; the
       # comparison tolerates 1% of pixels for Linux font rendering.
+      # Retry transient Maven Central HTTP 429 dependency download spikes.
       - name: Run Android JVM unit tests, lint and screenshot checks
         working-directory: android
-        run: ./gradlew --console=plain :app:testDebugUnitTest lint verifyRoborazziDebug
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew --console=plain :app:testDebugUnitTest lint verifyRoborazziDebug; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle attempt $attempt failed (retrying after 15s for transient Maven 429)..."
+              sleep 15
+            fi
+          done
+          exit 1
 
       - name: Run Rust/Kotlin interop tests (remote_android_*_interop, --features remote)
         run: tools/build_android_interop_classes.sh --run
