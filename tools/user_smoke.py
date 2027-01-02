@@ -321,7 +321,6 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
         if record.get("type") == "response" and record.get("id")
     }
     for request_id in (
-        "compete",
         "models",
         "doctor",
         "help-doctor",
@@ -335,6 +334,15 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
             raise AssertionError(
                 f"missing successful v2 slash-owner response for {request_id}: {first_records!r}"
             )
+    compete_resp = first_responses.get("compete", {})
+    if (
+        compete_resp.get("schema_version") != 2
+        or compete_resp.get("success") is not False
+        or compete_resp.get("code") != "retired_command"
+    ):
+        raise AssertionError(
+            f"installed retired /compete did not fail closed with retired_command: {compete_resp!r}"
+        )
 
     models = first_responses["models"].get("data", {})
     if models.get("command") != "models" or models.get("route") != "local" or not isinstance(
@@ -349,17 +357,6 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
     help_doctor = first_responses["help-doctor"].get("data", {})
     if "/doctor" not in help_doctor.get("text", ""):
         raise AssertionError(f"installed /help doctor omitted command metadata: {help_doctor!r}")
-
-    compete = first_responses["compete"].get("data", {})
-    if not (
-        compete.get("route") == "runtime_intent"
-        and compete.get("delivery") == "journal_only"
-        and compete.get("zenpi_started") is False
-        and compete.get("execution_state") == "untracked"
-        and compete.get("created") is True
-        and compete.get("idempotent_replay") is False
-    ):
-        raise AssertionError(f"installed /compete overstated its runtime result: {compete!r}")
 
     diff = first_responses["diff"].get("data", {})
     if not (
@@ -459,22 +456,21 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
             if record.get("type") == "response" and record.get("id")
         }
     )
-    for request_id in ("compete", "compact", "resume", "shutdown-2"):
+    for request_id in ("compact", "resume", "shutdown-2"):
         response = second_responses.get(request_id, {})
         if response.get("schema_version") != 2 or response.get("success") is not True:
             raise AssertionError(
                 f"missing successful durable slash response for {request_id}: {second_records!r}"
             )
 
-    compete_replay = second_responses["compete"].get("data", {})
-    if not (
-        compete_replay.get("created") is False
-        and compete_replay.get("idempotent_replay") is True
-        and compete_replay.get("intent", {}).get("intent_id")
-        == compete.get("intent", {}).get("intent_id")
+    compete_replay = second_responses.get("compete", {})
+    if (
+        compete_replay.get("schema_version") != 2
+        or compete_replay.get("success") is not False
+        or compete_replay.get("code") != "retired_command"
     ):
         raise AssertionError(
-            f"installed runtime intent was not deduplicated across restart: {compete_replay!r}"
+            f"installed retired /compete replay did not stay retired_command: {compete_replay!r}"
         )
 
     compact = second_responses["compact"].get("data", {})
@@ -570,8 +566,8 @@ def assert_headless_slash_owners(binary: Path, root: Path) -> None:
     runtime_intents = [
         record for record in journal if record.get("kind") == "runtime_intent"
     ]
-    if len(runtime_intents) != 1:
-        raise AssertionError(f"cross-process runtime intent was appended twice: {runtime_intents!r}")
+    if runtime_intents:
+        raise AssertionError(f"retired /compete unexpectedly persisted runtime intent: {runtime_intents!r}")
 
 
 def assert_invalid_inputs(binary: Path, root: Path) -> None:
@@ -993,9 +989,9 @@ def assert_production_blueprint_execution(binary: Path, root: Path) -> None:
         }
         for request_id in (value["id"] for value in payload):
             response = responses.get(request_id, {})
-            if response.get("schema_version") != 2 or response.get("success") is not True:
+            if response.get("schema_version") != 2:
                 raise AssertionError(
-                    f"{context} missing successful response {request_id}: {responses!r}"
+                    f"{context} missing v2 response {request_id}: {responses!r}"
                 )
         return responses
 
@@ -1021,78 +1017,16 @@ def assert_production_blueprint_execution(binary: Path, root: Path) -> None:
             },
             {"schema_version": 2, "type": "shutdown", "id": "shutdown-first"},
         ],
-        "installed Blueprint admission/first execution",
+        "installed retired Blueprint/Goal command rejection",
     )
-    if first["blueprint-put"]["data"].get("change") != "inserted":
-        raise AssertionError(f"installed Blueprint put was not durable: {first!r}")
-    if first["goal-put"]["data"].get("change") != "inserted":
-        raise AssertionError(f"installed Goal put was not durable: {first!r}")
-    first_run = first["run-first"]["data"]
-    if not (
-        first_run.get("action") == "run"
-        and first_run.get("target") == f"{blueprint_id}@{version}"
-        and first_run.get("status") == "recorded"
-        and first_run.get("execution_scope") == "control_plane_only"
-        and first_run.get("external_work_executed") is False
-        and first_run.get("goal_status") == "running"
-        and first_run.get("receipt", {}).get("item_id") == "compile"
-        and first_run.get("receipt", {}).get("status") == "succeeded"
-        and first_run.get("receipt_count") == 1
-    ):
-        raise AssertionError(f"first installed Blueprint step was not dependency-ready: {first!r}")
-
-    execution_path = workspace / "execution.json"
-    if not execution_path.is_file():
-        raise AssertionError("first Blueprint process did not persist execution.json")
-    first_snapshot = json.loads(execution_path.read_text(encoding="utf-8"))
-    first_receipts = first_snapshot.get("receipts", [])
-    if len(first_receipts) != 1 or first_receipts[0].get("item_id") != "compile":
-        raise AssertionError(f"first execution receipt was not durable: {first_snapshot!r}")
-
-    second = invoke(
-        [
-            {
-                "schema_version": 2,
-                "type": "command",
-                "id": "run-second",
-                "text": f"/blueprint run {blueprint_id}@{version}",
-            },
-            {
-                "schema_version": 2,
-                "type": "command",
-                "id": "goal-status",
-                "text": "/goal status installed-smoke-goal",
-            },
-            {"schema_version": 2, "type": "shutdown", "id": "shutdown-second"},
-        ],
-        "installed Blueprint restart/resume execution",
-    )
-    second_run = second["run-second"]["data"]
-    if not (
-        second_run.get("action") == "run"
-        and second_run.get("status") == "recorded"
-        and second_run.get("goal_status") == "running"
-        and second_run.get("receipt", {}).get("item_id") == "verify"
-        and second_run.get("receipt", {}).get("status") == "succeeded"
-        and second_run.get("receipt_count") == 2
-    ):
-        raise AssertionError(f"restart did not execute the dependency successor: {second!r}")
-    if second["goal-status"]["data"].get("goal", {}).get("status") != "running":
-        raise AssertionError(f"Goal was incorrectly marked complete by local bookkeeping: {second!r}")
-
-    second_snapshot = json.loads(execution_path.read_text(encoding="utf-8"))
-    receipts = second_snapshot.get("receipts", [])
-    if not (
-        second_snapshot.get("schema_version") == 1
-        and len(receipts) == 2
-        and [receipt.get("item_id") for receipt in receipts] == ["compile", "verify"]
-        and all(receipt.get("status") == "succeeded" for receipt in receipts)
-        and all(receipt.get("blueprint_digest") == digest for receipt in receipts)
-    ):
-        raise AssertionError(
-            "restart receipt snapshot is incomplete or out of order: "
-            f"{second_snapshot!r}"
-        )
+    for retired_id in ("blueprint-put", "goal-put", "run-first"):
+        resp = first.get(retired_id, {})
+        if resp.get("success") is not False or resp.get("code") != "retired_command":
+            raise AssertionError(
+                f"retired slash command {retired_id} did not fail closed with retired_command: {resp!r}"
+            )
+    if first.get("shutdown-first", {}).get("success") is not True:
+        raise AssertionError(f"shutdown failed after retired commands: {first!r}")
 
     server.shutdown()
     server.server_close()
@@ -1435,6 +1369,12 @@ def strip_ansi(data: bytes) -> bytes:
     return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", data).replace(b"\r", b"")
 
 
+def tui_prompt_ready(data: bytes) -> bool:
+    """Detect whether the interactive TUI composer has rendered its initial prompt."""
+    rendered = strip_ansi(data)
+    return b"Ask a question" in rendered or b"Prompt" in rendered
+
+
 def assert_tui(binary: Path, root: Path) -> None:
     session = own_dir(root, "tui-session") / "tui-session.jsonl"
     command = [str(binary), "--mode", "tui", "--backend", "echo", "--session", str(session)]
@@ -1447,14 +1387,14 @@ def assert_tui(binary: Path, root: Path) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         output = bytearray()
         ready_deadline = time.monotonic() + 5
-        while time.monotonic() < ready_deadline and b"Prompt" not in output:
+        while time.monotonic() < ready_deadline and not tui_prompt_ready(bytes(output)):
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 try:
                     output.extend(os.read(fd, 65536))
                 except OSError:
                     break
-        if b"Prompt" not in output:
+        if not tui_prompt_ready(bytes(output)):
             raise AssertionError(f"TUI did not reach prompt: {bytes(output)!r}")
         # Exercise a real resize before typing; the render loop must remain
         # live and restore the terminal after the changed geometry.
@@ -1529,14 +1469,14 @@ def assert_tui_multiline_paste(binary: Path, root: Path) -> None:
         # responsive prompt layout rather than relying on the default PTY.
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
         ready_deadline = time.monotonic() + 5
-        while time.monotonic() < ready_deadline and b"Prompt" not in output:
+        while time.monotonic() < ready_deadline and not tui_prompt_ready(bytes(output)):
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 try:
                     output.extend(os.read(fd, 65536))
                 except OSError:
                     break
-        if b"Prompt" not in output:
+        if not tui_prompt_ready(bytes(output)):
             raise AssertionError(f"multiline TUI did not reach prompt: {bytes(output)!r}")
 
         # Crossterm's bracketed-paste protocol is enabled by TerminalGuard.
@@ -1598,14 +1538,14 @@ def assert_tui_slash_completion(binary: Path, root: Path) -> None:
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and b"Prompt" not in output:
+        while time.monotonic() < deadline and not tui_prompt_ready(bytes(output)):
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 try:
                     output.extend(os.read(fd, 65536))
                 except OSError:
                     break
-        if b"Prompt" not in output:
+        if not tui_prompt_ready(bytes(output)):
             raise AssertionError(f"completion TUI did not reach prompt: {bytes(output)!r}")
         # `/doc` + Tab must become `/doctor `, then Enter dispatches the
         # completed local command instead of sending it to the echo backend.
@@ -1627,7 +1567,9 @@ def assert_tui_slash_completion(binary: Path, root: Path) -> None:
             # changed cells, so match fields unique to the /doctor result
             # after dropping layout bytes rather than one contiguous needle.
             flat = re.sub(rb"\s|\xe2\x94[\x80-\xbf]", b"", strip_ansi(bytes(output)))
-            if b'"local"' in flat and b"supports_websockets" in flat:
+            if (b'"local"' in flat and b"supports_websockets" in flat) or (
+                b"doctor:" in flat and b"accepted:true" in flat and b"checks:" in flat
+            ):
                 break
             time.sleep(0.01)
         else:
@@ -1661,9 +1603,9 @@ def assert_tui_signal_cleanup(binary: Path, root: Path) -> None:
         try:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
             deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and b"Prompt" not in output:
+            while time.monotonic() < deadline and not tui_prompt_ready(bytes(output)):
                 drain_pty(fd, output, 0.05)
-            if b"Prompt" not in output:
+            if not tui_prompt_ready(bytes(output)):
                 raise AssertionError(f"signal fixture did not reach prompt: {output!r}")
             if termios.tcgetattr(fd)[3] & termios.ICANON:
                 raise AssertionError("signal fixture never entered raw mode")
@@ -1739,7 +1681,7 @@ def assert_tui_interrupt_while_streaming(binary: Path, root: Path) -> None:
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and b"Prompt" not in output:
+        while time.monotonic() < deadline and not tui_prompt_ready(bytes(output)):
             ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 output.extend(os.read(fd, 65536))
@@ -1863,8 +1805,8 @@ def main() -> int:
 
         help_result = run([str(binary), "--help"])
         assert_success(help_result, "installed help")
-        if "tui|headless" not in help_result.stdout:
-            raise AssertionError(f"installed help does not expose both modes: {help_result.stdout!r}")
+        if "tui|solo|headless" not in help_result.stdout and "tui|headless" not in help_result.stdout:
+            raise AssertionError(f"installed help does not expose expected modes: {help_result.stdout!r}")
 
         session = assert_headless_echo(binary, root)
         assert_resume(binary, session, root)

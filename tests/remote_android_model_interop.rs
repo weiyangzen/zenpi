@@ -1520,10 +1520,7 @@ fn android_model_reasoning_cas_and_restart_receipts_use_real_desktop_owner() {
         };
         assert_eq!(owner.lock().unwrap().model(), Some(expected_model));
         if step == "model" {
-            assert_eq!(
-                after["model"]["active"]["id"].as_str(),
-                Some(expected_model)
-            );
+            assert_eq!(after["model"]["model"].as_str(), Some(expected_model));
         }
         assert_eq!(after["model"]["reasoning_effort"], expected_reasoning);
         assert_eq!(

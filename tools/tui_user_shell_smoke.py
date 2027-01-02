@@ -92,14 +92,13 @@ def run_case(binary: Path, root: Path, *, command_text: bytes, decision: bytes, 
         os.execve(argv[0], argv, env)
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
-        wait_text(fd, out, b"Prompt", time.monotonic() + 8)
+        wait_text(fd, out, b"Ask a question", time.monotonic() + 8)
         send(fd, command_text)
         deliberate_enter(fd, out)
         # The approval overlay may render its title above the clipped window;
         # the actionable footer is the stable production contract.
-        wait_text(fd, out, b"y allow", time.monotonic() + 10)
+        wait_text(fd, out, b"y approve", time.monotonic() + 10)
         send(fd, decision)
-        deliberate_enter(fd, out)
         wait_text(fd, out, expected, time.monotonic() + 12)
         # Denial intentionally restores the rejected command to the draft;
         # clear that draft before exercising the slash quit path.
