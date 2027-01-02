@@ -404,7 +404,35 @@ flowchart TD
   - capability: [chat-abort-finish-resilience]
   - canon: [C-ZPI-V68-CHAT-ABORT-SPEC]
 
+- [x] [ZPM-029] Freeze v6.9 Zenwork `#29` E2E Parity Fixes, Windows Native & CI/Release Hardening Canon (`blueprints/ZENPI_V6_9_ZENWORK_FIX_RELEASE_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v69_canon.sh`): freeze exact `b3ehive v3.5.1` contracts for Issue `#29` comment `8307962577` (diskless cold-start `--mode headless` awaiting stdin `configure`, dual flat/nested wire compatibility for `set_permission_mode`/`tool_delegate_response`/`tool_hook_response`/`session_router`, `compaction_hydrated` context injection, `model_usage` `provider_id`/`reasoning_level` attribution, instant `wake_host()` eliminating 1s bridge latency, multi-session `register` + `session_id` routing, subagent lifecycle & cancel wiring, non-destructive `fork`, Windows `Win32JobObject` `Send` + EOF pipe drain + `pwsh` probe + progress callback, Rust 1.101 Clippy fixes, Android `PaletteTest` sync, Windows `core.longpaths` CI/release fix & retired `macos-13` replacement), set `harbor_storage=local`, extend `blueprint_stack.json` with `L28`/`L29`/`L30`, and validate via `verify/gates/gate_zpm_v69_canon.sh`
+  - layer: L28
+  - learn_shard: false
+  - depends_on: [ZPM-028]
+  - owned_paths: blueprints/ZENPI_V6_9_ZENWORK_FIX_RELEASE_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v69_canon.sh
+  - oracle: verify/gates/gate_zpm_v69_canon.sh
+  - tier: T0
+  - budget: loc<450
+  - est_loc: 210
+  - estimate_basis: ZENPI_V6_9_ZENWORK_FIX_RELEASE_SPEC.md (~95) + blueprint_stack.json (~10) + gate_zpm_v69_canon.sh (~35) + blueprint entries (~70)
+  - canon: [C-ZPI-V69-ZENWORK-FIX-RELEASE-SPEC]
+
+- [x] [ZPM-030] Finalize v6.9 Zenwork Parity, Windows/CI/Release Hardening Closure & Local `b3ehive v3.5.1` Strict Harbor Archive (`verify/gates/gate_zpm_v69_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --all-targets --locked`), execute `gate_zpp_v69_headless_fixes.sh`, `gate_zpp_v69_win_ci_release.sh`, `gate_zpm_v69_canon.sh`, `gate_zpm_v68_canon.sh`, `tools/check_modes.py`, and production `tools/release.sh` archive + SHA-256 + SBOM verification, enforce static invariants (`normal_dependencies <= 17`, `0` `tokio`/`memmap2`/`windows-sys`, `src/headless/*.rs <= 1,600` LOC, `0` `.harbor/` tracked in git), pass Lean 4 `b3elean` + dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`, seal `.harbor/zenpi_v69_zenwork_fix_release` (`validate --strict-posttrain`), verify GitHub CI green, and cut verified GitHub Release
+  - layer: L30
+  - teardown: true
+  - depends_on: [zpp#ZPP-034]
+  - owned_paths: verify/gates/gate_zpm_v69_closure.sh
+  - oracle: verify/gates/gate_zpm_v69_closure.sh
+  - tier: T2
+  - budget: loc<300
+  - est_loc: 110
+  - estimate_basis: verify/gates/gate_zpm_v69_closure.sh (~110)
+  - capability: [headless-diskless-coldstart-parity, win32-ci-release-hardening]
+  - canon: [C-ZPI-V69-ZENWORK-FIX-RELEASE-SPEC]
+
 ## Decisions
+
+- DECIDE zenpi_v69_diskless_headless_and_dual_wire_compat=true because desktop hosts like Zenwork launch `zenpi --mode headless` with empty `HOME` and inject credentials strictly over stdin `configure`, and existing contract consumers may send either flat or nested payloads for `set_permission_mode`, `tool_delegate_response`, `tool_hook_response`, and `session_router`; starting `--mode headless` with an `UnconfiguredBackend` (returning `provider_not_configured` if prompted before `configure` while keeping TUI/Solo fail-closed) and accepting both flat and nested wire forms preserves 100% backward compatibility while unblocking Zenwork E2E integration (`#29`).
+- DECIDE harbor_storage_local_for_v69_zenwork_fix_release=true because operator policy for `v6.9` mandates `b3ehive v3.5.1` local Harbor recording at `.harbor/zenpi_v69_zenwork_fix_release` with lossless `ATIF v2` and `--strict-posttrain` capsule validation (strictly gitignored via `/.harbor/`).
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.
 - DECIDE unfreeze_v2_section_7_1_via_addendum=true because `Docs/Zenpi_Execution_Blueprint_v2.md` §7.1 previously froze BentoBox, Multi-Project/Worktree Tabs, and PTY Shell to ship the v2 headless core; keeping all v2 `[x]` items untouched and unfreezing §7.1 via a v3 Synergy Addendum honors historical receipts while unlocking the requested TUI + SSH overhaul.

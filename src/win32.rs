@@ -167,6 +167,39 @@ pub fn resolve_windows_shell(
     }
 }
 
+/// Detect PowerShell 7 (`pwsh.exe`) on Windows without shelling out, checking
+/// `PATH` entries first and then standard installation directories.
+pub fn discover_pwsh_in(path_env: Option<&str>, fallback_paths: &[&str]) -> Option<String> {
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            for bin_name in ["pwsh.exe", "pwsh"] {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    for candidate in fallback_paths {
+        if Path::new(candidate).is_file() {
+            return Some((*candidate).to_owned());
+        }
+    }
+    None
+}
+
+/// Detect standard PowerShell 7 (`pwsh.exe`) path on Windows without shelling out.
+pub fn discover_pwsh() -> Option<String> {
+    let path_env = std::env::var("PATH").ok();
+    discover_pwsh_in(
+        path_env.as_deref(),
+        &[
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files (x86)\PowerShell\7\pwsh.exe",
+        ],
+    )
+}
+
 /// Detect standard Git Bash installation path on Windows without shelling out.
 pub fn discover_git_bash() -> Option<String> {
     for candidate in [
@@ -297,6 +330,9 @@ mod imp {
         handle: RawHandle,
     }
 
+    // SAFETY: Win32 Job Object kernel handles are process-wide and safe to transfer across threads.
+    unsafe impl Send for Win32JobObject {}
+
     impl Win32JobObject {
         pub fn new_kill_on_close() -> io::Result<Self> {
             // SAFETY: null security attributes and unnamed job object are valid Win32 arguments.
@@ -408,16 +444,34 @@ mod imp {
         output_cap: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>, bool, bool, bool, bool, bool), io::Error> {
+        run_supervised_windows_pipes_with_progress(
+            command, cwd, timeout_ms, output_cap, cancelled, None,
+        )
+    }
+
+    /// Run a supervised command inside a Win32 Job Object with full multi-chunk
+    /// `PeekNamedPipe` draining (no 16 KiB post-exit drop) and optional live
+    /// `(is_stderr, chunk)` streaming progress callback.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn run_supervised_windows_pipes_with_progress(
+        command: &str,
+        cwd: &Path,
+        timeout_ms: Option<u64>,
+        output_cap: usize,
+        cancelled: &dyn Fn() -> bool,
+        mut on_chunk: Option<&mut dyn FnMut(bool, &[u8])>,
+    ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>, bool, bool, bool, bool, bool), io::Error> {
         use std::os::windows::process::CommandExt;
 
         let preferred = std::env::var("ZENPI_WINDOWS_SHELL").ok();
         let comspec = std::env::var("ComSpec").ok();
+        let pwsh = discover_pwsh();
         let git_bash = discover_git_bash();
         let inv = resolve_windows_shell(
             command,
             preferred.as_deref(),
             comspec.as_deref(),
-            None,
+            pwsh.as_deref(),
             git_bash.as_deref(),
         );
         let job = Win32JobObject::new_kill_on_close()?;
@@ -443,62 +497,107 @@ mod imp {
         let mut tree_terminated = false;
         let mut exit_code: Option<i32> = None;
 
-        let drain_pipe = |pipe_opt: &mut Option<std::process::ChildStdout>,
-                          dst: &mut Vec<u8>,
-                          trunc: &mut bool| {
+        fn drain_reader<R: Read + AsRawHandle>(
+            pipe_opt: &mut Option<R>,
+            dst: &mut Vec<u8>,
+            trunc: &mut bool,
+            output_cap: usize,
+            is_stderr: bool,
+            on_chunk: &mut Option<&mut dyn FnMut(bool, &[u8])>,
+        ) -> bool {
+            let mut drained_any = false;
+            let mut close_pipe = false;
             if let Some(pipe) = pipe_opt.as_mut() {
-                if let Ok(avail) = peek_pipe_available(pipe.as_raw_handle())
-                    && avail > 0
-                {
-                    let to_read = (avail as usize).min(16 * 1024);
-                    let mut tmp = [0u8; 16 * 1024];
-                    if let Ok(n) = pipe.read(&mut tmp[..to_read])
-                        && n > 0
-                    {
-                        let rem = output_cap.saturating_sub(dst.len());
-                        if n <= rem {
-                            dst.extend_from_slice(&tmp[..n]);
-                        } else {
-                            dst.extend_from_slice(&tmp[..rem]);
-                            *trunc = true;
+                let mut tmp = [0u8; 16 * 1024];
+                loop {
+                    match peek_pipe_available(pipe.as_raw_handle()) {
+                        Ok(0) => break,
+                        Ok(avail) => {
+                            let to_read = (avail as usize).min(tmp.len());
+                            match pipe.read(&mut tmp[..to_read]) {
+                                Ok(0) => {
+                                    close_pipe = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    drained_any = true;
+                                    let chunk = &tmp[..n];
+                                    if let Some(cb) = on_chunk.as_deref_mut() {
+                                        cb(is_stderr, chunk);
+                                    }
+                                    let rem = output_cap.saturating_sub(dst.len());
+                                    if n <= rem {
+                                        dst.extend_from_slice(chunk);
+                                    } else {
+                                        dst.extend_from_slice(&chunk[..rem]);
+                                        *trunc = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    close_pipe = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            close_pipe = true;
+                            break;
                         }
                     }
                 }
             }
-        };
-        let drain_err = |pipe_opt: &mut Option<std::process::ChildStderr>,
-                         dst: &mut Vec<u8>,
-                         trunc: &mut bool| {
-            if let Some(pipe) = pipe_opt.as_mut() {
-                if let Ok(avail) = peek_pipe_available(pipe.as_raw_handle())
-                    && avail > 0
-                {
-                    let to_read = (avail as usize).min(16 * 1024);
-                    let mut tmp = [0u8; 16 * 1024];
-                    if let Ok(n) = pipe.read(&mut tmp[..to_read])
-                        && n > 0
-                    {
-                        let rem = output_cap.saturating_sub(dst.len());
-                        if n <= rem {
-                            dst.extend_from_slice(&tmp[..n]);
-                        } else {
-                            dst.extend_from_slice(&tmp[..rem]);
-                            *trunc = true;
-                        }
-                    }
-                }
+            if close_pipe {
+                *pipe_opt = None;
             }
-        };
+            drained_any
+        }
 
         loop {
-            drain_pipe(&mut stdout_pipe, &mut stdout_buf, &mut stdout_trunc);
-            drain_err(&mut stderr_pipe, &mut stderr_buf, &mut stderr_trunc);
+            drain_reader(
+                &mut stdout_pipe,
+                &mut stdout_buf,
+                &mut stdout_trunc,
+                output_cap,
+                false,
+                &mut on_chunk,
+            );
+            drain_reader(
+                &mut stderr_pipe,
+                &mut stderr_buf,
+                &mut stderr_trunc,
+                output_cap,
+                true,
+                &mut on_chunk,
+            );
 
             if let Some(status) = child.try_wait()? {
                 exit_code = status.code();
-                // Drain residual buffered pipe data after child exit.
-                drain_pipe(&mut stdout_pipe, &mut stdout_buf, &mut stdout_trunc);
-                drain_err(&mut stderr_pipe, &mut stderr_buf, &mut stderr_trunc);
+                // Drain all residual buffered pipe data (even > 16 KiB) until EOF/empty.
+                let drain_deadline = Instant::now() + Duration::from_millis(250);
+                while stdout_pipe.is_some() || stderr_pipe.is_some() {
+                    let a = drain_reader(
+                        &mut stdout_pipe,
+                        &mut stdout_buf,
+                        &mut stdout_trunc,
+                        output_cap,
+                        false,
+                        &mut on_chunk,
+                    );
+                    let b = drain_reader(
+                        &mut stderr_pipe,
+                        &mut stderr_buf,
+                        &mut stderr_trunc,
+                        output_cap,
+                        true,
+                        &mut on_chunk,
+                    );
+                    if !a && !b {
+                        break;
+                    }
+                    if Instant::now() >= drain_deadline {
+                        break;
+                    }
+                }
                 break;
             }
             if cancelled() {
@@ -611,5 +710,6 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     Win32JobObject, exchange_extension_frame_windows, lock_file_sentinel, peek_pipe_available,
-    run_supervised_windows_pipes, unlock_file_sentinel, wait_socket_ready,
+    run_supervised_windows_pipes, run_supervised_windows_pipes_with_progress, unlock_file_sentinel,
+    wait_socket_ready,
 };

@@ -409,6 +409,30 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [chat-abort-finish-resilience]
   - canon: [C-ZPI-V68-CHAT-ABORT-SPEC]
 
+- [x] [ZPP-033] Zenwork `#29` E2E Headless P0/P1 Parity Closure (`src/backend.rs`, `src/core/{cli,cli_auth,host_config,history_hydrate,session_ops,turn_loop,tools_exec,mod}.rs`, `src/protocol.rs`, `src/headless/{host_bridge,dispatch_host,dispatch,session_router}.rs`, `src/tools.rs`, `Docs/HEADLESS_PROTOCOL_CONTRACT.md`, `tests/headless_zenwork_v69_fixes.rs`): implement diskless cold-start `UnconfiguredBackend` in `--mode headless` returning `provider_not_configured` before `configure`, dual flat/nested wire parsing for `set_permission_mode`/`tool_delegate_response`/`tool_hook_response`/`session_router`, `compaction_hydrated` summary injection in `context_source_for_provider()`, `provider_id` & `reasoning_level` propagation into `model_usage.telemetry`, instant `wake_host()` on `HostToolBridge` outbound events (<50ms loopback instead of 1006ms), `session_router` `register` + `session_id` request routing, `subagent_started`/`progress`/`completed` + `subagent_cancels` wiring, non-destructive `fork` (`destination`/`new_session`), and full `Docs/HEADLESS_PROTOCOL_CONTRACT.md` sync; lock all regressions in `tests/headless_zenwork_v69_fixes.rs` via `verify/gates/gate_zpp_v69_headless_fixes.sh`
+  - layer: L28
+  - depends_on: [zpm#ZPM-029, ZPP-031]
+  - owned_paths: src/backend.rs, src/core/cli.rs, src/core/cli_auth.rs, src/core/host_config.rs, src/core/history_hydrate.rs, src/core/session_ops.rs, src/core/turn_loop.rs, src/core/tools_exec.rs, src/core/mod.rs, src/protocol.rs, src/headless/host_bridge.rs, src/headless/dispatch_host.rs, src/headless/dispatch.rs, src/headless/session_router.rs, src/tools.rs, Docs/HEADLESS_PROTOCOL_CONTRACT.md, tests/headless_zenwork_v69_fixes.rs, verify/gates/gate_zpp_v69_headless_fixes.sh
+  - oracle: verify/gates/gate_zpp_v69_headless_fixes.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 960
+  - estimate_basis: cli/backend/protocol/host_config/history_hydrate/turn_loop/bridge/router/subagent edits (~460) + contract doc (~60) + tests/headless_zenwork_v69_fixes.rs & gate (~440)
+  - capability: [headless-diskless-coldstart-parity, zenwork-headless-v3-parity]
+  - canon: [C-ZPI-V69-ZENWORK-FIX-RELEASE-SPEC]
+
+- [x] [ZPP-034] Windows Native ABI/Pipes, Rust 1.101 Clippy, Android Palette & CI/Release Hardening (`src/win32.rs`, `src/tools.rs`, `src/pty_shell.rs`, `src/trajectory.rs`, `android/app/src/test/java/zenpi/PaletteTest.kt`, `android/app/src/main/java/zenpi/ui/Palette.kt`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `tests/win32_and_doctor.rs`): add `unsafe impl Send for Win32JobObject {}`, drain Windows child stdout/stderr pipes in a loop to EOF after exit (>16 KiB safe), probe `pwsh.exe` via `discover_pwsh()` and wire streaming `ToolProgress` in Windows `run_command`, clear all 5 Rust 1.101 Clippy `-D warnings` lints (`src/pty_shell.rs:1016`, `src/tools.rs:3750`, `src/trajectory.rs:190,284,336`), fix Android `PaletteTest` (`src/slash/mod.rs` + `DesktopCommands` sync), enable `git config --system core.longpaths true` before checkout on Windows runners in `ci.yml` and `release.yml`, and replace retired `macos-13` runner in `release.yml`; verify via `verify/gates/gate_zpp_v69_win_ci_release.sh`
+  - layer: L29
+  - depends_on: [zpm#ZPM-029, ZPP-033, ZPP-025]
+  - owned_paths: src/win32.rs, src/tools.rs, src/pty_shell.rs, src/trajectory.rs, android/app/src/test/java/zenpi/PaletteTest.kt, android/app/src/main/java/zenpi/ui/Palette.kt, .github/workflows/ci.yml, .github/workflows/release.yml, tests/win32_and_doctor.rs, verify/gates/gate_zpp_v69_win_ci_release.sh
+  - oracle: verify/gates/gate_zpp_v69_win_ci_release.sh
+  - tier: T1
+  - budget: loc<900
+  - est_loc: 320
+  - estimate_basis: src/win32.rs & src/tools.rs (~120) + pty_shell/trajectory clippy (~25) + Android Palette (~25) + ci.yml/release.yml (~60) + tests & gate (~90)
+  - capability: [win32-ci-release-hardening, windows-native-headless]
+  - canon: [C-ZPI-V69-ZENWORK-FIX-RELEASE-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

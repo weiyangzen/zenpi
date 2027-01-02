@@ -245,6 +245,10 @@ pub struct StdioRequest {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session: Option<bool>,
 }
 
 /// A validated command.  The command owns its payload so admission can move
@@ -643,9 +647,16 @@ impl StdioRequest {
                     .target_id
                     .ok_or(ProtocolError::MissingField { field: "target_id" })?;
                 validate_identifier(&target_id, "target_id")?;
+                let mut obj = serde_json::json!({ "target_id": target_id });
+                if let Some(dest) = self.destination.or(self.path) {
+                    obj["destination"] = Value::String(dest);
+                }
+                if let Some(new_sess) = self.new_session {
+                    obj["new_session"] = Value::Bool(new_sess);
+                }
                 Ok(Command::HostControl {
                     kind: self.kind,
-                    payload: serde_json::json!({ "target_id": target_id }),
+                    payload: obj,
                 })
             }
             "compact" => Ok(Command::HostControl {
@@ -1012,13 +1023,18 @@ pub fn parse_line(line: &str) -> Result<StdioRequest, ProtocolError> {
         });
     }
     let line = line.strip_suffix('\r').unwrap_or(line);
-    let value: Value = serde_json::from_str(line)?;
+    let mut value: Value = serde_json::from_str(line)?;
     if !value.is_object() {
         return Err(ProtocolError::NotObject);
     }
-    // Decode the original frame as well as inspecting its envelope: converting
-    // through Value first would silently collapse duplicate request/action IDs.
-    let parsed: StdioRequest = serde_json::from_str(line)?;
+    // Dual flat/nested wire compatibility for Zenwork v6.7/v6.9 host control
+    // commands (`ZPP-033`, Issue `#29` P0-2) while preserving raw-line
+    // duplicate-key detection for all legacy commands.
+    let parsed: StdioRequest = if normalize_host_control_wire(&mut value) {
+        serde_json::from_value(value.clone())?
+    } else {
+        serde_json::from_str(line)?
+    };
     if value["type"] == "tool_output" {
         let mut output = value.clone();
         output
@@ -1062,6 +1078,91 @@ pub fn parse_line(line: &str) -> Result<StdioRequest, ProtocolError> {
         request.validate()?;
     }
     Ok(parsed)
+}
+
+/// Normalize Zenwork v6.7/v6.9 host control frames so BOTH flat top-level
+/// fields (as written in `Docs/HEADLESS_PROTOCOL_CONTRACT.md`) AND nested
+/// object payloads (`delegate`/`hook`/`router`/`permission_mode`) parse cleanly
+/// without conflicting with `prompt`/`steer` `mode: TurnMode` (`ZPP-033`).
+fn normalize_host_control_wire(value: &mut Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match kind.as_str() {
+        "set_permission_mode" => {
+            if !obj.contains_key("permission_mode")
+                && let Some(mode_val) = obj.remove("mode")
+            {
+                obj.insert("permission_mode".into(), mode_val);
+                return true;
+            }
+            false
+        }
+        "tool_delegate_response" => {
+            if !obj.contains_key("delegate") && obj.contains_key("call_id") {
+                let mut nested = serde_json::Map::new();
+                for k in [
+                    "call_id",
+                    "success",
+                    "output",
+                    "error_code",
+                    "content_parts",
+                    "telemetry",
+                ] {
+                    if let Some(v) = obj.remove(k) {
+                        nested.insert(k.into(), v);
+                    }
+                }
+                if !nested.contains_key("error_code")
+                    && let Some(err) = obj.remove("error")
+                {
+                    nested.insert("error_code".into(), err);
+                }
+                obj.insert("delegate".into(), Value::Object(nested));
+                return true;
+            }
+            false
+        }
+        "tool_hook_response" => {
+            if !obj.contains_key("hook") && obj.contains_key("hook_id") {
+                let mut nested = serde_json::Map::new();
+                for k in [
+                    "hook_id",
+                    "allow",
+                    "reason",
+                    "modified_arguments",
+                    "modified_output",
+                    "telemetry",
+                ] {
+                    if let Some(v) = obj.remove(k) {
+                        nested.insert(k.into(), v);
+                    }
+                }
+                obj.insert("hook".into(), Value::Object(nested));
+                return true;
+            }
+            false
+        }
+        "session_router" => {
+            if !obj.contains_key("router") && obj.contains_key("action") {
+                let mut nested = serde_json::Map::new();
+                for k in ["action", "session_id", "session_path", "workspace_root"] {
+                    if let Some(v) = obj.remove(k) {
+                        nested.insert(k.into(), v);
+                    }
+                }
+                obj.insert("router".into(), Value::Object(nested));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// A correlated JSONL response.  `data` and `error` are mutually exclusive;

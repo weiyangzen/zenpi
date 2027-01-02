@@ -215,16 +215,21 @@ pub struct HostConfigureReceipt {
 /// Active host-injected runtime policy stored in memory on `Agent` (never written to disk).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct HostRuntimeOverrides {
+    pub provider_id: Option<String>,
+    pub reasoning_level: Option<String>,
     pub system_prompt_override: Option<String>,
     pub system_prompt_append: Option<String>,
     pub prompt_cache_key: Option<String>,
     pub attachment_roots: Vec<PathBuf>,
     pub network: HostNetworkConfig,
+    pub last_configure: Option<HostConfigureRequest>,
 }
 
 impl fmt::Debug for HostRuntimeOverrides {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostRuntimeOverrides")
+            .field("provider_id", &self.provider_id)
+            .field("reasoning_level", &self.reasoning_level)
             .field(
                 "system_prompt_override_len",
                 &self.system_prompt_override.as_ref().map(String::len),

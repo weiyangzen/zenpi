@@ -3089,6 +3089,40 @@ impl RunCommandTool {
                 policy_evidence: context.policy_evidence(),
             });
         }
+        struct CloseCapture<'a>(Option<&'a crate::tool_output::CommandOutputCapture>);
+        impl Drop for CloseCapture<'_> {
+            fn drop(&mut self) {
+                if let Some(capture) = self.0 {
+                    capture.close();
+                }
+            }
+        }
+        let capture = context.output_capture.as_deref();
+        let _capture_guard = CloseCapture(capture);
+        let (mut stdout_capture, mut stderr_capture) = match capture {
+            Some(capture) => match capture.begin_streams() {
+                Ok((stdout, stderr)) => (Some(stdout), Some(stderr)),
+                Err(crate::tool_output::OutputError::Unsupported) => (None, None),
+                Err(error) => {
+                    capture.record_error(error.to_string());
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        let mut forward_chunk = |is_stderr: bool, chunk: &[u8]| {
+            let target = if is_stderr {
+                stderr_capture.as_mut()
+            } else {
+                stdout_capture.as_mut()
+            };
+            if let Some(writer) = target
+                && let Err(error) = writer.append(chunk)
+                && let Some(capture) = capture
+            {
+                capture.record_error(error.to_string());
+            }
+        };
         let (
             exit_code,
             stdout_bytes,
@@ -3098,14 +3132,25 @@ impl RunCommandTool {
             timed_out,
             was_cancelled,
             tree_terminated,
-        ) = crate::win32::run_supervised_windows_pipes(
+        ) = crate::win32::run_supervised_windows_pipes_with_progress(
             &command,
             context.workspace_root(),
             timeout_ms,
             output_cap,
             cancelled,
+            Some(&mut forward_chunk),
         )
         .map_err(ToolError::Io)?;
+        let command_complete = !was_cancelled && !timed_out;
+        if let Some(capture) = capture {
+            for writer_opt in [&mut stdout_capture, &mut stderr_capture] {
+                if let Some(writer) = writer_opt.as_mut()
+                    && let Err(error) = capture.finish_stream(writer, command_complete)
+                {
+                    capture.record_error(error.to_string());
+                }
+            }
+        }
         let status = if was_cancelled {
             "cancelled"
         } else if timed_out {
@@ -3747,8 +3792,8 @@ fn render_unified_diff(
             rendered.push_str("\\ No newline at end of file\n");
         }
     };
-    for index in old_start..prefix {
-        push_line(' ', &old.lines[index], false);
+    for line in &old.lines[old_start..prefix] {
+        push_line(' ', line, false);
     }
     for index in prefix..old_change_end {
         push_line(

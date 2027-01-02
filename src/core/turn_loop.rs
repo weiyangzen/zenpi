@@ -1077,13 +1077,18 @@ impl Agent {
                 .and_then(|c| c.model.clone())
                 .or_else(|| self.model.clone())
                 .unwrap_or_else(|| "unknown".into());
-            let provider_label = self.backend.name().to_owned();
+            let provider_label = self
+                .host_overrides
+                .provider_id
+                .clone()
+                .unwrap_or_else(|| self.backend.name().to_owned());
+            let reasoning_level = self.host_overrides.reasoning_level.clone();
             let telemetry_ev = match &completion {
                 Ok(c) => super::telemetry::ModelRequestTelemetry::for_success(
                     turn_id,
                     provider_label.clone(),
                     model_label.clone(),
-                    None,
+                    reasoning_level.clone(),
                     "primary",
                     tool_iterations as u32,
                     u32::from(overflow_retried),
@@ -1096,7 +1101,7 @@ impl Agent {
                     turn_id,
                     provider_label.clone(),
                     model_label.clone(),
-                    None,
+                    reasoning_level,
                     "primary",
                     tool_iterations as u32,
                     u32::from(overflow_retried),
@@ -1492,7 +1497,21 @@ impl Agent {
             )
             .map_err(|e| AgentError::Recovery(e.to_string()));
         }
-        self.selected_history()
+        let mut history = self.selected_history()?;
+        if let Some(summary) = self.session.latest_hydrated_compaction_summary() {
+            let insert_at = history
+                .iter()
+                .position(|t| t.role != TurnRole::System)
+                .unwrap_or(history.len());
+            let mut turn = Turn::new(
+                "hydrated-compaction-summary",
+                TurnRole::System,
+                format!("Prior conversation compaction summary:\n{summary}"),
+            );
+            turn.metadata = Some(serde_json::json!({ "hydrated_compaction": true }));
+            history.insert(insert_at, turn);
+        }
+        Ok(history)
     }
 
     /// Admit and, when accepted, immediately run one turn.

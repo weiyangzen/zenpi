@@ -318,7 +318,10 @@ pub(super) fn make_backend(options: &CliOptions) -> Result<Box<dyn Backend>, Zen
                 },
                 Some(&env::current_dir()?),
             )?;
-            backend_from_effective(effective)
+            let allow_unconfigured = options.mode == super::cli::RunMode::Headless
+                && !options.backend_explicit
+                && options.profile.is_none();
+            backend_from_effective_inner(effective, allow_unconfigured)
         }
         other => Err(ZenpiError::arguments(format!(
             "unknown backend `{other}` (expected echo, openai, anthropic or google)"
@@ -345,6 +348,13 @@ pub(crate) fn connection_candidate(
 
 pub(super) fn backend_from_effective(
     effective: crate::config::EffectiveConfig,
+) -> Result<Box<dyn Backend>, ZenpiError> {
+    backend_from_effective_inner(effective, false)
+}
+
+fn backend_from_effective_inner(
+    effective: crate::config::EffectiveConfig,
+    allow_unconfigured: bool,
 ) -> Result<Box<dyn Backend>, ZenpiError> {
     if let Some(connection) = effective.provider_connection(1)? {
         let paths = crate::config::ConfigPaths::discover()?;
@@ -382,6 +392,13 @@ pub(super) fn backend_from_effective(
         return Err(ZenpiError::arguments(
             "unsupported production provider backend",
         ));
+    }
+    if allow_unconfigured
+        && (effective.base_url.is_none()
+            || (effective.requires_openai_auth && effective.api_key.is_none())
+            || effective.model.is_none())
+    {
+        return Ok(Box::new(crate::backend::UnconfiguredBackend));
     }
     let base_url = effective.base_url.ok_or_else(|| {
         ZenpiError::arguments(

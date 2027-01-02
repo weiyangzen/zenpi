@@ -2251,6 +2251,29 @@ impl SessionStore {
             budget,
         )
     }
+
+    /// Return the most recent `compaction_hydrated` summary (if no newer
+    /// `semantic_checkpoint` supersedes it) so host-hydrated compaction context
+    /// enters subsequent provider requests (`ZPP-033`, Issue `#29` P0-4).
+    pub fn latest_hydrated_compaction_summary(&self) -> Option<String> {
+        for event in self.event_values.iter().rev() {
+            match event.get("type").and_then(Value::as_str) {
+                Some("semantic_checkpoint") => return None,
+                Some("compaction_hydrated") => {
+                    if let Some(summary) = event
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(summary.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
     /// Validate each candidate against its own source tip before considering it
     /// for this ancestry. Legitimate checkpoints of sibling/descendant paths are
     /// retained but never injected into the selected model context.

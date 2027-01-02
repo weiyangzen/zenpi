@@ -861,6 +861,8 @@ impl RequestControl<'_> {
 /// responses rather than panics or silent fallback to another model.
 #[derive(Debug, Error)]
 pub enum BackendError {
+    #[error("provider not configured; send a `configure` command over stdin or set ZENPI_BASE_URL")]
+    ProviderNotConfigured,
     #[error("backend configuration: {0}")]
     Configuration(String),
     #[error("backend transport: {0}")]
@@ -924,7 +926,8 @@ impl BackendError {
                     || *status == 429
                     || (*status >= 500 && *status <= 599)
             }
-            Self::Configuration(_)
+            Self::ProviderNotConfigured
+            | Self::Configuration(_)
             | Self::ResponseStreamError(_)
             | Self::UsageLimit { .. }
             | Self::ContextOverflow { .. }
@@ -941,6 +944,7 @@ impl BackendError {
 
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::ProviderNotConfigured => "provider_not_configured",
             Self::Configuration(_) => "backend_configuration",
             Self::Transport(_) => "backend_transport",
             Self::HeaderTimeout(_) => "backend_header_timeout",
@@ -1287,6 +1291,50 @@ pub trait Backend: Send + Sync {
         }
         Ok(())
     }
+
+    /// Optional clone hook used when registering sibling sessions inside a
+    /// single multi-session headless process (`ZPP-033`).
+    fn clone_backend(&self) -> Option<Box<dyn Backend>> {
+        None
+    }
+}
+
+/// Placeholder backend used when `--mode headless` starts without disk or
+/// environment credentials so a desktop host can inject credentials via stdin
+/// `configure` / `switch_model_config` before submitting the first prompt (`ZPP-033`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnconfiguredBackend;
+
+impl Backend for UnconfiguredBackend {
+    fn complete(&self, _request: CompletionRequest<'_>) -> Result<Completion, BackendError> {
+        Err(BackendError::ProviderNotConfigured)
+    }
+
+    fn complete_with_request_control(
+        &self,
+        _request: CompletionRequest<'_>,
+        _control: &mut RequestControl<'_>,
+        _sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        Err(BackendError::ProviderNotConfigured)
+    }
+
+    fn complete_with_control(
+        &self,
+        _request: CompletionRequest<'_>,
+        _cancelled: &dyn Fn() -> bool,
+        _sink: &mut dyn FnMut(ProviderEvent) -> Result<(), BackendError>,
+    ) -> Result<Completion, BackendError> {
+        Err(BackendError::ProviderNotConfigured)
+    }
+
+    fn name(&self) -> &str {
+        "unconfigured"
+    }
+
+    fn clone_backend(&self) -> Option<Box<dyn Backend>> {
+        Some(Box::new(Self))
+    }
 }
 
 /// Deterministic backend used by default.  It returns the latest user text
@@ -1327,6 +1375,10 @@ impl Backend for EchoBackend {
 
     fn name(&self) -> &str {
         "echo"
+    }
+
+    fn clone_backend(&self) -> Option<Box<dyn Backend>> {
+        Some(Box::new(Self))
     }
 }
 

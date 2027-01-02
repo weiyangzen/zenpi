@@ -1,7 +1,8 @@
-# ZenPi Headless Protocol Contract (`v6.7` / Schema v2 + Zenwork Parity `#29`)
+# ZenPi Headless Protocol Contract (`v6.9` / Schema v2 + Zenwork Parity `#29`)
 
 > Machine-readable contract for desktop hosts (such as **Zenwork**) embedding `zenpi --mode headless` over newline-delimited JSON (`JSONL`) on `stdin`/`stdout`.
 > Diagnostics and human notices are written strictly to `stderr`; `stdout` is strictly JSONL.
+> **Diskless cold-start**: `--mode headless` starts cleanly even with an empty `HOME` and zero disk/env credentials, waiting on `stdin` for `configure` / `switch_model_config`. Sending `prompt` or `steer` before configuration returns error code `provider_not_configured`.
 
 ---
 
@@ -101,8 +102,11 @@ Secrets MUST ONLY be sent over stdin JSONL — never via CLI `argv` — and are 
 ### WORM-Safe `rewind` / `truncate_after` / `fork`
 ```json
 { "id": "rw-1", "schema_version": 2, "type": "rewind", "target_id": "u-1" }
+{ "id": "fk-1", "schema_version": 2, "type": "fork", "target_id": "u-1", "destination": "/tmp/forked.jsonl" }
 ```
-Rewinds or forks by advancing `SessionTree`'s active leaf pointer — **zero `ftruncate`** on immutable `.jsonl` or `.slab` extents (`worm_preserved: true`).
+- `rewind` / `truncate_after` (and `fork` without `destination`/`new_session`) switch `SessionTree`'s active leaf pointer in place — **zero `ftruncate`** on immutable `.jsonl` or `.slab` extents (`worm_preserved: true`).
+- `fork` with `destination` (or `new_session: true`) creates an independent forked session file rewound to `target_id` while leaving the source session untouched (`forked_independent: true`) and registers the new session in `SessionRouter`.
+- `hydrate_history.compaction_summary` is persisted as `compaction_hydrated` and automatically injected into model prompt context until superseded by a newer `semantic_checkpoint`.
 
 ---
 
@@ -128,20 +132,20 @@ Emitted per tool execution:
 
 ## 5. Host-Delegated Tool Bridge, Permissions, Hooks, Reasoning, Subagents, BG Tasks & Compaction
 
-All interactive control messages (`tool_delegate_response`, `tool_hook_response`, `set_permission_mode`, `approve`, `cancel_subagent`, `task_output`, `task_stop`) are handled **outside `Mutex<Agent>`**, guaranteeing zero deadlock during an active turn.
+All interactive control messages (`tool_delegate_response`, `tool_hook_response`, `set_permission_mode`, `approve`, `cancel_subagent`, `task_output`, `task_stop`) are handled **outside `Mutex<Agent>`**, guaranteeing zero deadlock during an active turn. Both flat top-level fields and nested object fields (`delegate`, `hook`, `router`, `permission_mode`) are accepted symmetrically for backward and forward compatibility.
 
 | Command (stdin) | Response / Event (stdout) | Notes |
 |---|---|---|
 | `register_tools` | `{ registered_tools, builtin_filter, hooks }` | Dynamic host tools + builtin allow/deny + opt-in `before_tool`/`after_tool` hooks |
-| *(agent emits)* `tool_delegate_request` | Host replies `tool_delegate_response` (`call_id`, `success`, `output`, `content_parts`, `telemetry`) | Parallel-safe; cancel emits `tool_delegate_cancel` |
-| *(agent emits)* `tool_hook_request` | Host replies `tool_hook_response` (`hook_id`, `allow`, `reason`, `modified_arguments`, `telemetry`) | Opt-in only (default off) |
-| `set_permission_mode` | `{ previous_mode, mode }` | `plan \| build \| edit \| yolo`; applies mid-turn immediately |
+| *(agent emits)* `tool_delegate_request` | Host replies `tool_delegate_response` (flat `{ call_id, success, output, error_code?, content_parts?, telemetry? }` or nested `{ delegate: { ... } }`) | Parallel-safe, instant condvar wakeup; cancel emits `tool_delegate_cancel` |
+| *(agent emits)* `tool_hook_request` | Host replies `tool_hook_response` (flat `{ hook_id, allow, reason?, modified_arguments?, telemetry? }` or nested `{ hook: { ... } }`) | Opt-in only (default off), instant condvar wakeup |
+| `set_permission_mode` | `{ previous_mode, mode }` | Accepts `{ "mode": "plan" }` or `{ "permission_mode": "plan" }` (`plan \| build \| edit \| yolo`); applies mid-turn immediately |
 | `approve` | `approval_resolved` / `approval_cancelled` | Supports `reason` (returned to model without aborting turn) and `remember_scope: "once" \| "session" \| "rule"` |
 | *(agent emits)* `reasoning_start` / `reasoning_delta` / `reasoning_done` | Unified reasoning events across Chat/DeepSeek, Responses, Anthropic, Google | Includes `block_index`, `text`, optional opaque `signature` |
 | `cancel_subagent` | `{ agent_id, cancelled }` | Paired with unified `subagent_started` / `subagent_progress` / `subagent_completed` events carrying `parent_tool_call_id` + `agent_id` |
 | `run_command { run_in_background: true }` | `{ task_id, status: "running", ... }` | Poll via `task_output { task_id, stdout_offset, stderr_offset }`, stop via `task_stop { task_id }` |
 | `compact { instructions? }` | `compaction_started` -> `compaction_completed { before_tokens, after_tokens, summary, boundary_seq }` | Shared lifecycle with auto-compaction |
-| `session_router` | `register \| list \| evict` | Single-process multi-session routing via `session_id` with pinned-active LRU eviction |
+| `session_router` | `register \| list \| evict` (flat `{ action, session_id?, session_path? }` or nested `{ router: { ... } }`) | Single-process multi-session routing via top-level `session_id` with pinned-active LRU eviction |
 
 ---
 

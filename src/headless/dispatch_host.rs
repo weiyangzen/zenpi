@@ -42,6 +42,7 @@ impl HostControlPlane {
         let (tx, rx) = mpsc::channel();
         let bridge = Arc::new(HostToolBridge::new());
         bridge.attach_outbound(tx);
+        bridge.attach_wake(wake_host);
         Self {
             bridge,
             permissions: Arc::new(RuntimePermissionState::default()),
@@ -254,7 +255,11 @@ pub(super) fn dispatch_host_control<W: Write>(
                 .get("agent_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let cancelled = host.subagent_cancels.cancel(agent_id);
+            let reg_cancelled = host.subagent_cancels.cancel(agent_id);
+            let worker_cancelled =
+                crate::dag::cancel_worker(agent_id, agent_id, Some("host_cancel_subagent"))
+                    .unwrap_or(false);
+            let cancelled = reg_cancelled || worker_cancelled;
             write_cached_versioned_response(
                 output,
                 StdioResponse::success(
@@ -302,6 +307,92 @@ pub(super) fn dispatch_host_control<W: Write>(
                 .and_then(Value::as_str)
                 .unwrap_or("list");
             let resp = match action {
+                "register" => {
+                    let raw_path = payload
+                        .get("session_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let requested_id = payload
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match raw_path {
+                        None => StdioResponse::error_with_code(
+                            id,
+                            kind,
+                            "missing_field",
+                            "session_router register requires `session_path`",
+                        ),
+                        Some(path_str) => match shared.try_lock() {
+                            Ok(agent) => {
+                                let dest = std::path::PathBuf::from(path_str);
+                                match crate::session::SessionStore::open(&dest)
+                                    .map_err(crate::core::AgentError::from)
+                                    .and_then(|store| agent.spawn_sibling_agent(store))
+                                {
+                                    Ok(sibling) => {
+                                        let sid =
+                                            requested_id.map(str::to_owned).unwrap_or_else(|| {
+                                                sibling.session().session_id().to_owned()
+                                            });
+                                        drop(agent);
+                                        let sibling_arc = Arc::new(Mutex::new(sibling));
+                                        let eviction = {
+                                            let mut guard = sibling_arc
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.attach_host_bridge(Arc::clone(&host.bridge));
+                                            guard.attach_runtime_permissions(Arc::clone(
+                                                &host.permissions,
+                                            ));
+                                            guard.attach_bg_tasks(Arc::clone(&host.bg_tasks));
+                                            guard.attach_subagent_cancels(Arc::clone(
+                                                &host.subagent_cancels,
+                                            ));
+                                            host.router.register(
+                                                sid.clone(),
+                                                dest.clone(),
+                                                Arc::clone(&sibling_arc),
+                                            )
+                                        };
+                                        StdioResponse::success(
+                                            id,
+                                            kind,
+                                            Some(json!({
+                                                "registered": true,
+                                                "session_id": sid,
+                                                "session_path": dest.display().to_string(),
+                                                "resident_count": eviction.resident_count,
+                                                "evicted_session_ids": eviction.evicted_session_ids,
+                                            })),
+                                        )
+                                    }
+                                    Err(err) => StdioResponse::error_with_code(
+                                        id,
+                                        kind,
+                                        err.code(),
+                                        err.to_string(),
+                                    ),
+                                }
+                            }
+                            Err(_) => {
+                                return write_retryable_response(
+                                    output,
+                                    StdioResponse::error_with_code(
+                                        id,
+                                        kind,
+                                        "agent_busy",
+                                        "session_router register cannot clone active session while busy",
+                                    )
+                                    .for_version(request_version),
+                                    replay,
+                                );
+                            }
+                        },
+                    }
+                }
                 "list" => StdioResponse::success(
                     id,
                     kind,
@@ -437,21 +528,92 @@ pub(super) fn dispatch_host_control<W: Write>(
                 .get("target_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let dest_opt = payload
+                .get("destination")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let want_independent = kind == "fork"
+                && (dest_opt.is_some()
+                    || payload
+                        .get("new_session")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false));
             match shared.try_lock() {
-                Ok(mut agent) => match agent.rewind_to_turn(target_id) {
-                    Ok(receipt) => write_cached_versioned_response(
-                        output,
-                        StdioResponse::success(id, kind, serde_json::to_value(receipt).ok()),
-                        request_version,
-                        replay,
-                    ),
-                    Err(err) => write_cached_versioned_response(
-                        output,
-                        StdioResponse::error_with_code(id, kind, err.code(), err.to_string()),
-                        request_version,
-                        replay,
-                    ),
-                },
+                Ok(mut agent) => {
+                    if want_independent {
+                        let dest = dest_opt.unwrap_or_else(|| {
+                            let parent_dir = agent
+                                .session()
+                                .path()
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            parent_dir.join(format!(
+                                "fork-{}-{}.jsonl",
+                                agent.session().session_id(),
+                                crate::session::unix_time_ms()
+                            ))
+                        });
+                        match agent.fork_independent_session(target_id, &dest) {
+                            Ok((mut sibling, receipt)) => {
+                                drop(agent);
+                                sibling.attach_host_bridge(Arc::clone(&host.bridge));
+                                sibling.attach_runtime_permissions(Arc::clone(&host.permissions));
+                                sibling.attach_bg_tasks(Arc::clone(&host.bg_tasks));
+                                sibling.attach_subagent_cancels(Arc::clone(&host.subagent_cancels));
+                                let sid = receipt.session_id.clone();
+                                let sibling_arc = Arc::new(Mutex::new(sibling));
+                                let _ = host.router.register(sid, dest, sibling_arc);
+                                write_cached_versioned_response(
+                                    output,
+                                    StdioResponse::success(
+                                        id,
+                                        kind,
+                                        serde_json::to_value(receipt).ok(),
+                                    ),
+                                    request_version,
+                                    replay,
+                                )
+                            }
+                            Err(err) => write_cached_versioned_response(
+                                output,
+                                StdioResponse::error_with_code(
+                                    id,
+                                    kind,
+                                    err.code(),
+                                    err.to_string(),
+                                ),
+                                request_version,
+                                replay,
+                            ),
+                        }
+                    } else {
+                        match agent.rewind_to_turn(target_id) {
+                            Ok(receipt) => write_cached_versioned_response(
+                                output,
+                                StdioResponse::success(
+                                    id,
+                                    kind,
+                                    serde_json::to_value(receipt).ok(),
+                                ),
+                                request_version,
+                                replay,
+                            ),
+                            Err(err) => write_cached_versioned_response(
+                                output,
+                                StdioResponse::error_with_code(
+                                    id,
+                                    kind,
+                                    err.code(),
+                                    err.to_string(),
+                                ),
+                                request_version,
+                                replay,
+                            ),
+                        }
+                    }
+                }
                 Err(_) => write_retryable_response(
                     output,
                     StdioResponse::error_with_code(

@@ -908,6 +908,37 @@ impl ViewEvent {
                     message: format!("subagent:{phase}:{agent_id}"),
                 },
             ),
+            AgentEvent::SubagentStarted { agent_id, .. } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("subagent_started:{agent_id}"),
+                },
+            ),
+            AgentEvent::SubagentProgress {
+                agent_id, status, ..
+            } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("subagent_progress:{agent_id}:{status}"),
+                },
+            ),
+            AgentEvent::SubagentCompleted {
+                agent_id, status, ..
+            } => Self::with_context(
+                sequence,
+                request_id,
+                None,
+                None,
+                ViewEventKind::Warning {
+                    message: format!("subagent_completed:{agent_id}:{status}"),
+                },
+            ),
             AgentEvent::ApprovalCancelled { reason, .. } => Self::with_context(
                 sequence,
                 request_id,

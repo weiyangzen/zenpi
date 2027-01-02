@@ -91,7 +91,7 @@ enum class PhoneCommand(val label: String) {
 }
 
 /**
- * Every desktop slash command (`COMMAND_SPECS` in src/slash.rs, checked by DesktopCommandsTest) and the
+ * Every desktop slash command (`COMMAND_SPECS` in src/slash/mod.rs, checked by PaletteTest) and the
  * phone control that covers it. The remote protocol only runs host resources (skills and templates) as
  * slash input, so the others are listed as desktop only rather than sent.
  */
@@ -99,10 +99,11 @@ object DesktopCommands {
     private val phone = mapOf("new" to PhoneCommand.NEW_SESSION, "model" to PhoneCommand.MODEL, "models" to PhoneCommand.MODEL,
         "reasoning" to PhoneCommand.MODEL, "diff" to PhoneCommand.DIFF, "session" to PhoneCommand.SESSIONS,
         "history" to PhoneCommand.HISTORY, "attach" to PhoneCommand.ATTACH, "reload" to PhoneCommand.RELOAD)
-    val names: List<String> = listOf("new", "yolo", "approval", "reasoning", "persona", "project", "help", "goal", "plan", "model",
-        "models", "doctor", "blueprint", "learn", "history", "resources", "layout", "pane", "session", "mailbox", "resume", "recovery",
-        "compact", "diff", "attach", "approve", "status", "clear", "cancel", "exit", "compete", "loop", "sync", "execute", "explore",
-        "worktree", "tree", "output", "input", "scheduled", "reload", "skills", "templates")
+    val names: List<String> = listOf("new", "yolo", "approval", "reasoning", "project", "help", "model",
+        "models", "doctor", "history", "resources", "layout", "pane", "dashboard", "ssh", "session", "mailbox",
+        "resume", "recovery", "compact", "diff", "attach", "approve", "status", "clear", "trajectory", "cancel",
+        "exit", "worktree", "tree", "output", "input", "scheduled", "reload", "skills", "templates", "agent",
+        "mail", "cost", "rewind")
     fun phone(name: String): PhoneCommand? = phone[name]
 }
 

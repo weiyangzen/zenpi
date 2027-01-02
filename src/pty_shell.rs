@@ -1013,6 +1013,7 @@ mod imp {
                 "truncated SO_PEERCRED payload",
             ));
         }
+        #[allow(clippy::unnecessary_cast)]
         Ok(cred.uid as u32)
     }
 

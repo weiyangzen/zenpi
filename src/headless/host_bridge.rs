@@ -293,6 +293,7 @@ struct BridgeState {
     pending_delegates: HashMap<String, PendingSlot<Result<HostToolDelegateResponse, String>>>,
     pending_hooks: HashMap<String, PendingSlot<Result<HostHookResponse, String>>>,
     outbound: Option<mpsc::Sender<Value>>,
+    wake: Option<fn()>,
 }
 
 /// Parallel-safe host tool delegation & hook bridge living outside `Mutex<Agent>`.
@@ -329,6 +330,7 @@ impl HostToolBridge {
                 pending_delegates: HashMap::new(),
                 pending_hooks: HashMap::new(),
                 outbound: None,
+                wake: None,
             }),
         }
     }
@@ -338,6 +340,17 @@ impl HostToolBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .outbound = Some(tx);
+    }
+
+    pub fn attach_wake(&self, wake: fn()) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).wake = Some(wake);
+    }
+
+    fn notify_outbound_wake(&self) {
+        let wake = self.state.lock().unwrap_or_else(|e| e.into_inner()).wake;
+        if let Some(wake_fn) = wake {
+            wake_fn();
+        }
     }
 
     pub fn register_tools(
@@ -456,6 +469,7 @@ impl HostToolBridge {
                 .remove(call_id);
             return Err("host tool bridge outbound channel closed".into());
         }
+        self.notify_outbound_wake();
 
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*slot;
@@ -478,6 +492,7 @@ impl HostToolBridge {
                     "tool": tool,
                     "reason": "cancelled",
                 }));
+                self.notify_outbound_wake();
                 return Err("host tool delegation cancelled".into());
             }
             let now = Instant::now();
@@ -495,6 +510,7 @@ impl HostToolBridge {
                     "tool": tool,
                     "reason": "timeout",
                 }));
+                self.notify_outbound_wake();
                 return Err(format!(
                     "host tool `{tool}` timed out after {} ms",
                     timeout.as_millis()
@@ -583,6 +599,7 @@ impl HostToolBridge {
                 .remove(&hook_id);
             return Err("host hook channel closed".into());
         }
+        self.notify_outbound_wake();
 
         let deadline = Instant::now() + timeout;
         let (lock, cv) = &*slot;
@@ -652,6 +669,7 @@ impl HostToolBridge {
                     "call_id": call_id,
                     "reason": reason,
                 }));
+                self.notify_outbound_wake();
             }
             let (lock, cv) = &*slot;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(reason.to_owned()));

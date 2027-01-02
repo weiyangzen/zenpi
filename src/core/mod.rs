@@ -545,7 +545,7 @@ pub enum AgentEvent {
         summary: Option<String>,
         boundary_seq: u64,
     },
-    /// Unified subagent lifecycle event (`P1-9`).
+    /// Unified subagent lifecycle events (`P1-9` / `ZPP-033`).
     Subagent {
         phase: String,
         agent_id: String,
@@ -553,6 +553,29 @@ pub enum AgentEvent {
         parent_tool_call_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    SubagentStarted {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
+    SubagentProgress {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    SubagentCompleted {
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     /// Emitted when pending approval requests are invalidated by turn cancel/end (`P1-6`).
     ApprovalCancelled {

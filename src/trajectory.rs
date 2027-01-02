@@ -187,8 +187,11 @@ impl RequestRecord {
     /// Output tokens per second after the first token arrived.
     pub fn throughput(&self, output_tokens: u64) -> Option<f64> {
         let decode_ms = self.completed_ms.saturating_sub(self.first_token_ms?);
-        (decode_ms > 0 && output_tokens > 0)
-            .then(|| output_tokens as f64 * 1000.0 / decode_ms as f64)
+        if decode_ms > 0 && output_tokens > 0 {
+            Some(output_tokens as f64 * 1000.0 / decode_ms as f64)
+        } else {
+            None
+        }
     }
 }
 
@@ -281,8 +284,11 @@ impl TrajectoryRecord {
 
     pub fn cache_ratio(&self) -> Option<f64> {
         let usage = self.usage?;
-        (usage.input_tokens > 0 && usage.reports_cache())
-            .then(|| usage.cache_read_tokens as f64 / usage.input_tokens as f64)
+        if usage.input_tokens > 0 && usage.reports_cache() {
+            Some(usage.cache_read_tokens as f64 / usage.input_tokens as f64)
+        } else {
+            None
+        }
     }
 
     fn haystack(&self) -> String {
@@ -333,8 +339,11 @@ pub struct TrajectoryStats {
 impl TrajectoryStats {
     /// Share of prompt tokens served from cache, over requests that report it.
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        (self.cache_reporting_requests > 0 && self.input_tokens > 0)
-            .then(|| self.cache_read_tokens as f64 / self.input_tokens as f64)
+        if self.cache_reporting_requests > 0 && self.input_tokens > 0 {
+            Some(self.cache_read_tokens as f64 / self.input_tokens as f64)
+        } else {
+            None
+        }
     }
 
     pub fn total_tokens(&self) -> u64 {

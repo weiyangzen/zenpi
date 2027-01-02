@@ -8,7 +8,7 @@ use zenpi::win32::{
     JOB_OBJECT_CONTAINMENT_FLAGS, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
     LOCK_SENTINEL_OFFSET_HIGH, LOCK_SENTINEL_OFFSET_LOW, Overlapped, WindowsShellKind,
-    platform_descriptor, resolve_windows_shell,
+    discover_pwsh_in, platform_descriptor, resolve_windows_shell,
 };
 
 #[test]
@@ -74,6 +74,17 @@ fn win32_abi_constants_and_shell_resolution() {
     assert_eq!(bash.kind, WindowsShellKind::GitBash);
     assert_eq!(bash.program, r"C:\Program Files\Git\bin\bash.exe");
     assert_eq!(bash.args, vec!["-lc", "ls -la"]);
+
+    // PowerShell 7 discovery prefers PATH `pwsh.exe` and wires into `resolve_windows_shell`
+    let pwsh_dir = tempfile::tempdir().expect("pwsh tmp");
+    let fake_pwsh = pwsh_dir.path().join("pwsh.exe");
+    std::fs::write(&fake_pwsh, b"").expect("create fake pwsh.exe");
+    let found = discover_pwsh_in(Some(pwsh_dir.path().to_str().unwrap()), &[])
+        .expect("discover pwsh.exe in PATH");
+    assert_eq!(found, fake_pwsh.to_string_lossy());
+    let ps7 = resolve_windows_shell("echo 7", None, None, Some(&found), None);
+    assert_eq!(ps7.kind, WindowsShellKind::PowerShell);
+    assert_eq!(ps7.program, found);
 
     let desc = platform_descriptor();
     assert_eq!(desc["windows_native_support"], true);

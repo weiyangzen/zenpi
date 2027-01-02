@@ -5,9 +5,9 @@
 
 ```yaml
 source: Docs/Zenpi_Execution_Blueprint_v2.md
-source_sha256: 1de9b33eebaf9aab1c0693b4bf036e1342e8cff1dec650c41feea7cad25424f7
+source_sha256: ca76c5e188e71f94a06890ffb2415b5c67f0b37b289b7f3e9e87564c9f7bf201
 blueprint_version: 4.0.0
-generated_at: 2026-10-15T04:05:10Z
+generated_at: 2027-01-02T17:10:06Z
 ```
 
 ## Dependency-order view

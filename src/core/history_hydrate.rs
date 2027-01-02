@@ -86,6 +86,19 @@ pub struct SessionBranchReceipt {
     pub worm_preserved: bool,
 }
 
+/// Receipt returned by non-destructive independent `fork` (`destination` / `new_session: true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndependentForkReceipt {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub destination: String,
+    pub target_turn_id: String,
+    pub active_leaf: String,
+    pub visible_turns: usize,
+    pub worm_preserved: bool,
+    pub forked_independent: bool,
+}
+
 fn parse_role(raw: &str) -> Result<TurnRole, AgentError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "system" => Ok(TurnRole::System),

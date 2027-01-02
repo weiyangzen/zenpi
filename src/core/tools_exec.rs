@@ -1295,6 +1295,75 @@ impl Agent {
                     }),
                 },
             );
+            if call.name == "dag_spawn"
+                && let crate::tools::ToolResult::Success { output, .. } = &invocation.result
+                && let Some(node_id) = output
+                    .get("node")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                let pid = output
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                emit_tool_event(
+                    &mut self.events,
+                    self.live_tool_sink.as_ref(),
+                    AgentEvent::SubagentStarted {
+                        agent_id: node_id.clone(),
+                        parent_tool_call_id: Some(call.id.clone()),
+                        pid,
+                    },
+                );
+                if let Some(cancels) = self.subagent_cancels.clone() {
+                    let cancel_token = cancels.register(node_id.clone());
+                    let sink_clone = self.live_tool_sink.clone();
+                    let parent_call_id = call.id.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("zenpi-subagent-watch-{node_id}"))
+                        .spawn(move || {
+                            use std::sync::atomic::Ordering;
+                            let started = std::time::Instant::now();
+                            loop {
+                                if cancel_token.load(Ordering::Acquire) {
+                                    let _ = crate::dag::cancel_worker(
+                                        &node_id,
+                                        &node_id,
+                                        Some("cancel_subagent"),
+                                    );
+                                    if let Some(sink) = &sink_clone {
+                                        sink(AgentEvent::SubagentCompleted {
+                                            agent_id: node_id.clone(),
+                                            parent_tool_call_id: Some(parent_call_id.clone()),
+                                            status: "cancelled".into(),
+                                            exit_code: None,
+                                        });
+                                    }
+                                    cancels.unregister(&node_id);
+                                    break;
+                                }
+                                let _ = crate::dag::reap_workers();
+                                let still_spawned =
+                                    crate::dag::spawned_nodes().iter().any(|n| n == &node_id);
+                                if !still_spawned
+                                    && started.elapsed() > std::time::Duration::from_millis(50)
+                                {
+                                    if let Some(sink) = &sink_clone {
+                                        sink(AgentEvent::SubagentCompleted {
+                                            agent_id: node_id.clone(),
+                                            parent_tool_call_id: Some(parent_call_id.clone()),
+                                            status: "completed".into(),
+                                            exit_code: None,
+                                        });
+                                    }
+                                    cancels.unregister(&node_id);
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                        });
+                }
+            }
         }
         self.session.finish_operation(
             operation_id,

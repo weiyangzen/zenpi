@@ -176,6 +176,22 @@ where
         )?;
         return Ok(());
     }
+    let routed_owner = request
+        .session_id
+        .as_deref()
+        .and_then(|sid| host.router.resolve(Some(sid)));
+    let routed_project = routed_owner.as_ref().map(|owner| {
+        let mut p = project.clone();
+        if let Ok(guard) = owner.try_lock() {
+            p.session_id = guard.session().session_id().to_owned();
+        }
+        p
+    });
+    if let Some(ref rp) = routed_project {
+        replay.emission_project = Some(rp.clone());
+    }
+    let project = routed_project.as_ref().unwrap_or(project);
+    let shared = routed_owner.as_ref().unwrap_or(shared);
     match command {
         Command::ToolOutput(request) => {
             if !jobs.is_empty() || !pending_inputs.is_empty() || !pending_steers.is_empty() {

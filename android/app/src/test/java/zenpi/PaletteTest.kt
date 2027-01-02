@@ -58,8 +58,10 @@ class PaletteTest {
 
     @Test fun desktopCommandsMirrorTheHostCommandSpecs() {
         var dir: File? = File(System.getProperty("user.dir")).absoluteFile
-        while (dir != null && !File(dir, "src/slash.rs").isFile) dir = dir.parentFile
-        val source = File(requireNotNull(dir) { "src/slash.rs not found" }, "src/slash.rs").readText()
+        while (dir != null && !File(dir, "src/slash/mod.rs").isFile && !File(dir, "src/slash.rs").isFile) dir = dir.parentFile
+        val root = requireNotNull(dir) { "src/slash/mod.rs (or src/slash.rs) not found" }
+        val slashFile = File(root, "src/slash/mod.rs").takeIf { it.isFile } ?: File(root, "src/slash.rs")
+        val source = slashFile.readText()
         val specs = source.substringAfter("pub const COMMAND_SPECS").substringBefore("\n];")
         val names = Regex("""name: "([a-z-]+)"""").findAll(specs).map { it.groupValues[1] }.toList()
         assertEquals(names, DesktopCommands.names)

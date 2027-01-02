@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "9bfb62b222067c913705a909ade1d4dcbf1c14e8558a5ad75095b3b4210cdbcd"
+      "sha256": "f02c4fe4d29d8a2e86087340da02003c9dacfca2b3975bfe6d0f56d09673b82f"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "ef52c021c8156c88430b538d933e837bd53eaf8294da88a36efc499ca8640429"
+      "sha256": "2ec0b805fcc400f386f30407452e42bbe7b79cc983bebc25a160f53aed64bd11"
     },
     {
       "blueprint_id": "zpt",
@@ -217,6 +217,21 @@
       "from": "zpm#ZPM-027",
       "kind": "cross",
       "to": "zpp#ZPP-032"
+    },
+    {
+      "from": "zpm#ZPM-028",
+      "kind": "local",
+      "to": "zpm#ZPM-029"
+    },
+    {
+      "from": "zpm#ZPM-029",
+      "kind": "cross",
+      "to": "zpp#ZPP-033"
+    },
+    {
+      "from": "zpm#ZPM-029",
+      "kind": "cross",
+      "to": "zpp#ZPP-034"
     },
     {
       "from": "zpo#ZPO-001",
@@ -444,6 +459,11 @@
       "to": "zpp#ZPP-030"
     },
     {
+      "from": "zpp#ZPP-025",
+      "kind": "local",
+      "to": "zpp#ZPP-034"
+    },
+    {
       "from": "zpp#ZPP-026",
       "kind": "local",
       "to": "zpp#ZPP-028"
@@ -474,9 +494,24 @@
       "to": "zpm#ZPM-026"
     },
     {
+      "from": "zpp#ZPP-031",
+      "kind": "local",
+      "to": "zpp#ZPP-033"
+    },
+    {
       "from": "zpp#ZPP-032",
       "kind": "cross",
       "to": "zpm#ZPM-028"
+    },
+    {
+      "from": "zpp#ZPP-033",
+      "kind": "local",
+      "to": "zpp#ZPP-034"
+    },
+    {
+      "from": "zpp#ZPP-034",
+      "kind": "cross",
+      "to": "zpm#ZPM-030"
     },
     {
       "from": "zpt#ZPT-001",
@@ -587,7 +622,10 @@
     "L24",
     "L25",
     "L26",
-    "L27"
+    "L27",
+    "L28",
+    "L29",
+    "L30"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1495,6 +1533,59 @@
           "verify",
           "gates",
           "gate_zpm_v68_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 450,
+      "capabilities": [],
+      "est_loc": 210,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-029",
+      "layer": "L28",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_9_ZENWORK_FIX_RELEASE_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v69_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 300,
+      "capabilities": [
+        "headless-diskless-coldstart-parity",
+        "win32-ci-release-hardening"
+      ],
+      "est_loc": 110,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-030",
+      "layer": "L30",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v69_closure.sh"
         ]
       ],
       "role": "master",
@@ -3480,6 +3571,183 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 1800,
+      "capabilities": [
+        "headless-diskless-coldstart-parity",
+        "zenwork-headless-v3-parity"
+      ],
+      "est_loc": 960,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-033",
+      "layer": "L28",
+      "owned_paths": [
+        [
+          "src",
+          "backend.rs"
+        ],
+        [
+          "src",
+          "core",
+          "cli.rs"
+        ],
+        [
+          "src",
+          "core",
+          "cli_auth.rs"
+        ],
+        [
+          "src",
+          "core",
+          "host_config.rs"
+        ],
+        [
+          "src",
+          "core",
+          "history_hydrate.rs"
+        ],
+        [
+          "src",
+          "core",
+          "session_ops.rs"
+        ],
+        [
+          "src",
+          "core",
+          "turn_loop.rs"
+        ],
+        [
+          "src",
+          "core",
+          "tools_exec.rs"
+        ],
+        [
+          "src",
+          "core",
+          "mod.rs"
+        ],
+        [
+          "src",
+          "protocol.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "host_bridge.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "dispatch_host.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "dispatch.rs"
+        ],
+        [
+          "src",
+          "headless",
+          "session_router.rs"
+        ],
+        [
+          "src",
+          "tools.rs"
+        ],
+        [
+          "Docs",
+          "HEADLESS_PROTOCOL_CONTRACT.md"
+        ],
+        [
+          "tests",
+          "headless_zenwork_v69_fixes.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v69_headless_fixes.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpp",
+      "budget_loc": 900,
+      "capabilities": [
+        "win32-ci-release-hardening",
+        "windows-native-headless"
+      ],
+      "est_loc": 320,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-034",
+      "layer": "L29",
+      "owned_paths": [
+        [
+          "src",
+          "win32.rs"
+        ],
+        [
+          "src",
+          "tools.rs"
+        ],
+        [
+          "src",
+          "pty_shell.rs"
+        ],
+        [
+          "src",
+          "trajectory.rs"
+        ],
+        [
+          "android",
+          "app",
+          "src",
+          "test",
+          "java",
+          "zenpi",
+          "PaletteTest.kt"
+        ],
+        [
+          "android",
+          "app",
+          "src",
+          "main",
+          "java",
+          "zenpi",
+          "ui",
+          "Palette.kt"
+        ],
+        [
+          ".github",
+          "workflows",
+          "ci.yml"
+        ],
+        [
+          ".github",
+          "workflows",
+          "release.yml"
+        ],
+        [
+          "tests",
+          "win32_and_doctor.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v69_win_ci_release.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -4225,6 +4493,7 @@
     "durable-session-recovery",
     "gpt-responses-tool-resilience",
     "headless-agent-bridge-v1",
+    "headless-diskless-coldstart-parity",
     "herdr-adaptive-tui",
     "lazy-slab-turnview-wire",
     "long-reasoning-context-accuracy",
@@ -4247,6 +4516,7 @@
     "usage-ledger-pi-v3-dual",
     "v5-occam-teardown",
     "v5-perf-streaming",
+    "win32-ci-release-hardening",
     "windows-native-headless",
     "zenwork-headless-v3-parity"
   ],
@@ -4333,6 +4603,10 @@
     "zpm#ZPM-026",
     "zpm#ZPM-027",
     "zpp#ZPP-032",
-    "zpm#ZPM-028"
+    "zpm#ZPM-028",
+    "zpm#ZPM-029",
+    "zpp#ZPP-033",
+    "zpp#ZPP-034",
+    "zpm#ZPM-030"
   ]
 }

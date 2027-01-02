@@ -419,6 +419,10 @@ impl Agent {
                 reserved_output_tokens: reserved,
             });
         }
+        self.host_overrides.provider_id = Some(provider_id.clone());
+        if let Some(level) = &req.reasoning_level {
+            self.host_overrides.reasoning_level = Some(level.clone());
+        }
         if let Some(override_prompt) = &req.system_prompt_override {
             self.host_overrides.system_prompt_override = Some(override_prompt.clone());
         }
@@ -432,6 +436,7 @@ impl Agent {
             self.host_overrides.attachment_roots = roots;
         }
         self.host_overrides.network = network.clone();
+        self.host_overrides.last_configure = Some(req.clone());
         let system_prompt_mode = if self.host_overrides.system_prompt_override.is_some() {
             "override"
         } else if self.host_overrides.system_prompt_append.is_some() {
@@ -449,7 +454,7 @@ impl Agent {
                 .as_ref()
                 .is_some_and(super::host_config::HostAuth::is_configured),
             custom_header_keys: network.custom_headers.keys().cloned().collect(),
-            reasoning_level: req.reasoning_level.clone(),
+            reasoning_level: self.host_overrides.reasoning_level.clone(),
             max_output_tokens: req.max_output_tokens,
             context_window: req.context_window,
             proxy_configured: network.http_proxy.is_some(),
@@ -487,6 +492,90 @@ impl Agent {
             return Err(AgentError::NotIdle);
         }
         super::history_hydrate::rewind_session_to_turn(&mut self.session, target_turn_id)
+    }
+
+    /// Spawn a sibling `Agent` bound to `session` that inherits this agent's
+    /// in-memory host configuration, tools, approval policy, and usage ledger
+    /// (`ZPP-033`, multi-session router `register` & independent `fork`).
+    pub fn spawn_sibling_agent(&self, session: SessionStore) -> Result<Agent, AgentError> {
+        let backend: Box<dyn Backend> = if let Some(req) = &self.host_overrides.last_configure {
+            let (network, _) = req
+                .validate_and_extract()
+                .map_err(AgentError::InvalidTurn)?;
+            if req.base_url.is_some()
+                || req.auth.is_some()
+                || req.wire_api.is_some()
+                || req.http_proxy.is_some()
+                || req.ca_cert_path.is_some()
+                || !req.custom_headers.is_empty()
+            {
+                Box::new(
+                    crate::backend::OpenAiCompatibleBackend::from_host_configure(req, &network)?,
+                )
+            } else {
+                self.backend
+                    .clone_backend()
+                    .unwrap_or_else(|| Box::new(crate::backend::UnconfiguredBackend))
+            }
+        } else {
+            self.backend
+                .clone_backend()
+                .unwrap_or_else(|| Box::new(crate::backend::UnconfiguredBackend))
+        };
+        let mut sibling = Agent::new(session, backend);
+        sibling.model = self.model.clone();
+        sibling.context_budget = self.context_budget;
+        sibling.context_budget_explicit = self.context_budget_explicit;
+        sibling.compaction = self.compaction;
+        sibling.usage_ledger = self.usage_ledger.clone();
+        sibling.host_overrides = self.host_overrides.clone();
+        sibling.max_tool_iterations = self.max_tool_iterations;
+        if let Some(runtime) = &self.tools {
+            let mut ctx = runtime.context.clone();
+            ctx = ctx.with_session_binding(
+                sibling.session.path().to_path_buf(),
+                sibling.session.session_id().to_owned(),
+            );
+            sibling.set_tools((*runtime.registry).clone(), ctx, runtime.policy);
+            let _ = sibling.set_approval_policy(runtime.configured_approval_policy.clone());
+        }
+        Ok(sibling)
+    }
+
+    /// Non-destructive independent session fork: copies the current journal to
+    /// `destination`, rewinds ONLY the newly created session to `target_turn_id`,
+    /// and leaves the source session's active leaf untouched (`ZPP-033`, P1-3).
+    pub fn fork_independent_session(
+        &self,
+        target_turn_id: &str,
+        destination: &std::path::Path,
+    ) -> Result<(Agent, super::history_hydrate::IndependentForkReceipt), AgentError> {
+        if self.phase == AgentPhase::Closed {
+            return Err(AgentError::Closed);
+        }
+        if self.phase != AgentPhase::Idle {
+            return Err(AgentError::NotIdle);
+        }
+        if target_turn_id.trim().is_empty() {
+            return Err(AgentError::InvalidTurn(
+                "target turn_id must not be empty".into(),
+            ));
+        }
+        let mut forked_store = self.session.fork_to(destination)?;
+        let branch =
+            super::history_hydrate::rewind_session_to_turn(&mut forked_store, target_turn_id)?;
+        let receipt = super::history_hydrate::IndependentForkReceipt {
+            session_id: branch.session_id,
+            parent_session_id: self.session.session_id().to_owned(),
+            destination: destination.display().to_string(),
+            target_turn_id: branch.target_turn_id,
+            active_leaf: branch.active_leaf,
+            visible_turns: branch.visible_turns,
+            worm_preserved: true,
+            forked_independent: true,
+        };
+        let sibling = self.spawn_sibling_agent(forked_store)?;
+        Ok((sibling, receipt))
     }
 
     /// Persist terminal interruption markers for operations left open by a
