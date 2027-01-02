@@ -32,7 +32,9 @@
     "L22",
     "L23",
     "L24",
-    "L25"
+    "L25",
+    "L26",
+    "L27"
   ],
   "blueprints": [
     {
@@ -99,7 +101,8 @@
     "chat-repeat-finish-resilience",
     "usage-ledger-pi-v3-dual",
     "windows-native-headless",
-    "zenwork-headless-v3-parity"
+    "zenwork-headless-v3-parity",
+    "chat-abort-finish-resilience"
   ],
   "boundaries": {
     "platform_root": "src/synergy",

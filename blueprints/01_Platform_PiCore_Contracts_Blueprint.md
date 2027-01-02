@@ -397,6 +397,18 @@ Establish the zero-coupling platform foundation that lets both `zpt` (TUI Craft 
   - capability: [zenwork-headless-v3-parity, headless-agent-bridge-v1]
   - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL]
 
+- [x] [ZPP-032] Chat Completions `finish_reason="abort"` Resilience (`src/protocols/chat.rs`, `tests/chat_abort_finish_resilience.rs`, Issue `#31`): extend `is_truncated_chat_finish_reason()`, `validate_json()`, and `Stream::event()` in `src/protocols/chat.rs` to accept vLLM/GonkaRouter `"abort"` alongside `"length"` and `"repeat"` as truncated `StopReason::Length` while preserving exact `{"type":"chat_finish_reason","finish_reason":"abort"}` annotations, refusing partial/in-flight tool calls without dispatch, keeping reasoning-only `"abort"` turns alive via `turn_loop.rs`, and preserving strict fail-closed rejection for `"content_filter"` and arbitrary unknown finish reasons; lock all 5 deterministic offline SSE/JSON/multi-turn `Agent` regressions in `tests/chat_abort_finish_resilience.rs` via `verify/gates/gate_zpp_v68_chat_abort.sh`
+  - layer: L26
+  - depends_on: [zpm#ZPM-027, ZPP-023]
+  - owned_paths: src/protocols/chat.rs, tests/chat_abort_finish_resilience.rs, verify/gates/gate_zpp_v68_chat_abort.sh
+  - oracle: verify/gates/gate_zpp_v68_chat_abort.sh
+  - tier: T1
+  - budget: loc<550
+  - est_loc: 430
+  - estimate_basis: src/protocols/chat.rs (~12) + tests/chat_abort_finish_resilience.rs (~400) + verify/gates/gate_zpp_v68_chat_abort.sh (~18)
+  - capability: [chat-abort-finish-resilience]
+  - canon: [C-ZPI-V68-CHAT-ABORT-SPEC]
+
 ## Decisions
 
 - DECIDE mirror_zenterm_bento_and_tokens_in_synergy=true because placing `BentoLayoutSpec` v1, Freeform split-tree ops, `DesignTokens`, and `AgentGraphSnapshot` v1 inside `src/synergy/` guarantees byte-identical schema serialization with `zenterm` `PLT-019` while letting `zpt` (TUI) and `zpo` (SSH) share models without ever importing each other.

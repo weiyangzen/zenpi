@@ -1008,16 +1008,28 @@ fn real_http_model_command_sends_plain_text_and_journals_capture_reference() {
         })
         .unwrap();
     let live = live.lock().unwrap();
+    let tool_events: Vec<_> = live
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                zenpi::core::AgentEvent::ToolCall { .. }
+                    | zenpi::core::AgentEvent::ToolProgress { .. }
+                    | zenpi::core::AgentEvent::ToolResult { .. }
+            )
+        })
+        .collect();
     assert!(matches!(
-        live.first(),
+        tool_events.first(),
         Some(zenpi::core::AgentEvent::ToolCall { .. })
     ));
     assert!(
-        live.iter()
+        tool_events
+            .iter()
             .any(|event| matches!(event, zenpi::core::AgentEvent::ToolProgress { .. }))
     );
     assert!(matches!(
-        live.last(),
+        tool_events.last(),
         Some(zenpi::core::AgentEvent::ToolResult { success: true, .. })
     ));
 

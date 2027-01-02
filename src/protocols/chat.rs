@@ -506,10 +506,11 @@ fn is_noop_post_finish_choice(choice: &Value) -> Result<bool, BackendError> {
 
 /// Chat `finish_reason` values that signal truncated generation (`StopReason::Length`).
 /// Kimi / Moonshot Coding API emits `"repeat"` when its server-side repetition detector
-/// halts a turn early (Issue #30); treating it as truncated prevents partial/corrupted
-/// tool calls from executing while keeping multi-turn sessions alive.
+/// halts a turn early (Issue #30), and vLLM / GonkaRouter emits `"abort"` when server-side
+/// repetition or preemption aborts generation early (Issue #31); treating both as truncated
+/// prevents partial/corrupted tool calls from executing while keeping multi-turn sessions alive.
 fn is_truncated_chat_finish_reason(reason: &str) -> bool {
-    matches!(reason, "length" | "repeat")
+    matches!(reason, "length" | "repeat" | "abort")
 }
 
 fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>), BackendError> {
@@ -590,7 +591,7 @@ fn validate_json(payload: &Value) -> Result<(Vec<ToolCall>, Vec<MalformedCall>),
     match finish_reason {
         // Compatible servers often end complete tool calls with "stop".
         Some("tool_calls") if !calls.is_empty() => {}
-        Some("stop" | "length" | "repeat") => {}
+        Some("stop" | "length" | "repeat" | "abort") => {}
         _ => return Err(invalid("Chat JSON missing or incomplete finish_reason")),
     }
     Ok((calls, malformed))
@@ -739,7 +740,7 @@ impl Stream {
         }
         if let Some(reason) = string_field(choice, "finish_reason")? {
             match reason {
-                "stop" | "tool_calls" | "length" | "repeat" => {
+                "stop" | "tool_calls" | "length" | "repeat" | "abort" => {
                     self.finish_reason = Some(reason.to_owned());
                 }
                 "content_filter" => {

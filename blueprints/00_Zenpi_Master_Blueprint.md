@@ -379,6 +379,31 @@ flowchart TD
   - capability: [usage-ledger-pi-v3-dual, windows-native-headless, zenwork-headless-v3-parity]
   - canon: [C-ZPI-V67-HEADLESS-USAGE-SPEC, C-V67-CARBON-GRILL, C-RAISIN-V14-USAGE-SPEC]
 
+- [x] [ZPM-027] Freeze v6.8 Chat Completions `finish_reason="abort"` Resilience Canon (`blueprints/ZENPI_V6_8_CHAT_ABORT_FINISH_SPEC.md`, `blueprints/blueprint_stack.json`, `verify/gates/gate_zpm_v68_canon.sh`): freeze exact contracts for GitHub Issue `#31` (accept vLLM/GonkaRouter `"finish_reason": "abort"` as truncated `StopReason::Length` across both SSE streaming and non-streaming Chat Completions JSON, preserve exact `{"type":"chat_finish_reason","finish_reason":"abort"}` annotation, refuse partial/in-flight tool calls without dispatch so multi-turn agents recover cleanly, keep reasoning-only `"abort"` turns alive via `StopReason::Length`, and preserve strict fail-closed rejection of `"content_filter"` and arbitrary unknown finish reasons), set `harbor_storage=local`, extend `blueprint_stack.json` with `L26`/`L27` and `chat-abort-finish-resilience`, and validate via `verify/gates/gate_zpm_v68_canon.sh`
+  - layer: L26
+  - learn_shard: false
+  - depends_on: [ZPM-026]
+  - owned_paths: blueprints/ZENPI_V6_8_CHAT_ABORT_FINISH_SPEC.md, blueprints/blueprint_stack.json, verify/gates/gate_zpm_v68_canon.sh
+  - oracle: verify/gates/gate_zpm_v68_canon.sh
+  - tier: T0
+  - budget: loc<400
+  - est_loc: 140
+  - estimate_basis: ZENPI_V6_8_CHAT_ABORT_FINISH_SPEC.md (~35) + blueprint_stack.json (~10) + gate_zpm_v68_canon.sh (~35) + blueprint entries (~60)
+  - canon: [C-ZPI-V68-CHAT-ABORT-SPEC]
+
+- [x] [ZPM-028] Finalize v6.8 Chat Abort Finish Resilience Closure, Full `G-RUST` & Local `b3ehive v3.5` Harbor Trace Verification (`verify/gates/gate_zpm_v68_closure.sh`): prove full `G-RUST` (`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-targets`), execute `gate_zpp_v68_chat_abort.sh` (`tests/chat_abort_finish_resilience.rs`, `tests/chat_repeat_finish_resilience.rs`, `tests/deepseek_chat_resilience.rs`, `tests/pi_kernel_parity.rs`), verify static invariants (`normal_dependencies <= 17`, `0` `tokio`, `0` `.harbor/` tracked in git), and pass `gate_zpm_v68_canon.sh`, `gate_zpm_v66_canon.sh`, Lean 4 `b3elean`, and dual-repo `../zenterm/verify/gates/gate_synergy_blueprints.sh`
+  - layer: L27
+  - teardown: true
+  - depends_on: [zpp#ZPP-032]
+  - owned_paths: verify/gates/gate_zpm_v68_closure.sh
+  - oracle: verify/gates/gate_zpm_v68_closure.sh
+  - tier: T2
+  - budget: loc<250
+  - est_loc: 90
+  - estimate_basis: verify/gates/gate_zpm_v68_closure.sh (~55)
+  - capability: [chat-abort-finish-resilience]
+  - canon: [C-ZPI-V68-CHAT-ABORT-SPEC]
+
 ## Decisions
 
 - DECIDE zenpi_single_crate_module_boundaries=src_synergy_tui_ssh because `zenpi` ships as a fast single-binary Rust crate (`Cargo.toml`); enforcing `platform_root = src/synergy` and `leaf_roots = { tui: src/tui, ops: src/ssh }` via `validate_blueprint_stack.py boundaries` achieves strict `b3ehive v3.3` leaf isolation without breaking existing `src/*.rs` builds or Android `--features remote` packaging; else workspace-splitting `zenpi` first adds high churn before delivering user-facing TUI and SSH fixes.

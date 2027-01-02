@@ -4,7 +4,7 @@
       "blueprint_id": "zpm",
       "path": "blueprints/00_Zenpi_Master_Blueprint.md",
       "role": "master",
-      "sha256": "6959a069ca8b489ac2836c43a3b68b9b3556d025ea3f08525cf81de8b48f0a65"
+      "sha256": "9bfb62b222067c913705a909ade1d4dcbf1c14e8558a5ad75095b3b4210cdbcd"
     },
     {
       "blueprint_id": "zpo",
@@ -16,7 +16,7 @@
       "blueprint_id": "zpp",
       "path": "blueprints/01_Platform_PiCore_Contracts_Blueprint.md",
       "role": "platform",
-      "sha256": "e7aea047d6b746e2f6d6c79fc99c3a92697f905eae66573239e5da3a5e38fa0b"
+      "sha256": "ef52c021c8156c88430b538d933e837bd53eaf8294da88a36efc499ca8640429"
     },
     {
       "blueprint_id": "zpt",
@@ -207,6 +207,16 @@
       "from": "zpm#ZPM-025",
       "kind": "cross",
       "to": "zpp#ZPP-025"
+    },
+    {
+      "from": "zpm#ZPM-026",
+      "kind": "local",
+      "to": "zpm#ZPM-027"
+    },
+    {
+      "from": "zpm#ZPM-027",
+      "kind": "cross",
+      "to": "zpp#ZPP-032"
     },
     {
       "from": "zpo#ZPO-001",
@@ -414,6 +424,11 @@
       "to": "zpm#ZPM-024"
     },
     {
+      "from": "zpp#ZPP-023",
+      "kind": "local",
+      "to": "zpp#ZPP-032"
+    },
+    {
       "from": "zpp#ZPP-024",
       "kind": "local",
       "to": "zpp#ZPP-027"
@@ -457,6 +472,11 @@
       "from": "zpp#ZPP-031",
       "kind": "cross",
       "to": "zpm#ZPM-026"
+    },
+    {
+      "from": "zpp#ZPP-032",
+      "kind": "cross",
+      "to": "zpm#ZPM-028"
     },
     {
       "from": "zpt#ZPT-001",
@@ -565,7 +585,9 @@
     "L22",
     "L23",
     "L24",
-    "L25"
+    "L25",
+    "L26",
+    "L27"
   ],
   "mandatory_leaf_deps": [
     "zpm#ZPM-001",
@@ -1421,6 +1443,58 @@
           "verify",
           "gates",
           "gate_zpm_v67_closure.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 400,
+      "capabilities": [],
+      "est_loc": 140,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-027",
+      "layer": "L26",
+      "owned_paths": [
+        [
+          "blueprints",
+          "ZENPI_V6_8_CHAT_ABORT_FINISH_SPEC.md"
+        ],
+        [
+          "blueprints",
+          "blueprint_stack.json"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v68_canon.sh"
+        ]
+      ],
+      "role": "master",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
+      "blueprint_id": "zpm",
+      "budget_loc": 250,
+      "capabilities": [
+        "chat-abort-finish-resilience"
+      ],
+      "est_loc": 90,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPM-028",
+      "layer": "L27",
+      "owned_paths": [
+        [
+          "verify",
+          "gates",
+          "gate_zpm_v68_closure.sh"
         ]
       ],
       "role": "master",
@@ -3374,6 +3448,38 @@
       "state": "accepted"
     },
     {
+      "blueprint_id": "zpp",
+      "budget_loc": 550,
+      "capabilities": [
+        "chat-abort-finish-resilience"
+      ],
+      "est_loc": 430,
+      "harvest": false,
+      "has_estimate_basis": true,
+      "has_oracle": true,
+      "item_id": "ZPP-032",
+      "layer": "L26",
+      "owned_paths": [
+        [
+          "src",
+          "protocols",
+          "chat.rs"
+        ],
+        [
+          "tests",
+          "chat_abort_finish_resilience.rs"
+        ],
+        [
+          "verify",
+          "gates",
+          "gate_zpp_v68_chat_abort.sh"
+        ]
+      ],
+      "role": "platform",
+      "source_files": null,
+      "state": "accepted"
+    },
+    {
       "blueprint_id": "zpt",
       "budget_loc": 2000,
       "capabilities": [
@@ -4113,6 +4219,7 @@
   "promoted_capabilities": [
     "agent-relation-dag",
     "antislop-theme-render",
+    "chat-abort-finish-resilience",
     "chat-repeat-finish-resilience",
     "deepseek-stream-resilience",
     "durable-session-recovery",
@@ -4223,6 +4330,9 @@
     "zpp#ZPP-028",
     "zpp#ZPP-029",
     "zpp#ZPP-031",
-    "zpm#ZPM-026"
+    "zpm#ZPM-026",
+    "zpm#ZPM-027",
+    "zpp#ZPP-032",
+    "zpm#ZPM-028"
   ]
 }

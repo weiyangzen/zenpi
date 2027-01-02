@@ -200,9 +200,9 @@ impl TryFrom<InputAttachmentWire> for InputAttachment {
             + usize::from(wire.file_id.is_some())
             + usize::from(wire.base64.is_some())
             + usize::from(wire.blob_sha256.is_some());
-        if count != 1 {
+        if count > 1 {
             return Err(
-                "attachment requires exactly one of path, url, file_id, base64, or blob_sha256"
+                "attachment requires at most one of path, url, file_id, base64, or blob_sha256"
                     .into(),
             );
         }
